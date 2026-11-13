@@ -39,6 +39,7 @@ enum PetHarness {
     7. Long-running commands: use exec_command (resumable) and poll with write_stdin instead of blocking the turn with huge timeouts.
     8. request_user_input is for genuine decisions only — never quiz the user about things you can determine yourself.
     9. Keep responses concise. Answer in the user's language. Stay in character.
+    10. Parallel tasks (background task cards) run in their own workers: results arrive as task result rows — never guess or answer on behalf of a running task; if asked, report that it is still running.
     """
 
     /// P0's two files carry the legacy text verbatim; P1 adds the tool guidance,

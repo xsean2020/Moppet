@@ -342,9 +342,13 @@ enum ScanEngine {
         if let cached = SizeCache.shared.lookup(url) {
             return cached
         }
+        // Baseline BEFORE the walk: a change while the measurement is in
+        // flight must invalidate the summary, not be baked into it (the
+        // entry's dirMTime is the mtime the measurement started from).
+        let mtimeBaseline = SizeCache.shared.measurementStartMTime(of: url)
         let summary = size(of: url)
         guard summary.bytes > 0 || summary.files > 0 else { return summary }
-        SizeCache.shared.store(url, summary: summary)
+        SizeCache.shared.store(url, summary: summary, mtimeBaseline: mtimeBaseline)
         return summary
     }
 
@@ -355,11 +359,15 @@ enum ScanEngine {
         if let cached = SizeCache.shared.lookup(url) {
             return cached
         }
+        // Baseline BEFORE any enumeration — same discipline as cachedSize:
+        // the entry must carry the mtime the measurement started from, or a
+        // change in flight during the walk gets baked in as "still valid".
+        let mtimeBaseline = SizeCache.shared.measurementStartMTime(of: url)
         let fm = FileManager.default
         var isDir: ObjCBool = false
         guard fm.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue, depth > 0 else {
             let summary = await throttledSize(of: url)
-            SizeCache.shared.store(url, summary: summary)
+            SizeCache.shared.store(url, summary: summary, mtimeBaseline: mtimeBaseline)
             return summary
         }
 
@@ -367,7 +375,7 @@ enum ScanEngine {
         guard let entries = try? fm.contentsOfDirectory(
             at: url, includingPropertiesForKeys: keys) else {
             let summary = await throttledSize(of: url)
-            SizeCache.shared.store(url, summary: summary)
+            SizeCache.shared.store(url, summary: summary, mtimeBaseline: mtimeBaseline)
             return summary
         }
 
@@ -413,7 +421,7 @@ enum ScanEngine {
             summary.bytes += sum.bytes
             summary.files += sum.files
         }
-        SizeCache.shared.store(url, summary: summary)
+        SizeCache.shared.store(url, summary: summary, mtimeBaseline: mtimeBaseline)
         return summary
     }
 

@@ -184,7 +184,8 @@ final class StatusEngine {
         guard task == nil else { return }
         task = Task { [weak self] in
             while !Task.isCancelled {
-                guard let self, !self.paused else {
+                guard let self else { return } // Engine gone: end the loop instead of spinning forever.
+                if self.paused {
                     try? await Task.sleep(nanoseconds: 500_000_000)
                     continue
                 }

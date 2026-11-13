@@ -100,6 +100,8 @@ enum TurnOutcomeLog {
         return formatter.string(from: Date())
     }
 
+    /// 落盘 + 写穿透（L2 缓存的所有已缓存日期窗同步追加，aggregate 下一次
+    /// 调用不用重读盘）。
     static func append(_ outcome: TurnOutcome, at date: Date = Date()) {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
@@ -108,9 +110,16 @@ enum TurnOutcomeLog {
         let url = GrowthPaths.outcomes.appendingPathComponent("\(dayStamp).jsonl")
         let existing = GrowthPaths.read(url) ?? ""
         GrowthPaths.write(existing + line + "\n", to: url)
+        BrainMemoryCache.appendOutcome(outcome)
     }
 
+    /// L2 缓存优先（ToolStats.aggregate / 反思证据热路径）。
     static func load(days: Int = 7) -> [TurnOutcome] {
+        BrainMemoryCache.outcomes(days: days)
+    }
+
+    /// 磁盘直读：L2 的回填源。
+    static func loadFromDisk(days: Int) -> [TurnOutcome] {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         let formatter = DateFormatter()

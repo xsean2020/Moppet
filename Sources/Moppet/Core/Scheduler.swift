@@ -32,7 +32,9 @@ enum Scheduler {
     struct Settings: Codable, Equatable {
         var enabled: Bool = false
         var frequency: Frequency = .daily
-        /// 1 = Sunday … 7 = Saturday (launchd's Weekday convention).
+        /// 1 = Sunday … 7 = Saturday (app convention — matches the Settings
+        /// picker). plistXML translates this into launchd's Weekday, where
+        /// 0 AND 7 are Sunday and 1=Monday … 6=Saturday (man launchd.plist).
         var weekday: Int = 1
         /// Hour of day, 0–23.
         var hour: Int = 3
@@ -71,7 +73,10 @@ enum Scheduler {
         var calendar = "<key>Hour</key><integer>\(max(0, min(settings.hour, 23)))</integer>"
         calendar += "<key>Minute</key><integer>0</integer>"
         if settings.frequency == .weekly {
-            calendar += "<key>Weekday</key><integer>\(max(0, min(settings.weekday, 7)))</integer>"
+            // Translate app weekday (1=Sunday…7=Saturday) into launchd's
+            // Weekday (0=Sunday…6=Saturday); identity passthrough fired
+            // every weekly clean one day late.
+            calendar += "<key>Weekday</key><integer>\(max(0, min(settings.weekday - 1, 6)))</integer>"
         }
         return """
         <?xml version="1.0" encoding="UTF-8"?>
@@ -110,11 +115,35 @@ enum Scheduler {
         }
         let dir = plistURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        // Capture any PRE-EXISTING plist before the overwrite: in the refresh
+        // scenario (an installed, working schedule being re-applied) these
+        // bytes are the only copy of the user's schedule on disk, and the
+        // fresh-install rollback below would otherwise convert a failed
+        // refresh into a silent uninstall (no plist — nothing re-arms at the
+        // next login).
+        let previousPlist = try? Data(contentsOf: plistURL)
         try plistXML(settings: settings, executablePath: executable)
             .write(to: plistURL, atomically: true, encoding: .utf8)
         // bootout ignores "not loaded" failures; bootstrap must succeed.
         await Launchd.bootout(label)
-        try await Launchd.bootstrap(label, plistURL: plistURL)
+        do {
+            try await Launchd.bootstrap(label, plistURL: plistURL)
+        } catch {
+            // Roll the plist back: ~/Library/LaunchAgents is auto-loaded by
+            // launchd at login (man launchd.plist, FILES), so the disk must
+            // end up with exactly the schedule it started with. A fresh
+            // install rolls back to NO plist (a leftover would silently arm
+            // itself for the next login while the UI reports failure); a
+            // refresh restores the pre-existing bytes — the loaded instance
+            // was booted out, but the schedule re-arms at the next login
+            // instead of staying uninstalled.
+            if let previousPlist {
+                try? previousPlist.write(to: plistURL, options: .atomic)
+            } else {
+                try? FileManager.default.removeItem(at: plistURL)
+            }
+            throw error
+        }
         settings.save()
     }
 
@@ -124,15 +153,24 @@ enum Scheduler {
         Settings.load().withEnabled(false).save()
     }
 
-    /// Readable schedule summary for the Settings row.
+    /// Readable schedule summary for the Settings row. Shows what launchd
+    /// will actually fire: Settings.load() decodes whatever the defaults
+    /// carry unvalidated, and plistXML clamps the corrupt values into
+    /// launchd's range — describe must apply the SAME clamps, or the row
+    /// advertises a day/time the agent never runs at.
     static func describe(_ settings: Settings) -> String {
         let weekdays = [L("Sunday"), L("Monday"), L("Tuesday"), L("Wednesday"),
                         L("Thursday"), L("Friday"), L("Saturday")]
-        let hour = String(format: "%02d:00", settings.hour)
+        let hour = String(format: "%02d:00", max(0, min(settings.hour, 23)))
         switch settings.frequency {
         case .daily: return String(format: L("Every day at %@"), hour)
-        case .weekly: return String(format: L("Every %@ at %@"),
-                                    weekdays[settings.weekday - 1], hour)
+        case .weekly:
+            // Mirror plistXML's app→launchd translation (Weekday =
+            // clamp(weekday-1), which also keeps the index in 0…6 so a
+            // corrupt weekday can never trap this render), then map back to
+            // the app's 1=Sunday…7=Saturday name.
+            let day = max(0, min(settings.weekday - 1, 6)) + 1
+            return String(format: L("Every %@ at %@"), weekdays[day - 1], hour)
         }
     }
 }

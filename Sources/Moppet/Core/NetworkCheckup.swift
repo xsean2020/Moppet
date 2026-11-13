@@ -28,7 +28,9 @@ enum NetworkCheckup {
     // MARK: - Plist generation (pure, smoke-tested)
 
     /// launchd rejects JSON and wants XML (see Scheduler for the same trap);
-    /// values are clamped so a bad UI value cannot corrupt the plist.
+    /// values are clamped so a bad UI value cannot corrupt the plist, and the
+    /// app weekday (1=Sunday…7=Saturday, `--weekday` default 1 = Sunday) is
+    /// translated into launchd's Weekday (0=Sunday…6=Saturday).
     static func plistXML(executablePath: String, weekday: Int, hour: Int) -> String {
         return """
         <?xml version="1.0" encoding="UTF-8"?>
@@ -43,7 +45,7 @@ enum NetworkCheckup {
             </array>
             <key>StartCalendarInterval</key>
             <dict>
-                <key>Weekday</key><integer>\(max(1, min(weekday, 7)))</integer>
+                <key>Weekday</key><integer>\(max(0, min(weekday - 1, 6)))</integer>
                 <key>Hour</key><integer>\(max(0, min(hour, 23)))</integer>
                 <key>Minute</key><integer>0</integer>
             </dict>
@@ -72,7 +74,16 @@ enum NetworkCheckup {
         // bootout ignores "not loaded"; bootstrap must succeed or the caller
         // sees why (same contract as Scheduler.install).
         await Launchd.bootout(label)
-        try await Launchd.bootstrap(label, plistURL: plistURL)
+        do {
+            try await Launchd.bootstrap(label, plistURL: plistURL)
+        } catch {
+            // Roll the freshly written plist back: ~/Library/LaunchAgents is
+            // auto-loaded by launchd at login (man launchd.plist, FILES), so
+            // a leftover plist from a "failed" install would silently arm
+            // itself for the next login while the CLI reports failure.
+            try? FileManager.default.removeItem(at: plistURL)
+            throw error
+        }
     }
 
     static func uninstall() async {

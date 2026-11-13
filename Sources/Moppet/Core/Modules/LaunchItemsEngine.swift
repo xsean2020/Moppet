@@ -11,10 +11,15 @@ import AppKit
 ///
 /// Disable semantics (reversible, never deletes):
 /// 1. `plutil -replace Disabled -bool true <plist>`  (persistent)
-/// 2. `launchctl bootout …`                          (unload NOW — stops
+/// 2. `launchctl disable …`                          (persistent — the
+///    override DB man launchd.plist documents as overriding the plist
+///    Disabled key; without it a label that was ever `launchctl enable`d
+///    or `load -w`ed still starts at next login)
+/// 3. `launchctl bootout …`                          (unload NOW — stops
 ///    a running agent immediately; errors ignored when not loaded)
-/// Enable: `Disabled` → false + (best effort) `launchctl bootstrap` so the
-/// service is registered again for the next login.
+/// Enable: `Disabled` → false + symmetric `launchctl enable` + (best
+/// effort) `launchctl bootstrap` so the service is registered again for
+/// the next login.
 ///
 /// Apple's own `com.apple.*` items are EXCLUDED from results (shown only as
 /// a hidden count): disabling boot daemons like sandboxd can wedge the
@@ -179,37 +184,67 @@ enum LaunchItemsEngine {
         if dryRun {
             return Outcome(label: item.label, enabled: enabled, success: true,
                            message: enabled
-                               ? "would set Disabled=false in \(item.path)"
-                               : "would set Disabled=true and unload \(item.path)")
+                               ? "would set Disabled=false (plist + launchctl override) in \(item.path)"
+                               : "would set Disabled=true (plist + launchctl override) and unload \(item.path)")
         }
 
         // POSIX single-quote escaping — file names under LaunchAgents dirs
         // are chosen by the apps that install them; the global scope runs
         // this through an ADMIN shell, so $, backticks and \\ must not pass.
         let plistEscaped = "'" + item.path.replacingOccurrences(of: "'", with: "'\\''") + "'"
-        var command = "plutil -replace Disabled -bool \(enabled ? "false" : "true") \(plistEscaped)"
-        if !enabled {
-            // Unload now: stops a currently running agent immediately.
-            if item.scope == .userAgents {
-                command += "; launchctl bootout gui/$(id -u) \(plistEscaped) || true"
-            } else {
-                command += "; launchctl bootout system \(plistEscaped) || true"
+        let labelEscaped = "'" + item.label.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        // Each step runs as its OWN shell call: a ";"-joined chain only
+        // surfaces the LAST command's exit status, and for disable that
+        // last command was deliberately failure-proof ("bootout … || true")
+        // — so plutil and launchctl disable/enable failures never surfaced,
+        // and a half-applied (or fully failed) run fell through to the
+        // success message and audited success=true while the item stayed in
+        // its old state at next login. Each failing step now throws naming
+        // the step that actually failed.
+        func run(_ command: String, step: String) async throws {
+            do {
+                _ = item.scope.needsAdmin
+                    ? try await OptimizeEngine.shellWithAdmin(command)
+                    : try await OptimizeEngine.shell(command)
+            } catch {
+                let admin = item.scope.needsAdmin ? " (administrator)" : ""
+                throw NSError(
+                    domain: "LaunchItemsEngine", code: 0,
+                    userInfo: [NSLocalizedDescriptionKey:
+                               "\(step)\(admin) failed: \(error.localizedDescription)"])
             }
         }
         do {
-            _ = item.scope.needsAdmin
-                ? try await OptimizeEngine.shellWithAdmin(command)
-                : try await OptimizeEngine.shell(command)
+            try await run("plutil -replace Disabled -bool \(enabled ? "false" : "true") \(plistEscaped)",
+                          step: "plutil")
+            // launchd keeps a SECOND source of truth: the launchctl enable/
+            // disable override DB, which man launchd.plist's Disabled entry
+            // documents as OVERRIDING the plist key ("this key may be
+            // overridden through the enable subcommand of launchctl(3)") — and
+            // man launchctl notes that state "persists across boots". Write
+            // both stores, or a label that was ever `launchctl enable`d /
+            // `load -w`ed still starts at next login after a plist-only
+            // disable, and a label `launchctl disable`d stays disabled no
+            // matter what the plist says.
+            let domain = item.scope == .userAgents ? "gui/$(id -u)" : "system"
+            try await run("launchctl \(enabled ? "enable" : "disable") \(domain)/\(labelEscaped)",
+                          step: "launchctl \(enabled ? "enable" : "disable")")
+            if !enabled {
+                // Unload now: stops a currently running agent immediately.
+                // Still best-effort ("|| true") — bootout legitimately fails
+                // when the agent isn't loaded — but in its OWN call, so it
+                // can no longer mask the two persisted steps' exit status.
+                try await run("launchctl bootout \(domain) \(plistEscaped) || true",
+                              step: "launchctl bootout")
+            }
         } catch {
-            let message = item.scope.needsAdmin
-                ? "administrator authorization failed or refused: \(error.localizedDescription)"
-                : "command failed: \(error.localizedDescription)"
+            let message = error.localizedDescription
             record(item, enabled: enabled, success: false, message: message)
             return Outcome(label: item.label, enabled: enabled, success: false, message: message)
         }
         let message = enabled
-            ? "enabled (Disabled=false) — starts at next login; reload now if needed"
-            : "disabled (Disabled=true) and unloaded"
+            ? "enabled (Disabled=false, launchctl override cleared) — starts at next login; reload now if needed"
+            : "disabled (Disabled=true, launchctl override set) and unloaded"
         record(item, enabled: enabled, success: true, message: message)
         return Outcome(label: item.label, enabled: enabled, success: true, message: message)
     }

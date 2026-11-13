@@ -5,6 +5,49 @@ import AppKit
 struct UninstallView: View {
     var onClose: (() -> Void)?
 
+    /// Smoke seam (`--smoke`, bug uninstallview-runbatch-failure-celebrates):
+    /// drives the real runBatch() against canned apps INSIDE the live
+    /// hierarchy — @State can't be reached from outside it, so the smoke
+    /// harness hosts this view in an offscreen window (the OrphansView
+    /// smokeDriveTrash shape) and lets the seam `.task` below run the flow.
+    /// nil (every production call site) makes the seam inert.
+    var smokeDriveBatch: [UninstallEngine.AppEntry]? = nil
+
+    /// Smoke seam capture (see smokeDriveBatch): the pet-bus broadcast the
+    /// batch finished with plus the batch outcome counts, reported out of
+    /// the live hierarchy.
+    struct SmokeBatchCapture {
+        let petState: PetState
+        let petMessage: String
+        let trashedCount: Int
+        let failedCount: Int
+    }
+    static var smokeCapturedBatchState: SmokeBatchCapture?
+
+    /// Smoke seam (--smoke, bug uninstall-select-stale-adminresulttext):
+    /// drives the real select() → removeSystemLeftovers() → select() sequence
+    /// against a canned admin leftover INSIDE the live hierarchy (same shape
+    /// as smokeDriveBatch). nil (every production call site) makes the seam
+    /// inert.
+    struct SmokeAdminStaleDrive {
+        let first: UninstallEngine.AppEntry
+        let second: UninstallEngine.AppEntry
+        let adminLeftovers: [UninstallEngine.RelatedFile]
+    }
+    var smokeDriveAdminStale: SmokeAdminStaleDrive? = nil
+
+    /// Smoke seam capture (see smokeDriveAdminStale): A's admin result text
+    /// observed before the second select, then the per-selection result state
+    /// AFTER selecting the second app — adminResultText must be cleared with
+    /// its siblings.
+    struct SmokeAdminStaleCapture {
+        let staleAdminResultText: String?
+        let adminResultText: String?
+        let resultText: String?
+        let relatedCount: Int
+    }
+    static var smokeCapturedAdminStaleState: SmokeAdminStaleCapture?
+
     @State private var apps: [UninstallEngine.AppEntry] = []
     @State private var sizes: [String: Int64] = [:]
     /// Deletable user-data bytes per app id — what "uninstall + data" sweeps
@@ -140,6 +183,69 @@ struct UninstallView: View {
             resumePendingAppManagementWork()
         }
         .task {
+            // Smoke seam only (see smokeDriveBatch): production never passes
+            // apps in, so this branch never runs there.
+            if let drive = smokeDriveBatch {
+                apps = drive
+                loading = false
+                selectedApps = Set(drive.map(\.id))
+                runBatch()
+                // runBatch's inner Task owns the completion: batchResult is
+                // set one suspension BEFORE batch = nil, and the feedback
+                // lines right after batch = nil run synchronously — so the
+                // conjunction below can only be observed after they ran.
+                for _ in 0..<300
+                where !(batchResult != nil && batch == nil && !batchRunning) {
+                    try? await Task.sleep(nanoseconds: 20_000_000)
+                }
+                Self.smokeCapturedBatchState = SmokeBatchCapture(
+                    petState: PetBus.shared.state,
+                    petMessage: PetBus.shared.message,
+                    trashedCount: batchResult?.trashed.count ?? -1,
+                    failedCount: batchResult?.failed.count ?? -1)
+                return
+            }
+            // Smoke seam only (see smokeDriveAdminStale): production never
+            // passes drive data in, so this branch never runs there.
+            if let drive = smokeDriveAdminStale {
+                apps = [drive.first, drive.second]
+                loading = false
+                // 1) Select A and wait for its (empty) related scan to land —
+                //    nothing else may touch `related` while it's in flight.
+                select(drive.first)
+                for _ in 0..<300 where loadingRelated {
+                    try? await Task.sleep(nanoseconds: 20_000_000)
+                }
+                // 2) Seed A's canned admin leftover (the system-leftovers card
+                //    renders for deletable=false + kind containing "(admin",
+                //    :562) and run the real removal. The canned path sits in
+                //    the temp dir — OUTSIDE /Library and
+                //    /private/var/db/receipts — so the engine's
+                //    isNormalizedPath gate refuses it with NO admin shell and
+                //    no dialog (UninstallEngine.swift:340-345).
+                related = drive.adminLeftovers
+                removeSystemLeftovers(drive.adminLeftovers)
+                for _ in 0..<300 where adminResultText == nil {
+                    try? await Task.sleep(nanoseconds: 20_000_000)
+                }
+                let stale = adminResultText
+                // 3) Select B: resultText/showAppManagementHint reset here
+                //    (:722-723); adminResultText must reset with them. Seed
+                //    the same leftover after B's scan lands so the
+                //    system-leftovers card renders for B (the bug's
+                //    precondition).
+                select(drive.second)
+                for _ in 0..<300 where loadingRelated {
+                    try? await Task.sleep(nanoseconds: 20_000_000)
+                }
+                related = drive.adminLeftovers
+                Self.smokeCapturedAdminStaleState = SmokeAdminStaleCapture(
+                    staleAdminResultText: stale,
+                    adminResultText: adminResultText,
+                    resultText: resultText,
+                    relatedCount: related.count)
+                return
+            }
             guard apps.isEmpty else { return }
             // Fast metadata first (sub-second), sizes stream in after.
             let loaded = await Task.detached { UninstallEngine.listApps() }.value
@@ -171,22 +277,35 @@ struct UninstallView: View {
     /// Only `isDeletableRelated` files count — group containers and admin-
     /// scope paths stay behind and must not inflate the number. relatedFiles
     /// sizes through SizeCache (NSLock-guarded, throttled writes), so the
-    /// parallel fan-out is safe.
+    /// parallel fan-out is safe. Concurrency is an 8-wide sliding window —
+    /// same ceiling as the engines — not one unbounded task per app.
     static func relatedDataBytes(for apps: [UninstallEngine.AppEntry]) async -> [String: Int64] {
-        await withTaskGroup(of: (String, Int64).self) { group in
-            for app in apps {
-                group.addTask {
-                    let files = UninstallEngine.relatedFiles(appName: app.name, bundleID: app.bundleID)
-                    let bytes = files
-                        .filter { UninstallEngine.isDeletableRelated($0, bundleID: app.bundleID) }
-                        .reduce(0) { $0 + $1.bytes }
-                    return (app.id, bytes)
-                }
+        let maxInFlight = 8
+        var next = apps.makeIterator()
+        return await withTaskGroup(of: (String, Int64).self) { group in
+            for _ in 0..<maxInFlight {
+                guard let app = next.next() else { break }
+                group.addTask { Self.userDataBytes(app) }
             }
             var out: [String: Int64] = [:]
-            for await (id, bytes) in group { out[id] = bytes }
+            for await (id, bytes) in group {
+                out[id] = bytes
+                if let app = next.next() {
+                    group.addTask { Self.userDataBytes(app) }
+                }
+            }
             return out
         }
+    }
+
+    /// Per-app body of `relatedDataBytes`, unchanged from the unbounded
+    /// version: one relatedFiles pass, deletable rows summed to bytes.
+    private static func userDataBytes(_ app: UninstallEngine.AppEntry) -> (String, Int64) {
+        let files = UninstallEngine.relatedFiles(appName: app.name, bundleID: app.bundleID)
+        let bytes = files
+            .filter { UninstallEngine.isDeletableRelated($0, bundleID: app.bundleID) }
+            .reduce(0) { $0 + $1.bytes }
+        return (app.id, bytes)
     }
 
     private var pickedApps: [UninstallEngine.AppEntry] {
@@ -309,6 +428,7 @@ struct UninstallView: View {
                 outcome.trashed += single.trashed
                 outcome.freedBytes += single.freedBytes
                 outcome.failed += single.failed
+                outcome.requestedBytes += single.requestedBytes
                 outcome.relatedFiles += single.relatedFiles
                 outcome.relatedBytes += single.relatedBytes
                 if single.relatedFiles > 0 {
@@ -327,21 +447,37 @@ struct UninstallView: View {
                 batch?.total = picked.count
             }            // ONE audit record for the whole batch — previously every app
             // produced its own row, so a 5-app uninstall spammed History with
-            // five 1-path entries at the same timestamp.
-            if !outcome.trashed.isEmpty {
+            // five 1-path entries at the same timestamp. The gate is not
+            // `trashed.isEmpty`: when every bundle delete fails (e.g. App
+            // Management TCC denial with the admin fallback cancelled), the
+            // engine's withData sweep STILL permanently removes the related
+            // data files (UninstallEngine never reads outcome.trashed) — those
+            // real deletions must keep their audit record.
+            if !outcome.trashed.isEmpty || !dataItems.isEmpty {
                 // Section titles = the app names, so the History row answers
                 // "what did this run remove?" instead of only "Uninstall".
+                // Nothing trashed → the items below are data files the sweep
+                // removed despite the bundle failures, so fall back to a
+                // generic title saying exactly that.
                 let appNames = outcome.trashed.map(\.name)
-                let titles = appNames.count <= 3
-                    ? appNames
-                    : Array(appNames.prefix(3)) + [String(format: L("+%lld more"), appNames.count - 3)]
+                let titles: [String]
+                if appNames.isEmpty {
+                    titles = [L("Bundle delete failed — app data removed")]
+                } else {
+                    titles = appNames.count <= 3
+                        ? appNames
+                        : Array(appNames.prefix(3)) + [String(format: L("+%lld more"), appNames.count - 3)]
+                }
                 let items = outcome.trashed.map {
                     CleanRecordItem(path: $0.id, bytes: effectiveSizes[$0.id] ?? 0,
                                     mode: .permanent, success: true, error: nil)
                 } + dataItems
                 HistoryStore.append(CleanRecord(
                     date: Date(), sectionTitles: titles,
-                    requestedBytes: outcome.freedBytes + outcome.relatedBytes,
+                    // requestedBytes = selected sum incl. failed apps (the
+                    // engine fills it per pass); freedBytes stays the actual
+                    // removal. Same semantics as the engine's own record.
+                    requestedBytes: outcome.requestedBytes,
                     freedBytes: outcome.freedBytes + outcome.relatedBytes,
                     itemCount: items.count, items: items, source: .uninstallBatch))
             }
@@ -356,10 +492,17 @@ struct UninstallView: View {
             // inside one frame, which reads as a glitch without this).
             await BatchProgressHold.until(startedAt)
             batch = nil
-            UXFeedback.success()
-            PetBus.shared.say(
-                String(format: L("Uninstalled %lld apps 🗑"), outcome.trashed.count),
-                state: .celebrating)
+            // Celebrate only what actually left the disk — same success gate
+            // as the single-app path (if result.appTrashed) and OrphansView's
+            // if failed.isEmpty: an all-failed batch (App Management TCC
+            // denial with the admin fallback cancelled) must not fire the
+            // success haptic or have the pet announce "Uninstalled 0 apps".
+            if !outcome.trashed.isEmpty {
+                UXFeedback.success()
+                PetBus.shared.say(
+                    String(format: L("Uninstalled %lld apps 🗑"), outcome.trashed.count),
+                    state: .celebrating)
+            }
             // Batch rows refused by App Management: same recovery pipeline —
             // probe with the first picked bundle (the TCC decision is
             // process-wide) and redo the whole batch once granted.
@@ -643,6 +786,7 @@ struct UninstallView: View {
         selectedRelated = []
         resultText = nil
         showAppManagementHint = false
+        adminResultText = nil
         loadingRelated = true
         let name = app.name
         let bundleID = app.bundleID
@@ -710,6 +854,12 @@ struct UninstallView: View {
             // Only what actually left the disk counts; per-item bytes are real
             // now so the History detail shows sizes instead of "—".
             let freed = result.removedFiles.reduce(0) { $0 + (sizeByPath[$1] ?? 0) }
+            // requestedBytes = everything the engine attempted (removed +
+            // failed), the same selected-sum semantics as the batch record —
+            // a failed app or related file keeps its bytes in the request
+            // field instead of requested collapsing onto freed.
+            let requested = (result.removedFiles + result.failed.map { $0.0 })
+                .reduce(0) { $0 + (sizeByPath[$1] ?? 0) }
             var text = result.appTrashed
                 ? "✓ \(String(format: L("%@ deleted"), appCopy.name))"
                 : "✗ \(L("app removal failed"))"
@@ -724,7 +874,7 @@ struct UninstallView: View {
             // removedFiles/failed carry full paths (see UninstallEngine.uninstall).
             let record = CleanRecord(
                 date: Date(), sectionTitles: [appCopy.name],
-                requestedBytes: freed, freedBytes: freed,
+                requestedBytes: requested, freedBytes: freed,
                 itemCount: result.removedFiles.count + result.failed.count,
                 items: result.removedFiles.map {
                     CleanRecordItem(path: $0, bytes: sizeByPath[$0] ?? 0, mode: .permanent, success: true, error: nil)

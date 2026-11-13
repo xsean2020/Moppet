@@ -23,6 +23,11 @@ struct HistoryView: View {
                                        hint: L("Your first clean will show up here — every removed path is audited."),
                                        actionTitle: L("Start a clean")) {
                     // Was an empty closure — a dead button on the empty state.
+                    // Arm the auto-scan request BEFORE navigating (same
+                    // hand-off as the dashboard CTA in HomeView): CleanView's
+                    // onAppear consumes it and starts the scan, otherwise the
+                    // user lands on configure still needing a Scan press.
+                    CleanLaunch.requestScan()
                     WindowRouter.shared.showMain()
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
                         NotificationCenter.default.post(name: .moppetNavigateClean, object: nil)
@@ -114,7 +119,7 @@ struct HistoryView: View {
                     }
                 } label: {
                     HStack(spacing: Airi.space3) {
-                        let source = Self.resolvedSource(record)
+                        let source = resolvedSource(record)
                         Image(systemName: source.icon)
                             .font(.system(size: 15, weight: .light))
                             .foregroundStyle(Airi.primary)
@@ -289,7 +294,14 @@ struct HistoryView: View {
         let operation = NSPrintOperation(view: textView, printInfo: printInfo)
         operation.showsPrintPanel = false
         operation.showsProgressPanel = false
-        operation.run()
+        if !operation.run() {
+            // A failed print operation must be visible, not silent — same
+            // treatment as the CSV/JSON export path above.
+            let alert = NSAlert()
+            alert.messageText = L("Export failed")
+            alert.informativeText = L("The PDF export did not complete.")
+            alert.runModal()
+        }
     }
 
     /// Plain-text audit report — one section per run, one line per path.
@@ -320,22 +332,8 @@ struct HistoryView: View {
 
     // MARK: - Helpers
 
-    /// Record icon by operation type (first section title decides).
-    /// Records written before `source` existed are mapped from their
-    /// section titles so old and new rows still show a menu badge.
-    static func resolvedSource(_ record: CleanRecord) -> RecordSource {
-        if let source = record.source { return source }
-        let key = record.sectionTitles.first ?? ""
-        if key.contains("Uninstall (batch)") { return .uninstallBatch }
-        if key.contains("Uninstall") { return .uninstall }
-        if key.contains("AI Agent") { return .aiAgent }
-        if key.contains("Analyze") { return .analyze }
-        if key.contains("Purge") { return .purge }
-        if key.contains("Slim") { return .slim }
-        if key.contains("Startup") { return .startup }
-        if key.contains("Optimize") { return .optimize }
-        return .clean
-    }
+    // resolvedSource(_:) lives beside RecordSource in Core/Models.swift —
+    // Core's CSV export calls it too, so it can't stay view-local.
 
     /// `/Users/sean/Library/...` → `~/Library/...` so rows stay readable.
     private static func abbreviate(_ path: String) -> String {

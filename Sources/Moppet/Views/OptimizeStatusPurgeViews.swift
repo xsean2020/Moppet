@@ -221,6 +221,11 @@ struct StatusView: View {
     /// UI 解耦 · 统一采样调度器): this view never calls a system API for
     /// the dashboard numbers.
     @State private var engine: StatusEngine
+    /// Smoke seam (`--smoke`, bug status-scenephase-pause-freezes-visible-window):
+    /// the engine is private @State and unreadable from outside the
+    /// hierarchy, but the engine OBJECT is shared into it — this hands the
+    /// harness the instance the scenePhase handler below pauses.
+    var smokeEngine: StatusEngine { engine }
     @State private var hoveredQuadrant: StatusQuadrant?
     @State private var selectedQuadrant: StatusQuadrant?
     @State private var boardScale: CGFloat = 2.0 / 3.0
@@ -298,8 +303,12 @@ struct StatusView: View {
         }
         .onChange(of: scenePhase) { _, phase in
             // Backgrounded/invisible windows keep paying the sampler's CPU
-            // for a user who can't see it — throttle to zero instead.
-            engine.paused = phase != .active
+            // for a user who can't see it — throttle to zero instead. Only
+            // .background counts as invisible: on macOS .inactive also covers
+            // a window that is fully on screen while the app isn't frontmost,
+            // and a dashboard frozen in view with no hint is worse than the
+            // sampler's idle cost.
+            engine.paused = phase == .background
         }
         .confirmationDialog(
             Text(String(format: L("Kill process (SIGTERM): %@ (pid %lld)?"),
@@ -930,9 +939,6 @@ struct StatusView: View {
         return Airi.success
     }
 
-
-    /// deepened the fade to the close-up's melt-to-black foot and de-white'd
-
     // MARK: - Quadrant detail card
 
     /// Click-through detail panel (requirement 十): one card whose rows swap
@@ -1227,6 +1233,23 @@ private struct ProcessRow: View {
 struct PurgeView: View {
     var onClose: (() -> Void)?
 
+    /// Smoke seam (--smoke, bug purgeview-purge-celebrates-zero-freed-on-total-failure):
+    /// drives the real purge() against canned artifacts INSIDE the live
+    /// hierarchy — @State can't be reached from outside it, so the smoke
+    /// harness hosts this view in an offscreen window (same shape as
+    /// PageRenderProbe) and lets the seam `.task` below run the flow. nil
+    /// (every production call site) makes the seam inert.
+    var smokeDrivePurge: [PurgeEngine.Artifact]? = nil
+
+    /// Smoke seam capture (see smokeDrivePurge): the pet-bus broadcast purge
+    /// finished with plus the result text, reported out of the live hierarchy.
+    struct SmokePurgeCapture {
+        let petState: PetState
+        let petMessage: String
+        let resultText: String?
+    }
+    static var smokeCapturedPurgeState: SmokePurgeCapture?
+
     @State private var roots: [URL] = []
     @State private var rootError: String?
     @State private var artifacts: [PurgeEngine.Artifact] = []
@@ -1302,6 +1325,24 @@ struct PurgeView: View {
             if roots.isEmpty {
                 roots = PurgeEngine.RootsStore.load() ?? PurgeEngine.defaultRoots()
             }
+        }
+        .task {
+            // Smoke seam only (see smokeDrivePurge): production never passes
+            // artifacts in, so this returns immediately there.
+            guard let drive = smokeDrivePurge else { return }
+            artifacts = drive
+            selected = Set(drive.map(\.id))
+            purge()
+            // purge()'s inner Task owns the completion: it ends with
+            // purging = false, so polling that flag observes the whole batch
+            // including the feedback lines.
+            for _ in 0..<300 where purging {
+                try? await Task.sleep(nanoseconds: 20_000_000)
+            }
+            Self.smokeCapturedPurgeState = SmokePurgeCapture(
+                petState: PetBus.shared.state,
+                petMessage: PetBus.shared.message,
+                resultText: resultText)
         }
     }
 
@@ -1463,6 +1504,10 @@ struct PurgeView: View {
                 purgeProgress?.done = index + 1
             }
             let freed = ok.reduce(0) { $0 + $1.0.bytes }
+            // requestedBytes = the user's selection sum INCLUDING failed
+            // artifacts (CleanRecord's "requested" semantics, same as the
+            // Clean paths); freed stays the actual removal.
+            let requested = chosen.reduce(0) { $0 + $1.bytes }
             var text = String(format: L("Removed %lld directories · %@ freed"), ok.count, freed.bytesFormatted)
             if !failed.isEmpty {
                 text += "\n" + String(format: L("%lld failed"), failed.count) + ": " +
@@ -1470,7 +1515,7 @@ struct PurgeView: View {
             }
             let record = CleanRecord(
                 date: Date(), sectionTitles: Array(Set(chosen.map(\.kind))).sorted(),
-                requestedBytes: freed, freedBytes: freed, itemCount: chosen.count,
+                requestedBytes: requested, freedBytes: freed, itemCount: chosen.count,
                 items: ok.map {
                     CleanRecordItem(path: $0.0.url.path, bytes: $0.0.bytes, mode: .permanent,
                                     success: true, error: nil)
@@ -1479,8 +1524,15 @@ struct PurgeView: View {
                                     success: false, error: $0.1)
                 }, source: .purge)
             HistoryStore.append(record)
-            UXFeedback.success()
-            PetBus.shared.say(String(format: L("Purged %@"), freed.bytesFormatted) + " 🧹", state: .celebrating)
+            // Celebrate only what actually left the disk — same success gate
+            // as UninstallView's batch path (if !outcome.trashed.isEmpty):
+            // when every artifact's purge fails, ok stays empty and freed is
+            // 0, so the pet must not announce "Purged 0 B 🧹" with the success
+            // haptic while History logs success:false for the same items.
+            if !ok.isEmpty {
+                UXFeedback.success()
+                PetBus.shared.say(String(format: L("Purged %@"), freed.bytesFormatted) + " 🧹", state: .celebrating)
+            }
             artifacts.removeAll { a in chosen.contains(where: { $0.id == a.id }) }
             selected = Set(artifacts.map(\.id))
             resultText = text

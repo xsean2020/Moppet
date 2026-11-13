@@ -682,7 +682,7 @@ enum NetworkEngine {
                 // and a fresh interface can answer 0, which means "unknown",
                 // not "perfect signal".
                 rssi: { let v = iface.rssiValue(); return v < 0 ? v : nil }(),
-                noise: { let v = iface.noiseMeasurement(); return v <= 0 ? v : nil }(),
+                noise: { let v = iface.noiseMeasurement(); return v < 0 ? v : nil }(),
                 channel: channel,
                 // CWChannelBand's Swift-imported case names don't compile as
                 // documented; the channel number is the reliable band signal
@@ -792,7 +792,11 @@ enum NetworkEngine {
                     seconds: Date().timeIntervalSince(start)))
             }
             let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
-            var request = URLRequest(url: URL(string: "https://\(host)/")!)
+            guard let url = URL(string: "https://\(host)/") else {
+                complete(nil) // Malformed host: report as a failed probe instead of crashing.
+                return
+            }
+            var request = URLRequest(url: url)
             request.timeoutInterval = timeout
             let task = session.dataTask(with: request) { _, _, _ in
                 // didFinishCollecting fires before the completion handler, so

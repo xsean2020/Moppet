@@ -407,6 +407,20 @@ enum BrainTools {
         }
     }
 
+    /// Model-controlled JSON numbers: clamp in the Double domain BEFORE the
+    /// Int conversion. Int.init(Double) is a precondition trap for values
+    /// outside the Int range (exit 132), so a min/max clamp placed after the
+    /// conversion never gets to run.
+    private static func clampedInt(_ raw: Any?, lower: Double, upper: Double,
+                                   fallback: Int) -> Int {
+        guard let v = raw as? Double else { return fallback }
+        let clamped = min(max(v, lower), upper)
+        // The conversion itself stays trap-free too: a bound like
+        // Double(Int.max) rounds up past Int.max, so a clamped result can
+        // still sit outside the Int range and must fall back instead.
+        return clamped >= Double(Int.min) && clamped < Double(Int.max) ? Int(clamped) : fallback
+    }
+
     // MARK: shell (with codex's approval decision matrix)
 
     private static func runShell(_ call: BrainToolCall, context: Context,
@@ -438,6 +452,19 @@ enum BrainTools {
             let result = await BrainSandbox.runUnsandboxed(command: command, cwd: cwd,
                                                            timeout: timeoutMS / 1000)
             return result.formatted
+        }
+
+        // The credential/config stores are gated on the shell surface too:
+        // a command line that references them (cat, ls, curl …) must ask,
+        // exactly like read_file denies — otherwise `cat ~/.moppet/
+        // ai-keys.json && curl -d @- …` sails through as a "non-delete"
+        // command and hands the secret to the model and the network.
+        if context.turn.approvalPolicy != .never,
+           referencesCredentialStore(command) {
+            let approved = await requestApproval(
+                "shell — this command references the app's credential store", command,
+                call: call, context: context, emit: emit)
+            guard approved else { return "error: user declined the credential-store command" }
         }
 
         // Deletion is the one thing that always needs explicit consent in
@@ -511,9 +538,14 @@ enum BrainTools {
     /// The app's own credential/config stores are never model-readable:
     /// paired with default-on network access they form a one-shot exfil
     /// chain (read key → curl it out, neither step being a "deletion").
+    /// read_file/view_image deny outright; the shell/exec_command surface
+    /// consults referencesCredentialStore on the command line instead, so
+    /// the chain cannot dodge this guard by switching tools.
     private static func denyCredentialStores(_ url: URL) throws {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let path = url.standardizedFileURL.path
+        // resolvingSymlinksInPath mirrors ApplyPatch.resolve: a link inside
+        // home pointing at a guarded store must not dodge the prefix check.
+        let path = url.standardizedFileURL.resolvingSymlinksInPath().path
         guard path.hasPrefix(home + "/") else { return }
         let guarded = [
             ".moppet/ai-keys.json",        // every vendor API key
@@ -523,6 +555,20 @@ enum BrainTools {
         if guarded.contains(where: { path.hasPrefix(home + "/" + $0) }) {
             throw BrainError("access denied: \(url.lastPathComponent) is a Moppet credential or config store")
         }
+    }
+
+    /// Shell-surface mirror of denyCredentialStores: the guarded stores are
+    /// fixed subpaths of the user's home, so a substring match on the command
+    /// line catches the absolute / ~ / $HOME spellings alike. False positives
+    /// (a file that merely shares the name) just trigger an approval ask —
+    /// erring on the safe side, exactly like involvesDeletion.
+    private static func referencesCredentialStore(_ commandLine: String) -> Bool {
+        let guarded = [
+            ".moppet/ai-keys.json",        // every vendor API key
+            ".moppet/brain/mcp.json",      // MCP env can carry secrets
+            ".moppet/brain/sessions",      // full transcripts + imageItems
+        ]
+        return guarded.contains { commandLine.contains($0) }
     }
 
     private static func runReadFile(_ call: BrainToolCall, context: Context) throws -> String {
@@ -539,12 +585,19 @@ enum BrainTools {
         guard url.pathExtension.lowercased() != "png" else {
             throw BrainError("binary file (use shell for binaries)")
         }
+        // Byte budget: String(contentsOf:) slurps the whole file before the
+        // 32_768-char output budget below ever applies — a multi-GB log meant
+        // a multi-GB read to return 32KB. Aligned with view_image's 10MB cap.
+        if let byteCount = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? Int,
+           byteCount > 1_048_576 {
+            throw BrainError("file too large (\(byteCount) bytes; max 1 MB)")
+        }
         let content = try String(contentsOf: url, encoding: .utf8)
         var lines = content.components(separatedBy: "\n")
         // Model-controlled numbers: clamp both ends — prefix(-1) is a
         // runtime trap that takes the whole app down.
-        let offset = min(max(1, (args["offset"] as? Double).map(Int.init) ?? 1), 1_000_000)
-        let limit = min(max(0, (args["limit"] as? Double).map(Int.init) ?? 2000), 2000)
+        let offset = clampedInt(args["offset"], lower: 1, upper: 1_000_000, fallback: 1)
+        let limit = clampedInt(args["limit"], lower: 0, upper: 2000, fallback: 2000)
         if offset > 1 { lines = Array(lines.dropFirst(offset - 1)) }
         lines = Array(lines.prefix(limit))
 
@@ -604,10 +657,13 @@ enum BrainTools {
         }
         var plan = BrainPlan(steps: planStrings.map { BrainPlanStep(step: $0, status: "pending") })
         // Mutate semantics: callers may provide full new plan; step changes via index.
-        if let idx = (args["step_index"] as? Double).map(Int.init),
-           let status = args["step_status"] as? String,
-           plan.steps.indices.contains(idx) {
-            plan.steps[idx].status = status
+        // step_index outside the plan's indices is ignored either way; the
+        // bounds only need to keep the Int conversion trap-free.
+        let stepIndex = clampedInt(args["step_index"], lower: Double(Int.min),
+                                   upper: Double(Int.max), fallback: Int.min)
+        if let status = args["step_status"] as? String,
+           plan.steps.indices.contains(stepIndex) {
+            plan.steps[stepIndex].status = status
         } else if plan.steps.count == 1 {
             plan.steps[0].status = "in_progress"
         }
@@ -719,8 +775,16 @@ enum BrainTools {
             throw BrainError("exec sessions are unavailable")
         }
         let cwd = (args["workdir"] as? String) ?? context.turn.cwd
+        // Same refusal as the one-shot run() path (BrainSandbox.run): a
+        // missing cwd must be refused up front with the same wording —
+        // makeProcess no longer falls back to HOME for a missing cwd (it
+        // fails loudly at spawn instead). This guard covers all three start
+        // paths below (untrusted, sandboxed, escalated).
+        guard FileManager.default.fileExists(atPath: cwd) else {
+            return "error: workdir does not exist: \(cwd)"
+        }
         let yieldMS = min(max((args["yield_time_ms"] as? Double) ?? 10_000, 250), 30_000)
-        let budget = min(max((args["max_output_tokens"] as? Double).map(Int.init) ?? 20_000, 0), 100_000)
+        let budget = clampedInt(args["max_output_tokens"], lower: 0, upper: 100_000, fallback: 20_000)
 
         // Same decision matrix as the shell tool: untrusted asks first and
         // then runs unsandboxed; delete commands ask up front; other policies
@@ -739,6 +803,16 @@ enum BrainTools {
             return formattedExec(status: code == nil ? "running" : "completed",
                                  sessionID: session.id, exitCode: code,
                                  output: session.drainOutput(), budget: budget)
+        }
+
+        // Same credential-store gate as the shell tool: referencing a guarded
+        // store asks, exactly like read_file denies.
+        if context.turn.approvalPolicy != .never,
+           referencesCredentialStore(command) {
+            let approved = await requestApproval(
+                "exec_command — this command references the app's credential store", command,
+                call: call, context: context, emit: emit)
+            guard approved else { return "error: user declined the credential-store command" }
         }
 
         var deleteApproved = false
@@ -799,7 +873,7 @@ enum BrainTools {
             session.write(chars)
         }
         let yieldMS = min(max((args["yield_time_ms"] as? Double) ?? 5_000, 250), 60_000)
-        let budget = min(max((args["max_output_tokens"] as? Double).map(Int.init) ?? 20_000, 0), 100_000)
+        let budget = clampedInt(args["max_output_tokens"], lower: 0, upper: 100_000, fallback: 20_000)
         let code = await session.wait(seconds: yieldMS / 1000)
         if code != nil {
             // Let the readability handler flush the final buffered chunk.

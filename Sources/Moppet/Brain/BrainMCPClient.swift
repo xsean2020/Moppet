@@ -59,7 +59,6 @@ final class BrainMCPClient: @unchecked Sendable {
     private var pending: [(id: Int, continuation: CheckedContinuation<[String: Any], Error>)] = []
     private var nextID = 1
     let serverName: String
-    private(set) var tools: [ToolInfo] = []
 
     init(serverName: String, config: ServerConfig) throws {
         self.serverName = serverName
@@ -170,7 +169,10 @@ final class BrainMCPClient: @unchecked Sendable {
                 self.pending.append((id, continuation))
                 var payload = data
                 payload.append(Data("\n".utf8))
-                self.stdinPipe.fileHandleForWriting.write(payload)
+                // Throwing variant (BrainExecSession.swift write): a dead pipe
+                // raises an uncatchable exception on the deprecated write(_:)
+                // and kills the process (134) — swallow it instead.
+                try? self.stdinPipe.fileHandleForWriting.write(contentsOf: payload)
                 let idCopy = id
                 DispatchQueue.global().asyncAfter(deadline: .now() + Self.requestTimeout) { [weak self] in
                     guard let self else { return }
@@ -200,7 +202,10 @@ final class BrainMCPClient: @unchecked Sendable {
         if let data = try? JSONSerialization.data(withJSONObject: notification) {
             var payload = data
             payload.append(Data("\n".utf8))
-            queue.async { self.stdinPipe.fileHandleForWriting.write(payload) }
+            queue.async {
+                guard self.process.isRunning else { return }
+                try? self.stdinPipe.fileHandleForWriting.write(contentsOf: payload)
+            }
         }
     }
 
@@ -208,16 +213,14 @@ final class BrainMCPClient: @unchecked Sendable {
     func listTools() async throws -> [ToolInfo] {
         let result = try await request("tools/list", params: [String: Any]())
         guard let toolArray = result["tools"] as? [[String: Any]] else {
-            tools = []
             return []
         }
-        tools = toolArray.compactMap { dict in
+        return toolArray.compactMap { dict in
             guard let name = dict["name"] as? String else { return nil }
             let description = dict["description"] as? String ?? ""
             let schema = dict["inputSchema"] as? [String: Any] ?? ["type": "object"]
             return ToolInfo(name: name, description: description, schema: schema)
         }
-        return tools
     }
 
     func callTool(name: String, arguments: [String: Any]) async throws -> String {

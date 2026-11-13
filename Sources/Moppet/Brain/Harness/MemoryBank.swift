@@ -103,11 +103,19 @@ enum MemoryBank {
 
     static func indexText(facts: [MemoryFact]? = nil) -> String {
         let entries = facts ?? self.facts()
+        // cache line 替换语义：容量不变，谁热谁排前面——hits 只改排序永不改
+        // 内容（防线 4），增删改仍全走 write 门禁。
+        let table = hits()
+        let sorted = entries.sorted { lhs, rhs in
+            let lh = table[lhs.slug] ?? 0, rh = table[rhs.slug] ?? 0
+            if lh != rh { return lh > rh }
+            return lhs.updated > rhs.updated
+        }
         var lines = ["# 记忆索引", ""]
-        if entries.isEmpty {
+        if sorted.isEmpty {
             lines.append("（暂无记忆。需要时用 recall 查询。）")
         } else {
-            for fact in entries {
+            for fact in sorted {
                 let cue = fact.cue.count > 28 ? String(fact.cue.prefix(28)) + "…" : fact.cue
                 lines.append("- \(cue) → \(fact.path)")
             }
@@ -133,23 +141,14 @@ enum MemoryBank {
 
     // MARK: - LRU
 
-    private static var hitsURL: URL { GrowthPaths.root.appendingPathComponent("memory-hits.json") }
-
+    /// 命中表走 L2 缓存（recall 每次命中的 read+rewrite 全文件 → 内存计数 +
+    /// 节流落盘 memory-hits.json；根切换/跨天由缓存失效闸处理）。
     static func hits() -> [String: Int] {
-        guard let text = GrowthPaths.read(hitsURL),
-              let data = text.data(using: .utf8),
-              let decoded = try? JSONDecoder().decode([String: Int].self, from: data) else {
-            return [:]
-        }
-        return decoded
+        BrainMemoryCache.memoryHits()
     }
 
     static func recordHit(_ slug: String) {
-        var table = hits()
-        table[slug, default: 0] += 1
-        if let data = try? JSONEncoder().encode(table) {
-            GrowthPaths.write(String(decoding: data, as: UTF8.self), to: hitsURL)
-        }
+        BrainMemoryCache.recordMemoryHit(slug)
     }
 
     /// Evict least-recently-recalled, then oldest. Called after every write.

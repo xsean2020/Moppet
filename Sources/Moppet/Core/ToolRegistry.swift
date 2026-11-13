@@ -342,6 +342,10 @@ enum ToolRegistry {
             let roots = (strArray(args, "roots") ?? []).map { URL(fileURLWithPath: ($0.hasPrefix("~") ? NSHomeDirectory() + $0.dropFirst() : $0)) }
             let effective = roots.isEmpty ? PurgeEngine.defaultRoots() : roots
             guard !effective.isEmpty else { return "No developer roots found." }
+            // Purge_artifacts has no roots parameter — its member check
+            // unions these with defaultRoots() so every artifact this tool
+            // reports under caller-supplied roots stays purgeable.
+            PurgeEngine.ToolRootsStore.save(effective)
             let artifacts = await PurgeEngine.scan(roots: effective)
             guard !artifacts.isEmpty else { return "No project artifacts found." }
             let total = artifacts.reduce(0) { $0 + $1.bytes }
@@ -356,13 +360,42 @@ enum ToolRegistry {
             params: [Param("paths", "array", "Absolute artifact directory paths from find_project_artifacts", required: true)],
             destructive: true
         ) { args, _, _ in
-            guard let paths = strArray(args, "paths"), !paths.isEmpty else {
-                throw ToolError(message: "paths required")
+            guard let requested = strArray(args, "paths"), !requested.isEmpty else {
+                throw ToolError(message: "paths required — run find_project_artifacts and pass the exact paths")
             }
-            let artifacts = paths.map {
-                PurgeEngine.Artifact(url: URL(fileURLWithPath: $0), kind: "artifact", bytes: 0, projectPath: "-")
+            // Scope params never silently widen (HANDOFF §6.22): unknown
+            // paths are an error listing what IS available. Same source check
+            // as clean_orphans/slim_apps — only paths the current scan reports
+            // as regenerable build output may be purged. The scan covers the
+            // default developer roots PLUS the roots of the caller's last
+            // find_project_artifacts call (custom roots are legal there and
+            // this tool has no roots parameter — without them an artifact
+            // find just reported could never match).
+            var scanRoots = PurgeEngine.defaultRoots()
+            for root in PurgeEngine.ToolRootsStore.load() ?? []
+            where !scanRoots.contains(where: { $0.path == root.path }) {
+                scanRoots.append(root)
             }
-            let results = PurgeEngine.purge(artifacts)
+            let available = await PurgeEngine.scan(roots: scanRoots)
+            var picks: [PurgeEngine.Artifact] = []
+            var unknown: [String] = []
+            for path in requested {
+                if let match = available.first(where: { $0.url.path == path }) {
+                    picks.append(match)
+                } else {
+                    unknown.append(path)
+                }
+            }
+            if !unknown.isEmpty {
+                throw ToolError(message: """
+                not a known regenerable artifact (outside the scanned roots, unknown, or already removed): \(unknown.joined(separator: ", ")).
+                Run find_project_artifacts on the roots you care about first — purge accepts what it reports. Available: \(available.map { $0.url.path }.joined(separator: "\n"))
+                """)
+            }
+            // Detached like the brew_cleanup walks above and
+            // OptimizeStatusPurgeViews.purge — recursive removal of large
+            // trees must not sit on a cooperative thread.
+            let results = await Task.detached { PurgeEngine.purge(picks) }.value
             let ok = results.filter { $0.1 == nil }
             let freedText = "\(ok.count) directories removed"
             let failures = results.filter { $0.1 != nil }
@@ -398,9 +431,9 @@ enum ToolRegistry {
 
         list.append(Tool(
             name: "uninstall_app",
-            description: "Move an application to the Trash, optionally including its user data (preferences/caches/containers). App goes to Trash — recoverable. Destructive — confirm with the user first.",
+            description: "Permanently delete an application, optionally including its user data (preferences/caches/containers). Deleted files are unrecoverable. Destructive — confirm with the user first.",
             params: [
-                Param("app_path", "string", "Absolute path of the .app bundle", required: true),
+                Param("app_path", "string", "Absolute path of the .app bundle, exactly as returned by list_apps", required: true),
                 Param("remove_data", "boolean", "Also remove related user data (default false)"),
             ],
             destructive: true
@@ -410,18 +443,36 @@ enum ToolRegistry {
             }
             // Absolute + standard roots only: a relative path resolved against
             // the process cwd, and any user-writable .app anywhere on disk
-            // could be trashed by mistake.
+            // could be trashed by mistake. /System/Applications stays out —
+            // same exclusion as UninstallEngine.listApps: the SIP volume
+            // rejects recycle, so those uninstalls can only fail.
             guard appPath.hasPrefix("/") else {
                 throw ToolError(message: "app_path must be absolute")
             }
             let url = URL(fileURLWithPath: appPath).standardizedFileURL
             let home = FileManager.default.homeDirectoryForCurrentUser.path
-            let allowedRoots = ["/Applications/", "/System/Applications/", home + "/Applications/"]
+            let allowedRoots = ["/Applications/", home + "/Applications/"]
             guard allowedRoots.contains(where: { url.path.hasPrefix($0) }) else {
                 throw ToolError(message: "app_path must live under /Applications or ~/Applications")
             }
             guard FileManager.default.fileExists(atPath: appPath) else {
                 throw ToolError(message: "app not found: \(appPath)")
+            }
+            // Scope params never silently widen (HANDOFF §6.22) — same
+            // exact-match-against-scan discipline as slim_apps/clean_orphans.
+            // The scan surface (list_apps → UninstallEngine.listApps) only
+            // ever enumerates TOP-LEVEL .app bundles, but the prefix check
+            // above passes any nesting depth, so a host.app/Contents/PlugIns/
+            // helper.app would slip through and the bundle removal (whitelist
+            // only — checkDeletable can't gate /Applications) would hollow
+            // out the host bundle. Unknown paths are an error listing what
+            // IS available.
+            let available = UninstallEngine.listApps()
+            guard available.contains(where: { $0.url.path == url.path }) else {
+                throw ToolError(message: """
+                not an uninstallable app (list_apps only scans top-level .app bundles under /Applications or ~/Applications): \(appPath).
+                Available: \(available.map(\.url.path).joined(separator: "\n"))
+                """)
             }
             let removeData = bool(args, "remove_data") ?? false
             let files: [UninstallEngine.RelatedFile]
@@ -438,7 +489,7 @@ enum ToolRegistry {
                 url: url, bundleID: Bundle(url: url)?.bundleIdentifier, bytes: 0)
             let result = await UninstallEngine.uninstall(app: entry, files: files, removeData: removeData)
             if result.appTrashed {
-                return "Moved to Trash\(removeData ? " with \(result.removedFiles.count - 1) related files" : "")."
+                return "Permanently deleted\(removeData ? " with \(result.removedFiles.count - 1) related files" : "")."
             }
             throw ToolError(message: "failed: \(result.failed.first?.1 ?? "unknown")")
         })
@@ -698,9 +749,12 @@ enum ToolRegistry {
                 date: Date(), sectionTitles: ["Space Hogs"],
                 requestedBytes: 0, freedBytes: 0, itemCount: dates.count,
                 items: dates.map { date in
-                    // Failure strings are "date: message" — prefix match
-                    // recovers the per-date success flag for the audit row.
-                    let failure = failures.first { $0.hasPrefix(date) }
+                    // Failure strings are "date: message" — prefix match on
+                    // the full "date: " head (delimiter included) recovers
+                    // the per-date success flag for the audit row. A bare
+                    // hasPrefix(date) would also match a longer token that
+                    // embeds this date as a string prefix.
+                    let failure = failures.first { $0.hasPrefix(date + ": ") }
                     return CleanRecordItem(path: "tmutil deletelocalsnapshots \(date)", bytes: 0,
                                            mode: .permanent, success: failure == nil,
                                            error: failure)
@@ -716,11 +770,19 @@ enum ToolRegistry {
             params: [], destructive: true
         ) { _, _, _ in
             let output = try await DockerEngine.prune()
+            // Measured accounting, same contract as SystemHogsView.runConfirmed:
+            // empty output = the prune removed nothing, so 0 is a fact.
+            // Otherwise parse the "Total reclaimed space:" line — and when
+            // the output carries no such line, mark the run unmeasured
+            // instead of writing 0 as if it were a measurement.
+            let reclaimed = output.isEmpty ? 0 : DockerEngine.reclaimedBytes(in: output)
             HistoryStore.append(CleanRecord(
                 date: Date(), sectionTitles: ["Space Hogs"],
-                requestedBytes: 0, freedBytes: 0, itemCount: 1,
-                items: [CleanRecordItem(path: "docker system prune", bytes: 0,
-                                        mode: .permanent, success: true, error: nil)],
+                requestedBytes: reclaimed ?? 0, freedBytes: reclaimed ?? 0, itemCount: 1,
+                items: [CleanRecordItem(path: "docker system prune", bytes: reclaimed ?? 0,
+                                        mode: .permanent, success: true,
+                                        error: reclaimed == nil
+                                            ? "unmeasured — docker output had no reclaim amount" : nil)],
                 source: .hogs))
             return output.isEmpty ? "Prune finished — nothing to remove." : output
         })
@@ -730,11 +792,20 @@ enum ToolRegistry {
             description: "Run `brew cleanup`: removes old Cellar versions and expired downloads. Rollback means reinstalling. Confirm with the user first.",
             params: [], destructive: true
         ) { _, _, _ in
+            // Measured accounting, same contract as SystemHogsView.runConfirmed:
+            // diff the real Cellar+cache footprint around the run — the
+            // dry-run preview estimates what WOULD go (and may be stale by
+            // execution time), while this measures what actually left. The
+            // walks are detached: cleanupFootprint is an uncached recursive
+            // walk and must not sit on a cooperative thread across it.
+            let before = await Task.detached { HomebrewEngine.cleanupFootprint() }.value
             let output = try await HomebrewEngine.run()
+            let after = await Task.detached { HomebrewEngine.cleanupFootprint() }.value
+            let freed = max(0, before - after)
             HistoryStore.append(CleanRecord(
                 date: Date(), sectionTitles: ["Space Hogs"],
-                requestedBytes: 0, freedBytes: 0, itemCount: 1,
-                items: [CleanRecordItem(path: "brew cleanup", bytes: 0,
+                requestedBytes: freed, freedBytes: freed, itemCount: 1,
+                items: [CleanRecordItem(path: "brew cleanup", bytes: freed,
                                         mode: .permanent, success: true, error: nil)],
                 source: .hogs))
             return output.isEmpty ? "brew cleanup finished." : output
@@ -837,7 +908,7 @@ enum ToolRegistry {
 
         list.append(Tool(
             name: "network_optimize",
-            description: "Apply a network fix with a pre-flight plan, verification, before/after measurement and AUTOMATIC ROLLBACK when the measurement shows no improvement. Actions: dns-switch (needs dns=<ip,…>), dns-flush, proxy-off (stale PAC), mtu-fix (default 1400; admin), noop (self-test, changes nothing). Returns before/after per metric with improved/rolledBack — read it before claiming success.",
+            description: "Apply a network fix with a pre-flight plan, verification, before/after measurement and AUTOMATIC ROLLBACK when the measurement shows no improvement (proxy-off is the exception: it is kept on the verified PAC state, its proxy-free measurement is informational only). Actions: dns-switch (needs dns=<ip,…>), dns-flush, proxy-off (stale PAC), mtu-fix (default 1400; admin), noop (self-test, changes nothing). Returns before/after per metric with improved/rolledBack — read it before claiming success.",
             params: [
                 Param("action", "string", "Fix to apply", required: true,
                       enums: ["dns-switch", "dns-flush", "proxy-off", "mtu-fix", "noop"]),

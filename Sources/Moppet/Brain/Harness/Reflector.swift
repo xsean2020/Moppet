@@ -227,8 +227,10 @@ enum Reflector {
     /// contract) — an experience resting on a `confounded` edit must not
     /// become a rule.
     static func parseExperience(_ text: String) -> Lesson? {
+        // 乱序（</experience> 先于 <experience>）是格式错误 → nil，不是运行时陷阱。
         guard let start = text.range(of: "<experience>"),
-              let end = text.range(of: "</experience>") else { return nil }
+              let end = text.range(of: "</experience>"),
+              end.lowerBound > start.upperBound else { return nil }
         let block = text[start.upperBound..<end.lowerBound]
         var fields = fields(in: block, keys: ["cue", "lesson", "evidence", "confidence", "verdict"])
         if fields["verdict"] == nil {
@@ -261,31 +263,17 @@ enum Reflector {
 
     /// `verdict:` from the `<edits>` block, if any.
     static func editVerdict(in text: String) -> String? {
+        // 乱序（</edits> 先于 <edits>）同 parseExperience：格式错误 → nil。
         guard let start = text.range(of: "<edits>"),
-              let end = text.range(of: "</edits>") else { return nil }
+              let end = text.range(of: "</edits>"),
+              end.lowerBound > start.upperBound else { return nil }
         return fields(in: text[start.upperBound..<end.lowerBound], keys: ["verdict"])["verdict"]?.lowercased()
     }
 
     /// One non-agentic completion: no tools, no file access. Evidence is inlined
     /// because the reflector has no tool loop (documented deviation, §5.7).
+    /// 实现已抽到 BrainOneShot（三态裁决器 / 进化节拍器共用同一条通道）。
     static func complete(system: String, user: String, model: BrainModel) async -> String? {
-        do {
-            let stream = try await model.streamTurn(
-                system: system, developer: "",
-                history: [.message(role: "user", content: user)],
-                specs: [])
-            var text = ""
-            for try await event in stream {
-                switch event {
-                case .textDelta(let delta): text += delta
-                case .completed(let message, _):
-                    if let message, !message.isEmpty { text = message }
-                case .toolCall: break   // never dispatched
-                }
-            }
-            return text.trimmingCharacters(in: .whitespacesAndNewlines)
-        } catch {
-            return nil
-        }
+        await BrainOneShot.complete(system: system, user: user, model: model)
     }
 }

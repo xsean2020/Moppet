@@ -193,7 +193,13 @@ enum OptimizeEngine {
         },
     ]
 
-    @MainActor
+    /// NOT @MainActor on purpose: `Moppet --mcp` (stdio) blocks the main
+    /// thread in readLinesHandler's semaphore until EOF, so a MainActor hop
+    /// can never run and every run_optimize call would hang the whole
+    /// connection — the same reason batchUninstall is nonisolated
+    /// (UninstallEngine). The catalog closures only call nonisolated
+    /// helpers; shellWithAdmin wraps its own MainActor.run around the
+    /// NSAppleScript admin prompt.
     static func run(taskID: String) async throws -> String {
         guard let task = catalog.first(where: { $0.id == taskID }) else {
             throw NSError(domain: "optimize", code: 1,

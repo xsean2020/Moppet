@@ -783,7 +783,10 @@ private final class LoopbackCallbackListener: @unchecked Sendable {
                 tools.append(["type": "web_search"])
             }
 
-            var input: [[String: Any]] = [encodeItem(.message(role: "developer", content: developer))[0]]
+            var input: [[String: Any]] = []
+            if !developer.isEmpty {
+                input.append(contentsOf: encodeItem(.message(role: "developer", content: developer)))
+            }
             for item in history {
                 input.append(contentsOf: encodeItem(item))
             }

@@ -20,8 +20,28 @@ enum L10n {
 
     static var current: Language {
         get { Language(rawValue: UserDefaults.standard.string(forKey: languageKey) ?? "system") ?? .system }
-        set { UserDefaults.standard.set(newValue.rawValue, forKey: languageKey) }
+        set {
+            UserDefaults.standard.set(newValue.rawValue, forKey: languageKey)
+            // Language switch: drop the cached formatters. Keying on the
+            // resolved code already stops old entries being hit — this just
+            // frees them right away.
+            dateLock.lock()
+            dateFormatters.removeAll()
+            relativeFormatters.removeAll()
+            dateLock.unlock()
+        }
     }
+
+    /// Cached per (resolved code, dateStyle, timeStyle) — DateFormatter
+    /// construction is expensive and every history/session row formats a
+    /// date. Guarded by a lock: callers exist off the main thread
+    /// (ToolRegistry, ChatSessionStore) and DateFormatter is not
+    /// thread-safe, so formatting is serialized under the same lock.
+    private static let dateLock = NSLock()
+    private static var dateFormatters: [String: DateFormatter] = [:]
+
+    /// Same deal for the relative-age formatter (one per resolved code).
+    private static var relativeFormatters: [String: RelativeDateTimeFormatter] = [:]
 
     private static var resolvedCode: String {
         switch current {
@@ -47,10 +67,16 @@ enum L10n {
     static func date(_ date: Date,
                      dateStyle: DateFormatter.Style = .medium,
                      timeStyle: DateFormatter.Style = .short) -> String {
+        dateLock.lock(); defer { dateLock.unlock() }
+        let key = "\(resolvedCode)-\(dateStyle.rawValue)-\(timeStyle.rawValue)"
+        if let cached = dateFormatters[key] {
+            return cached.string(from: date)
+        }
         let formatter = DateFormatter()
         formatter.locale = locale
         formatter.dateStyle = dateStyle
         formatter.timeStyle = timeStyle
+        dateFormatters[key] = formatter
         return formatter.string(from: date)
     }
 
@@ -61,9 +87,19 @@ enum L10n {
         guard interval >= 0, interval < 7 * 24 * 60 * 60 else {
             return self.date(date)
         }
+        // Cached per resolved code under the same lock as `date` —
+        // RelativeDateTimeFormatter construction is not cheap either and
+        // this runs on every history row. The lock is taken here only (the
+        // fallback above delegates to `date`, which takes it itself).
+        dateLock.lock(); defer { dateLock.unlock() }
+        let key = resolvedCode
+        if let cached = relativeFormatters[key] {
+            return cached.localizedString(for: date, relativeTo: Date())
+        }
         let formatter = RelativeDateTimeFormatter()
         formatter.locale = locale
         formatter.unitsStyle = .full
+        relativeFormatters[key] = formatter
         return formatter.localizedString(for: date, relativeTo: Date())
     }
 
@@ -393,6 +429,8 @@ private let zh: [String: String] = [
     "Intel code": "Intel 代码",
     "Slim %lld apps?": "瘦身 %lld 个应用？",
     "Intel slices (%@) will be removed from verified copies; originals move to the Trash as the rollback. Apps re-signed ad-hoc may ask for confirmation on first launch.": "将从校验通过的副本中移除 Intel 切片（%@）；原件移入废纸篓作为回滚保障。ad-hoc 重签的应用首次启动可能要求确认。",
+    "Apple Silicon — removing Intel code is safe after verification": "Apple Silicon——校验通过后移除 Intel 代码是安全的",
+    "Intel Mac — slimming is disabled (removing x86_64 would leave apps unusable here)": "Intel Mac——瘦身已禁用（移除 x86_64 会让应用在这台机器上无法使用）",
     // chat transcript
     "writing": "写入中", "Other": "其他", "Plan": "计划", "output": "输出",
     "\"%@\" and its rollout history will be removed. This cannot be undone.": "“%@”及其 rollout 历史将被删除，无法撤销。",
@@ -702,6 +740,7 @@ private let zh: [String: String] = [
     "Export history as PDF": "把历史导出为 PDF",
     "Export history as CSV": "把历史导出为 CSV", "Export history as JSON": "把历史导出为 JSON",
     "Export failed": "导出失败",
+    "The PDF export did not complete.": "PDF 导出未完成",
     "Exported %@ · %lld runs": "导出于 %1$@ · %2$lld 次清理",
     "Freed %@ in %lld paths": "释放 %1$@，共 %2$lld 个路径",
     "Moppet — Clean History Export": "Moppet — 清理历史导出",
@@ -735,10 +774,15 @@ private let zh: [String: String] = [
     "Daily spend limit": "每日消耗上限",
     "Hard cap on what the growth loop may spend per day — it stops once the cap is reached.":
         "成长循环每天可消耗的硬性上限，达到上限后立即停止。",
+    "Canary: v%lld (%@) is being watched — auto-rollback fires on 2 bad turns in a row or a 20%% regression":
+        "金丝雀：v%lld（%@）正在被观察——连续 2 轮表现不佳或回退超过 20%%，将自动回滚",
+    "Last 7 days: %lld turns, %lld needed a retry": "最近 7 天：%lld 轮，其中 %lld 轮需要重试",
     // Analyze — delete progress overlay
     "Deleting…": "正在删除…",
     "Those paths are protected — nothing was deleted.": "这些路径受保护，没有删除任何内容。",
     "Nothing was deleted — those paths are protected or in use.":
         "没有删除任何内容 —— 这些路径受保护或正在被占用。",
     "Some contents could not be deleted": "部分内容无法删除",
+    // EvolutionHeartbeat（P3 定时自我进化）
+    "Evolution sweep: distilled 1 new lesson": "进化巡检完成：沉淀 1 条新经验",
 ]

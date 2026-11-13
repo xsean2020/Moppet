@@ -121,7 +121,16 @@ enum OrphanResidueEngine {
         let installedIDs = Self.installedBundleIDs()
         let fm = FileManager.default
         let cutoff = Date().addingTimeInterval(-Double(staleDays) * 24 * 3600)
-        var candidates: [Candidate] = []
+        // Everything needed to build the Candidate once its size lands —
+        // classification runs serially here, sizing happens windowed below.
+        struct Pending {
+            let index: Int
+            let bundleID: String
+            let kind: String
+            let url: URL
+            let modified: Date?
+        }
+        var pending: [Pending] = []
         var index = 0
 
         for (root, kind) in scanRoots {
@@ -142,24 +151,55 @@ enum OrphanResidueEngine {
                 // A deletion candidate must pass the safety layer (the
                 // Preferences category needs the bundle-scoped exemption).
                 guard deletable(url, bundleID: bundleID) else { continue }
-                let bytes = await ScanEngine.parallelSize(of: url).bytes
-                guard bytes > 0 else { continue }
-                candidates.append(Candidate(
-                    id: "\(bundleID)#\(kind)#\(index)",
-                    url: url, bundleID: bundleID, kind: kind,
-                    bytes: bytes, lastModified: modified))
+                pending.append(Pending(
+                    index: index, bundleID: bundleID, kind: kind,
+                    url: url, modified: modified))
             }
+        }
+
+        // Size the survivors in an 8-wide sliding window instead of one
+        // await per entry (SpaceEngine's ceiling; `parallelSize` itself
+        // fans out 8 per level). Results are keyed by entry index and the
+        // candidates are rebuilt in `pending` order, so ids and the
+        // pre-sort sequence match the serial version exactly.
+        let maxInFlight = 8
+        var next = pending.makeIterator()
+        var sizes: [Int: Int64] = [:]
+        await withTaskGroup(of: (Int, Int64).self) { group in
+            for _ in 0..<maxInFlight {
+                guard let item = next.next() else { break }
+                group.addTask {
+                    let bytes = await ScanEngine.parallelSize(of: item.url).bytes
+                    return (item.index, bytes)
+                }
+            }
+            for await (slot, bytes) in group {
+                sizes[slot] = bytes
+                if let item = next.next() {
+                    group.addTask {
+                        let bytes = await ScanEngine.parallelSize(of: item.url).bytes
+                        return (item.index, bytes)
+                    }
+                }
+            }
+        }
+
+        var candidates: [Candidate] = []
+        for item in pending {
+            guard let bytes = sizes[item.index], bytes > 0 else { continue }
+            candidates.append(Candidate(
+                id: "\(item.bundleID)#\(item.kind)#\(item.index)",
+                url: item.url, bundleID: item.bundleID, kind: item.kind,
+                bytes: bytes, lastModified: item.modified))
         }
         return candidates.sorted { $0.bytes > $1.bytes }
     }
 
-    /// Same rule the uninstaller applies: SafetyGuard verdict, with ONE
-    /// exemption for a preference plist scoped to the orphan's own bundle id.
+    /// Same rule the uninstaller applies: SafetyGuard verdict, with the ONE
+    /// shared bundle-preference exemption (a whitelist hit always rejects).
     static func deletable(_ url: URL, bundleID: String) -> Bool {
         if SafetyGuard.checkDeletable(url).allowed { return true }
-        let name = url.lastPathComponent
-        return url.path.contains("/Library/Preferences/")
-            && (name == "\(bundleID).plist" || name.hasPrefix(bundleID + "."))
+        return UninstallEngine.isBundlePreferenceExempt(url, bundleID: bundleID)
     }
 
     /// Bundle ids of every installed app (user + system Applications roots).

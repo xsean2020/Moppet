@@ -58,19 +58,40 @@ enum UninstallEngine {
         return entries.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     }
 
-    /// Sizes apps in parallel (off the view); returns id → bytes.
+    /// Sizes apps in an 8-wide sliding window (off the view); returns id → bytes.
     static func sizeApps(_ apps: [AppEntry],
                          progress: @escaping @Sendable (Int, Int) -> Void = { _, _ in }) async -> [String: Int64] {
-        await withTaskGroup(of: (String, Int64).self) { group in
-            for (index, app) in apps.enumerated() {
+        // Same ceiling as OrphanResidueEngine / ScanEngine: `parallelSize`
+        // itself fans out 8 per level, so an unbounded group of app walks
+        // multiplied that out. Results stay keyed by app.id, so the output
+        // dictionary is unchanged from the unbounded version.
+        let maxInFlight = 8
+        var next = apps.makeIterator()
+        var launched = 0
+        return await withTaskGroup(of: (String, Int64).self) { group in
+            for _ in 0..<maxInFlight {
+                guard let app = next.next() else { break }
+                let slot = launched
+                launched += 1
                 group.addTask {
                     let bytes = await ScanEngine.parallelSize(of: app.url).bytes
-                    await MainActor.run { progress(index + 1, apps.count) }
+                    await MainActor.run { progress(slot + 1, apps.count) }
                     return (app.id, bytes)
                 }
             }
             var sizes: [String: Int64] = [:]
-            for await (id, bytes) in group { sizes[id] = bytes }
+            for await (id, bytes) in group {
+                sizes[id] = bytes
+                if let app = next.next() {
+                    let slot = launched
+                    launched += 1
+                    group.addTask {
+                        let bytes = await ScanEngine.parallelSize(of: app.url).bytes
+                        await MainActor.run { progress(slot + 1, apps.count) }
+                        return (app.id, bytes)
+                    }
+                }
+            }
             return sizes
         }
     }
@@ -79,6 +100,16 @@ enum UninstallEngine {
 
     static func relatedFiles(appName: String, bundleID: String?) -> [RelatedFile] {
         guard let bundleID, !bundleID.isEmpty else { return [] }
+        // The bundle id is whatever the app's Info.plist declares — never
+        // validated by macOS. Interpolated system candidates like
+        // "/Library/Caches/\(bundleID)" raw-prefix /Library/ and pass the
+        // fileExists gate below (the KERNEL resolves ".."), so a hostile id
+        // "../../Users/<victim>" yields "system caches (admin)" rows whose
+        // resolved path lives OUTSIDE /Library — exactly what
+        // removeSystemLeftovers' root rm -rf must never see. Reject ids
+        // carrying ".." up front (SafetyGuard.checkDeletable step 1); such a
+        // string can never name a real bundle anyway.
+        guard !bundleID.contains("..") else { return [] }
         let home = FileManager.default.homeDirectoryForCurrentUser
         let fm = FileManager.default
         // User-level hidden directories, by bundle id AND by app name.
@@ -133,11 +164,10 @@ enum UninstallEngine {
             // A bundle-scoped preference plist IS deletable even though
             // ~/Library/Preferences is a protected category as a whole —
             // without the exemption the most common uninstall leftover was
-            // a dead locked row.
-            let bundleScopedPref = url.path.hasPrefix(home.path + "/Library/Preferences/")
-                && (url.lastPathComponent == "\(bundleID).plist"
-                    || url.lastPathComponent.hasPrefix(bundleID + "."))
-            let allowed = SafetyGuard.checkDeletable(url).allowed || bundleScopedPref
+            // a dead locked row. The shared exemption refuses a whitelist
+            // hit first, so "the whitelist never relaxes" holds here too.
+            let allowed = SafetyGuard.checkDeletable(url).allowed
+                || isBundlePreferenceExempt(url, bundleID: bundleID)
             results.append(RelatedFile(
                 url: url, bytes: bytes, kind: kind,
                 deletable: userLevel && allowed))
@@ -157,8 +187,17 @@ enum UninstallEngine {
             guard let entries = try? fm.contentsOfDirectory(atPath: root.path) else { continue }
             for entry in entries {
                 let p = root.appendingPathComponent(entry)
-                guard let text = try? String(contentsOf: p, encoding: .utf8),
-                      text.contains(bundleID) else { continue }
+                // Same parse idiom as LaunchItemsEngine's scan: the plist is
+                // read as Data and decoded with PropertyListSerialization, so
+                // BINARY plists (the format launchd itself writes) are matched
+                // too — the old UTF-8 text scan silently skipped them.
+                guard let data = try? Data(contentsOf: p),
+                      let plist = try? PropertyListSerialization.propertyList(
+                          from: data, options: [], format: nil),
+                      plistReferencesBundleID(plist, bundleID) else { continue }
+                // Same file as a by-name candidate above → skip, or the second
+                // removeItem during uninstall would fail again.
+                guard seen.insert(p.path).inserted else { continue }
                 let kind = userLevel
                     ? "launch agent (references app)"
                     : (root.path.contains("Daemons") ? "system launch daemon (admin)"
@@ -169,6 +208,22 @@ enum UninstallEngine {
             }
         }
         return results
+    }
+
+    /// True when the parsed launchd plist references the bundle id ANYWHERE —
+    /// Label, program path, arguments, sockets — the same "contains" semantics
+    /// the old raw-text scan applied, but over the parsed plist.
+    private static func plistReferencesBundleID(_ plist: Any, _ bundleID: String) -> Bool {
+        switch plist {
+        case let dict as [String: Any]:
+            return dict.values.contains { plistReferencesBundleID($0, bundleID) }
+        case let array as [Any]:
+            return array.contains { plistReferencesBundleID($0, bundleID) }
+        case let text as String:
+            return text.contains(bundleID)
+        default:
+            return false
+        }
     }
 
     // MARK: - Permission error classification
@@ -182,7 +237,7 @@ enum UninstallEngine {
     static func friendlyRemoveReason(_ url: URL, _ error: Error) -> String {
         let ns = error as NSError
         let denied = Self.isPermissionDenied(error)
-        if denied, url.path.hasPrefix("/Applications") {
+        if denied, url.path.hasPrefix("/Applications/") {
             return L("Permission denied — macOS 15+ needs the App Management permission (Full Disk Access is not enough). System Settings → Privacy & Security → App Management")
         }
         return ns.localizedDescription
@@ -233,6 +288,15 @@ enum UninstallEngine {
     static func deleteBundleWithAdminFallback(
         _ url: URL, originalError: Error, fallback: Bool
     ) async -> BundleDeleteFallbackOutcome {
+        // Whitelist always wins (SafetyGuard's "never touch" contract): the
+        // root `rm -rf` below bypasses every user-land gate, so the callers'
+        // refusal is repeated here — elevation must never become the way a
+        // whitelisted bundle dies anyway. Whitelist only; the FULL
+        // checkDeletable stays out (/Applications is one of its hard-denied
+        // prefixes yet a legitimate uninstall target).
+        if SafetyGuard.isWhitelisted(url) {
+            return .failed("whitelisted by user")
+        }
         if fallback, isPermissionDenied(originalError) {
             do {
                 _ = try await OptimizeEngine.shellWithAdmin(
@@ -268,7 +332,13 @@ enum UninstallEngine {
         for (index, file) in files.enumerated() {
             let path = file.url.path
             progress?(index, total, file.url.lastPathComponent)
-            guard path.hasPrefix("/Library/") || path.hasPrefix("/private/var/db/receipts/") else {
+            // Root `rm -rf` gate — normalize like checkDeletable steps 1+2
+            // BEFORE the prefix test. The kernel resolves ".." (and the
+            // resolved path is what gets deleted), so the old raw-string
+            // prefix match let a hostile CFBundleIdentifier's
+            // "/Library/…/../../Users/…" row delete outside /Library.
+            guard SafetyGuard.isNormalizedPath(
+                path, within: ["/Library/", "/private/var/db/receipts/"]) else {
                 results.append((path, "not a system path"))
                 progress?(index + 1, total, file.url.lastPathComponent)
                 continue
@@ -294,25 +364,43 @@ enum UninstallEngine {
         var trashed: [(id: String, name: String)] = []
         var failed: [(name: String, reason: String)] = []
         var freedBytes: Int64 = 0
+        /// What the run REQUESTED: every selected app's size plus every
+        /// attempted related file's, INCLUDING items that failed — the same
+        /// selected-sum semantics the Clean/AI paths write into
+        /// CleanRecord.requestedBytes, so a run that requested more than it
+        /// freed keeps that gap in the audit field instead of the field
+        /// collapsing onto freedBytes.
+        var requestedBytes: Int64 = 0
         /// App-data sweep (withData): how many related files went away and
         /// how many bytes they held. Zero when the sweep was not requested.
         var relatedFiles: Int = 0
         var relatedBytes: Int64 = 0
     }
 
-    /// A related file is removable when SafetyGuard allows it, with ONE
-    /// exemption: a preference plist scoped to this bundle. ~/Library/
-    /// Preferences is a protected category as a whole, but the app's own
-    /// `<bundleid>.plist` / `<bundleid>.<host>.plist` is exactly the leftover
-    /// users expect an uninstall to sweep. Both the single and batch paths
-    /// must agree, or the batch leaves preferences behind in silence.
+    /// The ONE bundle-scoped-preferences exemption all four uninstall-side
+    /// gates share (`relatedFiles` rows, `isDeletableRelated`, `uninstall`
+    /// and OrphanResidueEngine.deletable). ~/Library/Preferences is a
+    /// protected category as a whole, but the app's own `<bundleid>.plist` /
+    /// `<bundleid>.<host>.plist` is exactly the leftover users expect an
+    /// uninstall to sweep. A whitelist hit rejects FIRST — SafetyGuard's
+    /// "the whitelist never relaxes" contract — so the exemption can never
+    /// resurrect a path the user put on the never-touch list.
+    static func isBundlePreferenceExempt(_ url: URL, bundleID: String?) -> Bool {
+        guard !SafetyGuard.isWhitelisted(url) else { return false }
+        guard let bundleID, !bundleID.isEmpty else { return false }
+        guard url.path.hasPrefix(SafetyGuard.home.path + "/Library/Preferences/")
+        else { return false }
+        let name = url.lastPathComponent
+        return name == "\(bundleID).plist" || name.hasPrefix(bundleID + ".")
+    }
+
+    /// A related file is removable when SafetyGuard allows it, with the ONE
+    /// shared exemption above. Both the single and batch paths must agree,
+    /// or the batch leaves preferences behind in silence.
     static func isDeletableRelated(_ file: RelatedFile, bundleID: String?) -> Bool {
         guard file.deletable else { return false }
         if SafetyGuard.checkDeletable(file.url).allowed { return true }
-        guard let bundleID, !bundleID.isEmpty else { return false }
-        guard file.url.path.contains("/Library/Preferences/") else { return false }
-        let name = file.url.lastPathComponent
-        return name == "\(bundleID).plist" || name.hasPrefix(bundleID + ".")
+        return isBundlePreferenceExempt(file.url, bundleID: bundleID)
     }
 
     /// Removes several apps permanently in one pass. Related user
@@ -337,6 +425,15 @@ enum UninstallEngine {
         // Permanent delete (the user opted out of Trash). Per-app so one
         // failure doesn't abort the rest; verify the path is really gone.
         for app in apps {
+            // Whitelist always wins (SafetyGuard's "never touch" contract):
+            // checkDeletable can't gate this face — /Applications is one of
+            // its hard-denied prefixes yet a legitimate uninstall target —
+            // so the bundle loop asks the whitelist directly, the same face
+            // the related-data rows already honor via isBundlePreferenceExempt.
+            if SafetyGuard.isWhitelisted(app.url) {
+                outcome.failed.append((app.name, "whitelisted by user"))
+                continue
+            }
             do {
                 try await Task.detached { try FileManager.default.removeItem(at: app.url) }.value
                 if !FileManager.default.fileExists(atPath: app.url.path) {
@@ -358,11 +455,15 @@ enum UninstallEngine {
             }
         }
         var relatedItems: [(path: String, bytes: Int64)] = []
+        var relatedRequestedBytes: Int64 = 0
         if withData {
             for app in apps {
                 let files = relatedFiles(
                     appName: app.name, bundleID: app.bundleID)
                 for file in files where Self.isDeletableRelated(file, bundleID: app.bundleID) {
+                    // Requested even when the removal below fails — the user
+                    // asked for this file's bytes to go.
+                    relatedRequestedBytes += file.bytes
                     do {
                         try await Task.detached { try FileManager.default.removeItem(at: file.url) }.value
                         relatedItems.append((file.url.path, file.bytes))
@@ -380,9 +481,17 @@ enum UninstallEngine {
         // History's per-path rows show numbers instead of "—" and failed apps
         // no longer masquerade as successful removals.
         let appItems = outcome.trashed.map { (path: $0.id, bytes: effectiveSizes[$0.id] ?? 0) }
+        // requestedBytes = the selected sum INCLUDING failed apps and failed
+        // related files — CleanRecord's "requested" semantics, the same
+        // convention as the Clean/AI paths and clean_orphans. freedBytes
+        // stays the actual removal, so a failed app's bytes keep the
+        // requested > freed gap in the audit instead of vanishing from the
+        // request field.
+        outcome.requestedBytes = apps.reduce(Int64(0)) { $0 + (effectiveSizes[$1.id] ?? 0) }
+            + relatedRequestedBytes
         let record = CleanRecord(
             date: Date(), sectionTitles: ["Uninstall (batch)"],
-            requestedBytes: outcome.freedBytes + relatedBytes,
+            requestedBytes: outcome.requestedBytes,
             freedBytes: outcome.freedBytes + relatedBytes,
             itemCount: appItems.count + relatedItems.count,
             items: appItems.map {
@@ -397,7 +506,7 @@ enum UninstallEngine {
         return outcome
     }
 
-    // MARK: - Uninstall (app bundle + selected related files → Trash)
+    // MARK: - Uninstall (app bundle + selected related files, permanent delete)
 
     struct UninstallResult {
         let appTrashed: Bool
@@ -412,7 +521,10 @@ enum UninstallEngine {
     /// that a static page reads as a hang.
     /// `fallback: true` (GUI only) elevates via admin password when the bundle
     /// delete is TCC-denied; headless callers must keep the default `false`.
-    @MainActor
+    /// NOT @MainActor on purpose: the body is pure async file work, and the
+    /// annotation deadlocked every headless caller (smoke and `--mcp` block
+    /// the main thread on a semaphore, so a MainActor hop can never run) —
+    /// same reason batchUninstall is nonisolated.
     static func uninstall(app: AppEntry, files: [RelatedFile], removeData: Bool,
                           fallback: Bool = false,
                           progress: ((_ done: Int, _ total: Int, _ name: String) -> Void)? = nil)
@@ -427,22 +539,31 @@ enum UninstallEngine {
 
         // App bundle removal (works for user-writable /Applications subfolders and ~/Applications).
         // removed/failed carry full paths so the history audit can show exactly what happened.
-        do {
-            // Permanent delete (the user opted out of Trash): removeItem is
-            // synchronous and recursive for bundles — run it off the main
-            // actor so a multi-GB app doesn't freeze the UI.
-            try await Task.detached { try FileManager.default.removeItem(at: app.url) }.value
-            appOK = !FileManager.default.fileExists(atPath: app.url.path)
-            if appOK { removed.append(app.url.path) }
-        } catch {
-            let elevated = await deleteBundleWithAdminFallback(
-                app.url, originalError: error, fallback: fallback)
-            switch elevated {
-            case .deleted:
-                appOK = true
-                removed.append(app.url.path)
-            case .failed(let reason):
-                failed.append((app.url.path, reason))
+        // Whitelist always wins (SafetyGuard's "never touch" contract):
+        // checkDeletable can't gate this face — /Applications is one of its
+        // hard-denied prefixes yet a legitimate uninstall target — so the
+        // bundle removal asks the whitelist directly. Related rows below keep
+        // their own per-file gates (checkDeletable / isBundlePreferenceExempt).
+        if SafetyGuard.isWhitelisted(app.url) {
+            failed.append((app.url.path, "whitelisted by user"))
+        } else {
+            do {
+                // Permanent delete (the user opted out of Trash): removeItem is
+                // synchronous and recursive for bundles — run it off the main
+                // actor so a multi-GB app doesn't freeze the UI.
+                try await Task.detached { try FileManager.default.removeItem(at: app.url) }.value
+                appOK = !FileManager.default.fileExists(atPath: app.url.path)
+                if appOK { removed.append(app.url.path) }
+            } catch {
+                let elevated = await deleteBundleWithAdminFallback(
+                    app.url, originalError: error, fallback: fallback)
+                switch elevated {
+                case .deleted:
+                    appOK = true
+                    removed.append(app.url.path)
+                case .failed(let reason):
+                    failed.append((app.url.path, reason))
+                }
             }
         }
         done += 1
@@ -450,17 +571,11 @@ enum UninstallEngine {
 
         for file in dataFiles {
             progress?(done, total, file.url.lastPathComponent)
-            // Same bundle-scoped-preferences exemption as relatedFiles —
-            // otherwise the row is deletable in the UI but blocked here.
-            let prefExempt: Bool
-            if let bid = app.bundleID {
-                prefExempt = file.url.path.hasSuffix("/\(bid).plist")
-                    || (file.url.path.contains("/Library/Preferences/")
-                        && file.url.lastPathComponent.hasPrefix(bid + "."))
-            } else {
-                prefExempt = false
-            }
-            guard SafetyGuard.checkDeletable(file.url).allowed || prefExempt else {
+            // Same bundle-scoped-preferences exemption as relatedFiles and
+            // the batch path — otherwise the row is deletable in the UI but
+            // blocked here. The exemption refuses whitelist hits first.
+            guard SafetyGuard.checkDeletable(file.url).allowed
+                || isBundlePreferenceExempt(file.url, bundleID: app.bundleID) else {
                 failed.append((file.url.path, "blocked by safety guard"))
                 done += 1
                 progress?(done, total, file.url.lastPathComponent)

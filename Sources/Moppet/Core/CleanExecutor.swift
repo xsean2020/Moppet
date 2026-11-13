@@ -112,10 +112,22 @@ enum HistoryStore {
         }
         // Undecodable history (schema drift from a newer build, corruption):
         // back it up instead of letting the next append overwrite the file —
-        // the audit log is the only trace of what a clean removed.
+        // the audit log is the only trace of what a clean removed. The name
+        // comes from the file's own mtime, not the current clock: load()
+        // runs on every dashboard/history refresh, and a clock-named copy
+        // would pile up one new history-corrupt-*.json per refresh. With the
+        // mtime, an unchanged corrupt file re-attempts the same destination,
+        // which already exists — so the corrupted data is preserved exactly
+        // ONCE per file state — while a re-corrupted file (new mtime) still
+        // gets its own copy.
+        let mtime = ((try? FileManager.default.attributesOfItem(
+            atPath: storageURL.path))?[.modificationDate] as? Date)?
+            .timeIntervalSince1970 ?? Date().timeIntervalSince1970
         let backup = storageURL.deletingLastPathComponent()
-            .appendingPathComponent("history-corrupt-\(Int(Date().timeIntervalSince1970)).json")
-        try? FileManager.default.copyItem(at: storageURL, to: backup)
+            .appendingPathComponent("history-corrupt-\(Int(mtime)).json")
+        if !FileManager.default.fileExists(atPath: backup.path) {
+            try? FileManager.default.copyItem(at: storageURL, to: backup)
+        }
         return []
     }
 
@@ -144,17 +156,24 @@ enum HistoryStore {
         totals.runs = records.count
         for record in records {
             totals.lastRun = max(totals.lastRun ?? .distantPast, record.date)
+            var hasSuccessfulItem = false
             for item in record.items where item.success {
+                hasSuccessfulItem = true
                 totals.itemCount += 1
                 switch item.mode {
                 case .permanent: totals.permanentBytes += item.bytes
                 case .trash: totals.trashBytes += item.bytes
                 }
             }
-        }
-        // Older records (pre-item-detail schemas) may carry only freedBytes.
-        if totals.totalBytes == 0 {
-            totals.permanentBytes = records.reduce(0) { $0 + $1.freedBytes }
+            // Older records (pre-item-detail schemas) carry no items — their
+            // freedBytes are the only trace of what was cleaned, so any
+            // record without a successful item contributes its freedBytes.
+            // Per record, not a whole-history gate: a mixed legacy+new
+            // history must not drop the old records' bytes the moment one
+            // newer record holds a successful item.
+            if !hasSuccessfulItem {
+                totals.permanentBytes += record.freedBytes
+            }
         }
         totals.recentRuns = records.suffix(limitRecent).map { ($0.date, $0.freedBytes) }
         return totals
@@ -165,13 +184,80 @@ enum HistoryStore {
     /// other's audit records.
     private static let lock = NSLock()
 
+    /// Companion lockfile for the cross-process advisory lock. The `lock`
+    /// above only serializes threads inside ONE process, but history.json is
+    /// written by separate OS processes — the GUI app, the --scheduled-clean
+    /// LaunchAgent child (Scheduler.swift:212) and every standalone --mcp
+    /// process (ToolRegistry) — and two overlapping load→save cycles made the
+    /// last writer's whole-file save erase the records the other process had
+    /// appended after its load. A BSD flock serializes the read-modify-write
+    /// across all of them. The lock file is a companion (not history.json
+    /// itself) because save() replaces the file atomically: a lock taken on
+    /// the old inode would not cover the new one.
+    private static var crossProcessLockPath: String {
+        storageURL.deletingLastPathComponent()
+            .appendingPathComponent("history.json.lock").path
+    }
+
+    /// Budget for retrying transient lock acquisition (open EMFILE/ENFILE,
+    /// flock ENOLCK — both seen under heavy process churn when another
+    /// --smoke suite runs concurrently) before degrading to an unlocked
+    /// write. One degraded read-modify-write cycle is exactly the
+    /// single-vanished-record signature this lock exists to prevent: its load
+    /// predates the other writer's append and its save lands after, wiping
+    /// that one record — so a transient failure must WAIT, not race.
+    private static let crossProcessLockRetryBudget: TimeInterval = 2
+
+    /// Runs `body` while holding an exclusive flock on the companion lock
+    /// file — the critical section every process's load→save cycle must
+    /// serialize through. Transient open/lock failures are retried within
+    /// `crossProcessLockRetryBudget`; only a persistent failure degrades to
+    /// running `body` unlocked (an unlocked write beats a dropped audit
+    /// record, and the failure mode falls back to the pre-flock behavior
+    /// instead of losing history outright). Unlock/close are sequenced AFTER
+    /// `body()` in plain order — a scope-exit `defer` around the unlock fired
+    /// at the end of its own block, i.e. BEFORE `body()`, leaving the RMW
+    /// unlocked.
+    private static func withCrossProcessLock(_ body: () -> Void) {
+        try? FileManager.default.createDirectory(
+            at: storageURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        // O_CLOEXEC: a child spawned while this process holds the lock must
+        // not inherit the locked fd — an inherited fd shares the same flock,
+        // so the child's own append would sail through without waiting.
+        let deadline = Date().addingTimeInterval(crossProcessLockRetryBudget)
+        var fd: Int32 = -1
+        while true {
+            fd = open(crossProcessLockPath, O_RDWR | O_CREAT | O_CLOEXEC, 0o644)
+            if fd >= 0 { break }
+            if errno == EINTR { continue }
+            if Date() >= deadline { break }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        guard fd >= 0 else { body(); return }
+        var locked = false
+        while true {
+            if flock(fd, LOCK_EX) == 0 { locked = true; break }
+            if errno == EINTR { continue }
+            if Date() >= deadline { break }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        body()
+        if locked { flock(fd, LOCK_UN) }
+        close(fd)
+    }
+
     static func append(_ record: CleanRecord) {
         lock.lock()
         defer { lock.unlock() }
-        var all = load()
-        all.append(record)
-        if all.count > 200 { all = Array(all.suffix(200)) }
-        save(all)
+        // NSLock guards the in-process read-modify-write; the flock guards it
+        // across processes — without the latter, the last writer's save
+        // erased the records the other process appended after its load.
+        withCrossProcessLock {
+            var all = load()
+            all.append(record)
+            if all.count > 200 { all = Array(all.suffix(200)) }
+            save(all)
+        }
     }
 
     static func save(_ records: [CleanRecord]) {
@@ -186,8 +272,20 @@ enum HistoryStore {
         }
     }
 
+    /// Same lock as `append`: the UI's "clear all history" races the agent
+    /// path appending audit records between this removeItem and the next
+    /// load→append→save.
     static func clear() {
-        try? FileManager.default.removeItem(at: storageURL)
+        lock.lock()
+        defer { lock.unlock() }
+        // Same cross-process serialization as append(): a concurrent process's
+        // load→append→save must either land before this removeItem (and be
+        // cleared with the rest) or after it (starting from an empty file) —
+        // never save a stale snapshot back over the user's just-cleared
+        // history.
+        withCrossProcessLock {
+            try? FileManager.default.removeItem(at: storageURL)
+        }
     }
 
     // MARK: - Export (CSV / JSON)
@@ -202,7 +300,7 @@ enum HistoryStore {
         for record in records {
             let date = formatter.string(from: record.date)
             let source = (record.source?.rawValue
-                          ?? HistoryView.resolvedSource(record).rawValue)
+                          ?? resolvedSource(record).rawValue)
             let sections = record.sectionTitles.joined(separator: " | ")
             let items = record.items.isEmpty
                 ? [CleanRecordItem(path: "-", bytes: record.freedBytes,
@@ -222,13 +320,17 @@ enum HistoryStore {
                 rows.append(fields.map(csvField).joined(separator: ","))
             }
         }
-        return rows.joined(separator: "\n") + "\n"
+        // UTF-8 BOM first: without it Excel reads the file with its legacy
+        // ANSI/MacRoman code page and every CJK audit field renders as
+        // mojibake. Numbers/Excel/pandas all strip the BOM on load.
+        return "\u{FEFF}" + rows.joined(separator: "\n") + "\n"
     }
 
     /// RFC 4180 quoting: wrap when the field contains a quote, comma,
-    /// newline — or an escaped quote inside.
+    /// newline, carriage return — or an escaped quote inside.
     private static func csvField(_ value: String) -> String {
-        if value.contains("\"") || value.contains(",") || value.contains("\n") {
+        if value.contains("\"") || value.contains(",") || value.contains("\n")
+            || value.contains("\r") {
             return "\"" + value.replacingOccurrences(of: "\"", with: "\"\"") + "\""
         }
         return value

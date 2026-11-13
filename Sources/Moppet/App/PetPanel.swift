@@ -19,6 +19,21 @@ final class PetPanelVisibilityFlag {
     var visible = false
 }
 
+/// Reactive mirror of the pet's size scale for SwiftUI (same shape as
+/// PetPanelVisibilityFlag). PetSettings.currentSize used to derive straight
+/// from the UserDefaults-backed static — a View body reads that without ever
+/// invalidating, so after applySizeScale the panel frame changed while the
+/// mole and bubble stayed at the OLD scale until the next observable bubble
+/// event, leaving a transparent dead zone around stale content.
+/// PetSettings writes this mirror on every scale change so bodies reading
+/// currentSize re-evaluate, and the existing onChange(of: targetPanelSize) →
+/// syncPanelSize path re-lays-out the real panel.
+@Observable
+final class PetPanelSizeFlag {
+    static let shared = PetPanelSizeFlag()
+    var sizeScale: CGFloat = PetSettings.sizeScale
+}
+
 /// Persistent pet-window preferences: scale, last frame, screen-following.
 /// The pet used to reset to 250×400 in the bottom-right on every launch,
 /// overwriting wherever the user had dragged it.
@@ -30,7 +45,13 @@ enum PetSettings {
             let v = UserDefaults.standard.double(forKey: "pet.sizeScale")
             return v > 0 ? CGFloat(v) : 1.0
         }
-        set { UserDefaults.standard.set(Double(newValue), forKey: "pet.sizeScale") }
+        set {
+            UserDefaults.standard.set(Double(newValue), forKey: "pet.sizeScale")
+            // Mirror into the observable: a UserDefaults write alone never
+            // invalidates a View body reading currentSize (see
+            // PetPanelSizeFlag above).
+            PetPanelSizeFlag.shared.sizeScale = newValue
+        }
     }
 
     static var followScreen: Bool {
@@ -54,7 +75,11 @@ enum PetSettings {
     }
 
     static var currentSize: NSSize {
-        NSSize(width: baseSize.width * sizeScale, height: baseSize.height * sizeScale)
+        // Read the OBSERVABLE mirror, not the raw default: currentSize feeds
+        // View bodies (PetView frames, mole strip) — this read must be
+        // observable for a scale change to re-evaluate them.
+        let scale = PetPanelSizeFlag.shared.sizeScale
+        return NSSize(width: baseSize.width * scale, height: baseSize.height * scale)
     }
 }
 

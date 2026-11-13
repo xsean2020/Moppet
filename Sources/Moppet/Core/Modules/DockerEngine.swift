@@ -161,6 +161,20 @@ enum DockerEngine {
         return Int64(Double(token) ?? 0)
     }
 
+    /// The measured amount a `docker system prune -f` run actually freed:
+    /// its output always ends with a "Total reclaimed space: 1.234GB" line
+    /// ("0B" when nothing qualified). nil when the output carries no such
+    /// line at all — the caller must record the run as unmeasured instead
+    /// of writing 0 as if it were a measurement.
+    static func reclaimedBytes(in output: String) -> Int64? {
+        for line in output.split(separator: "\n").reversed() {
+            guard let range = line.range(of: "total reclaimed space:",
+                                         options: .caseInsensitive) else { continue }
+            return parseHumanBytes(String(line[range.upperBound...]))
+        }
+        return nil
+    }
+
     static func usage() async -> Usage? {
         guard installed else { return nil }
         // `docker system df --format json` needs the daemon; a dead daemon

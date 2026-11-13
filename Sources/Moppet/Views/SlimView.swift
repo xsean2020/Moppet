@@ -16,8 +16,8 @@ struct SlimView: View {
 
     private var archNote: String {
         SlimEngine.hostIsAppleSilicon
-            ? "Apple Silicon — removing Intel code is safe after verification"
-            : "Intel Mac — slimming is disabled (removing x86_64 would leave apps unusable here)"
+            ? L("Apple Silicon — removing Intel code is safe after verification")
+            : L("Intel Mac — slimming is disabled (removing x86_64 would leave apps unusable here)")
     }
 
     private var selectedBytes: Int64 {

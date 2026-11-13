@@ -238,6 +238,11 @@ enum SlimEngine {
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = pipe
+        // Install the handler BEFORE run(): an instant child can be reaped
+        // before a post-run installation lands, which would hang the wait
+        // below until the timeout fired (same reason as OptimizeEngine.shell).
+        let exited = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in exited.signal() }
         do {
             try process.run()
         } catch {
@@ -253,14 +258,17 @@ enum SlimEngine {
             data = pipe.fileHandleForReading.readDataToEndOfFile()
             drained.leave()
         }
-        let deadline = Date().addingTimeInterval(timeout)
-        while process.isRunning && Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.05)
-        }
-        if process.isRunning {
+        // Event-driven bounded wait (OptimizeEngine.shell's pattern): the
+        // terminationHandler signals the semaphore the moment the child
+        // exits, so the deadline is one kernel wait instead of a 50ms
+        // Thread.sleep poll loop.
+        if exited.wait(timeout: .now() + timeout) == .timedOut {
             process.terminate()
-            Thread.sleep(forTimeInterval: 1)
-            if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+            if exited.wait(timeout: .now() + 3) == .timedOut,
+               let pid = process.processIdentifier as Int32?,
+               pid > 0 {
+                kill(pid, SIGKILL)
+            }
             drained.wait()
             return (124, "command timed out after \(Int(timeout))s")
         }
@@ -293,6 +301,14 @@ enum SlimEngine {
             .contains { $0.bundleURL?.standardizedFileURL.path == source.path }
         if runningNow {
             return fail(candidate, "refused: \(candidate.name) is running now — quit it first")
+        }
+        // Whitelist always wins (SafetyGuard's "never touch" contract): slim
+        // swaps the original bundle out to Trash, which no other slim gate
+        // refuses. Whitelist only — the FULL checkDeletable stays out
+        // (/Applications is one of its hard-denied prefixes yet a legitimate
+        // slim target), same shape as the uninstall engines' bundle gates.
+        if SafetyGuard.isWhitelisted(source) {
+            return fail(candidate, "refused: \(candidate.name) is whitelisted by user")
         }
         let scratch = FileManager.default.temporaryDirectory
             .appendingPathComponent("moppet-slim-\(UUID().uuidString)", isDirectory: true)

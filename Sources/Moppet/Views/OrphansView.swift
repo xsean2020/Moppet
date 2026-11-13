@@ -7,6 +7,26 @@ import SwiftUI
 struct OrphansView: View {
     var onClose: (() -> Void)?
 
+    /// Smoke seam (`--smoke`, bug orphans-trash-all-failed-clears-list-false-cleared):
+    /// drives the real trashSelected() against canned candidates INSIDE the
+    /// live hierarchy — @State can't be reached from outside it, so the smoke
+    /// harness hosts this view in an offscreen window (same shape as
+    /// PageRenderProbe) and lets the seam `.task` below run the flow. nil
+    /// (every production call site) makes the seam inert.
+    var smokeDriveTrash: [OrphanResidueEngine.Candidate]? = nil
+
+    /// Smoke seam capture (see smokeDriveTrash): the post-batch list state
+    /// and the post-batch live body's Texts / empty-state cards, reported
+    /// out of the live hierarchy.
+    struct SmokeTrashCapture {
+        let cleaned: Bool
+        let remainingCandidates: Int
+        let message: String?
+        let texts: [Text]
+        let cards: [EmptyStateCard]
+    }
+    static var smokeCapturedTrashState: SmokeTrashCapture?
+
     @State private var scanning = false
     @State private var cleaned = false
     @State private var hasScanned = false
@@ -14,6 +34,10 @@ struct OrphansView: View {
     @State private var selected: Set<String> = []
     @State private var showTrashConfirm = false
     @State private var lastMessage: String?
+    /// True when `lastMessage` reports failures (SystemHogsView's
+    /// lastMessageIsError pattern) — without it a "Moved 0 items — N failed"
+    /// line rendered in the success green.
+    @State private var lastMessageIsError = false
     /// Progress of the running trash batch — drives the center overlay.
     @State private var batch: BatchProgress?
 
@@ -28,7 +52,7 @@ struct OrphansView: View {
                     if let lastMessage {
                         Text(lastMessage)
                             .font(Airi.captionFont)
-                            .foregroundStyle(Airi.success)
+                            .foregroundStyle(lastMessageIsError ? Airi.danger : Airi.success)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     if candidates.isEmpty {
@@ -77,6 +101,34 @@ struct OrphansView: View {
         } message: {
             Text(L("Items go to the Trash and can be restored from there. Only paths that pass the safety layer are removed."))
         }
+        .task {
+            // Smoke seam only (see smokeDriveTrash): production never passes
+            // candidates in, so this returns immediately there.
+            guard let drive = smokeDriveTrash else { return }
+            candidates = drive
+            selected = Set(drive.map(\.id))
+            await trashSelected()
+            // Capture the live post-batch state plus every Text and
+            // empty-state card in the live body — body re-evaluated here
+            // reads the REAL state. (Child view structs surface unevaluated,
+            // so EmptyStateCard's own Texts arrive as the card struct, and
+            // ForEach content is a closure — the candidate rows are
+            // materialized by evaluating row() per retained candidate.)
+            var texts: [Text] = []
+            var cards: [EmptyStateCard] = []
+            func walk(_ value: Any) {
+                if let text = value as? Text { texts.append(text) }
+                if let card = value as? EmptyStateCard { cards.append(card) }
+                for child in Mirror(reflecting: value).children { walk(child.value) }
+            }
+            walk(self.body)
+            for candidate in candidates {
+                walk(row(candidate))
+            }
+            Self.smokeCapturedTrashState = SmokeTrashCapture(
+                cleaned: cleaned, remainingCandidates: candidates.count,
+                message: lastMessage, texts: texts, cards: cards)
+        }
     }
 
     private var selectedItems: [OrphanResidueEngine.Candidate] {
@@ -89,6 +141,7 @@ struct OrphansView: View {
         scanning = true
         cleaned = false
         lastMessage = nil
+        lastMessageIsError = false
         let found = await OrphanResidueEngine.scan { name in
             // progress reports the root — not surfaced per-row, kept cheap
             _ = name
@@ -132,12 +185,19 @@ struct OrphansView: View {
             ? String(format: L("Moved %1$@ of residue to the Trash (%2$@)"),
                      "\(ok.count)", freed.bytesFormatted)
             : String(format: L("Moved %1$@ items — %2$@ failed"), "\(ok.count)", "\(failed.count)")
-        cleaned = true
-        candidates = []
+        lastMessageIsError = !failed.isEmpty
+        // Only SUCCESSFUL outcomes leave the list (LargeFilesView pattern):
+        // failed residue is still on disk, so its rows stay retryable here
+        // and the "cleared" empty state must not claim a cleanup that never
+        // happened.
+        cleaned = failed.isEmpty
+        candidates.removeAll { candidate in
+            ok.contains { $0.path == candidate.url.path }
+        }
         selected = []
         await BatchProgressHold.until(startedAt)
         batch = nil
-        UXFeedback.success()
+        if failed.isEmpty { UXFeedback.success() }
     }
 
     // MARK: - Pieces

@@ -309,7 +309,7 @@ struct BrainGrowthCard: View {
 
         // Gate ③ status: what is being watched right now (or last fired).
         if let canary = CanaryWatcher.state() {
-            canaryLine = L("Canary: v\(canary.version) (\(canary.domain)) is being watched — auto-rollback fires on 2 bad turns in a row or a 20% regression")
+            canaryLine = String(format: L("Canary: v%lld (%@) is being watched — auto-rollback fires on 2 bad turns in a row or a 20%% regression"), canary.version, canary.domain)
         } else if let audit = GrowthPaths.read(CanaryWatcher.auditURL) {
             canaryLine = audit.trimmingCharacters(in: .whitespacesAndNewlines)
         } else {
@@ -320,7 +320,7 @@ struct BrainGrowthCard: View {
         let recent = TurnOutcomeLog.load(days: 7)
         if recent.count >= 5 {
             let bad = recent.filter { $0.verdict == .bad }.count
-            badRatio = L("Last 7 days: \(recent.count) turns, \(bad) needed a retry")
+            badRatio = String(format: L("Last 7 days: %lld turns, %lld needed a retry"), recent.count, bad)
         } else {
             badRatio = ""
         }

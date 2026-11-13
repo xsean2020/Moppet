@@ -90,17 +90,22 @@ struct SystemHogsView: View {
 
     private func scan() async {
         scanning = true
+        // reports() walks three TCC-protected trees (MobileSync/Backup,
+        // ~/Library/Mail, ~/Library/Messages) — heavy IO that must not run
+        // on the main actor this View method is isolated to. Same contract
+        // as the async let subtasks below and AnalyzeView's detached
+        // parallelSize calls.
+        let hogsTask = Task.detached { SystemHogs.reports() }
         async let snaps = SnapshotEngine.list()
         async let dockerTask = DockerEngine.usage()
         async let brew = HomebrewEngine.preview()
-        let measured = SystemHogs.reports()
         snapshots = await snaps
         purgeable = SnapshotEngine.purgeableBytes()
         docker = await dockerTask
         dockerAvailable = DockerEngine.installed
         brewPreview = await brew
         brewAvailable = HomebrewEngine.installed
-        reports = measured
+        reports = await hogsTask.value
         selectedSnapshots = []
         scanning = false
     }
@@ -696,11 +701,19 @@ struct SystemHogsView: View {
                 busyAction = "docker"
                 do {
                     let output = try await DockerEngine.prune()
+                    // Empty output = the prune removed nothing, so 0 is a
+                    // fact. Otherwise parse the "Total reclaimed space:"
+                    // line — and when the output carries no such line,
+                    // mark the run unmeasured instead of writing 0 as if
+                    // it were a measurement.
+                    let reclaimed = output.isEmpty ? 0 : DockerEngine.reclaimedBytes(in: output)
                     lastMessage = output.isEmpty
                         ? L("Docker prune finished — nothing to remove")
                         : L("Docker prune finished")
                     lastMessageIsError = false
-                    recordHog(path: "docker system prune", bytes: 0, success: true)
+                    recordHog(path: "docker system prune", bytes: reclaimed ?? 0, success: true,
+                              error: reclaimed == nil
+                                ? "unmeasured — docker output had no reclaim amount" : nil)
                 } catch {
                     lastMessage = error.localizedDescription
                     lastMessageIsError = true
@@ -710,9 +723,17 @@ struct SystemHogsView: View {
                 await scan()
             case .brewCleanup:
                 busyAction = "brew"
-                let freed = brewPreview?.totalBytes ?? 0
                 do {
+                    // Measure the real Cellar+cache diff around the run:
+                    // the dry-run preview is an estimate of what WOULD go
+                    // (and may be stale by the time the user confirms), so
+                    // the audit gets the measured amount, not the estimate.
+                    // The walks are detached — this Task closure is
+                    // main-actor and the walks must not freeze the window.
+                    let before = await Task.detached { HomebrewEngine.cleanupFootprint() }.value
                     _ = try await HomebrewEngine.run()
+                    let after = await Task.detached { HomebrewEngine.cleanupFootprint() }.value
+                    let freed = max(0, before - after)
                     lastMessage = String(format: L("brew cleanup finished — about %@ reclaimed"), freed.bytesFormatted)
                     lastMessageIsError = false
                     recordHog(path: "brew cleanup", bytes: freed, success: true)

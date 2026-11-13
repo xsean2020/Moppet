@@ -131,6 +131,24 @@ enum RecordSource: String, Codable, CaseIterable {
     }
 }
 
+/// Records written before `source` existed carry no menu — map them from
+/// their section titles so old and new rows still show a badge. Pure function
+/// of the record (no view state), kept beside RecordSource because both Core
+/// (CSV export) and the History view call it.
+func resolvedSource(_ record: CleanRecord) -> RecordSource {
+    if let source = record.source { return source }
+    let key = record.sectionTitles.first ?? ""
+    if key.contains("Uninstall (batch)") { return .uninstallBatch }
+    if key.contains("Uninstall") { return .uninstall }
+    if key.contains("AI Agent") { return .aiAgent }
+    if key.contains("Analyze") { return .analyze }
+    if key.contains("Purge") { return .purge }
+    if key.contains("Slim") { return .slim }
+    if key.contains("Startup") { return .startup }
+    if key.contains("Optimize") { return .optimize }
+    return .clean
+}
+
 struct CleanRecord: Codable, Identifiable {
     var id: UUID = UUID()
     let date: Date

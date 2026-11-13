@@ -8,6 +8,23 @@ import SwiftUI
 struct LargeFilesView: View {
     var onClose: (() -> Void)?
 
+    /// Smoke seam (`--smoke`, bug orphans-largefiles-failure-message-rendered-success-green):
+    /// drives the real trashSelected() against a canned file INSIDE the live
+    /// hierarchy — @State can't be reached from outside it, so the smoke
+    /// harness hosts this view in an offscreen window (same shape as
+    /// PageRenderProbe) and lets the seam `.task` below run the flow. nil
+    /// (every production call site) makes the seam inert.
+    var smokeDriveTrash: [LargeFilesEngine.LargeFile]? = nil
+
+    /// Smoke seam capture (see smokeDriveTrash): the post-batch message and
+    /// the Texts of the post-batch live body, reported out of the live
+    /// hierarchy.
+    struct SmokeTrashCapture {
+        let message: String?
+        let texts: [Text]
+    }
+    static var smokeCapturedTrashState: SmokeTrashCapture?
+
     enum MinSize: String, CaseIterable, Identifiable {
         case mb100 = "100 MB"
         case mb500 = "500 MB"
@@ -33,9 +50,18 @@ struct LargeFilesView: View {
     /// one step per mdfind root plus the find fallback when it runs.
     @State private var scanProgress: (done: Int, total: Int)? = nil
     @State private var files: [LargeFilesEngine.LargeFile] = []
+    /// Per-row display metadata computed once when the scan lands `files` —
+    /// `row()` and the protection note used to stat + checkDeletable every
+    /// row on every render. `modified` may go slightly stale while the list
+    /// is on screen (display-only); trash safety re-checks live.
+    @State private var rowMeta: [URL: (deletable: Bool, modified: Date?)] = [:]
     @State private var selected: Set<URL> = []
     @State private var showTrashConfirm = false
     @State private var lastMessage: String?
+    /// True when `lastMessage` reports failures (SystemHogsView's
+    /// lastMessageIsError pattern) — without it a "Moved 0 files — N failed"
+    /// line rendered in the success green.
+    @State private var lastMessageIsError = false
     @State private var warningMessage: String?
     /// Progress of the running trash batch — drives the center overlay.
     @State private var batch: BatchProgress?
@@ -61,13 +87,13 @@ struct LargeFilesView: View {
             ScrollView {
                 VStack(spacing: Airi.space3) {
                     filterCard
-                    if files.contains(where: { !Self.deletable($0.url) }) {
+                    if files.contains(where: { !(rowMeta[$0.url]?.deletable ?? Self.deletable($0.url)) }) {
                         protectionNote
                     }
                     if let lastMessage {
                         Text(lastMessage)
                             .font(Airi.captionFont)
-                            .foregroundStyle(Airi.success)
+                            .foregroundStyle(lastMessageIsError ? Airi.danger : Airi.success)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     if let warningMessage {
@@ -120,6 +146,24 @@ struct LargeFilesView: View {
             Button(L("Cancel"), role: .cancel) {}
         } message: {
             Text(L("Files go to the Trash and can be restored from there."))
+        }
+        .task {
+            // Smoke seam only (see smokeDriveTrash): production never passes
+            // files in, so this returns immediately there.
+            guard let drive = smokeDriveTrash else { return }
+            files = drive
+            selected = Set(drive.map(\.url))
+            await trashSelected()
+            // Capture the live post-batch message plus every Text in the
+            // live body — body re-evaluated here reads the REAL state.
+            var texts: [Text] = []
+            func walk(_ value: Any) {
+                if let text = value as? Text { texts.append(text) }
+                for child in Mirror(reflecting: value).children { walk(child.value) }
+            }
+            walk(self.body)
+            Self.smokeCapturedTrashState = SmokeTrashCapture(
+                message: lastMessage, texts: texts)
         }
     }
 
@@ -312,8 +356,10 @@ struct LargeFilesView: View {
         customRoots = roots
         LargeFilesEngine.CustomRoots.save(roots)
         files = []
+        rowMeta = [:]
         selected = []
         lastMessage = nil
+        lastMessageIsError = false
         warningMessage = nil
     }
 
@@ -326,6 +372,7 @@ struct LargeFilesView: View {
     private func scan() async {
         scanning = true
         lastMessage = nil
+        lastMessageIsError = false
         warningMessage = nil
         scanProgress = nil
 
@@ -339,6 +386,7 @@ struct LargeFilesView: View {
             }
             guard !alive.isEmpty else {
                 files = []
+                rowMeta = [:]
                 selected = []
                 warningMessage = L("None of the chosen folders exist anymore — add a folder and scan again.")
                 scanning = false
@@ -353,10 +401,18 @@ struct LargeFilesView: View {
             Task { @MainActor in scanProgress = (done, total) }
         }
         scanProgress = nil
+        // One pass for per-row (deletable, modified) — the render path
+        // (row(), protection note) reads this cache instead of stat'ing +
+        // checkDeletable'ing every row on every render.
+        rowMeta = Dictionary(found.map { file -> (URL, (deletable: Bool, modified: Date?)) in
+            let modified = (try? FileManager.default.attributesOfItem(
+                atPath: file.url.path)[.modificationDate] as? Date) ?? nil
+            return (file.url, (Self.deletable(file.url), modified))
+        }, uniquingKeysWith: { first, _ in first })
         files = found
         // Only deletable rows start selected — a protected row ticked by
         // default would produce a clean run that silently skips it.
-        selected = Set(found.filter { Self.deletable($0.url) }.map(\.url))
+        selected = Set(found.filter { rowMeta[$0.url]?.deletable ?? false }.map(\.url))
         if found.isEmpty {
             let root: String
             switch scope {
@@ -378,9 +434,14 @@ struct LargeFilesView: View {
     // MARK: - Rows + trash
 
     private func row(_ file: LargeFilesEngine.LargeFile) -> some View {
-        let deletable = Self.deletable(file.url)
-        let modified = (try? FileManager.default.attributesOfItem(
-            atPath: file.url.path)[.modificationDate] as? Date) ?? nil
+        // Cache hit is the normal path (populated when the scan landed);
+        // the live fallback only covers a render before that — same values
+        // the row would have computed itself.
+        let meta = rowMeta[file.url]
+        let deletable = meta?.deletable ?? Self.deletable(file.url)
+        let modified = meta?.modified
+            ?? ((try? FileManager.default.attributesOfItem(
+                atPath: file.url.path)[.modificationDate] as? Date) ?? nil)
         return SettingsCard(padding: Airi.space2 + 2) {
             HStack(spacing: Airi.space2) {
                 if deletable {
@@ -473,11 +534,15 @@ struct LargeFilesView: View {
         lastMessage = failed.isEmpty
             ? String(format: L("Moved %lld files (%@) to the Trash"), Int64(removed.count), freed.bytesFormatted)
             : String(format: L("Moved %1$lld files — %2$lld failed"), Int64(removed.count), Int64(failed.count))
+        lastMessageIsError = !failed.isEmpty
         files.removeAll { file in removed.contains { $0.0 == file.url.path } }
         selected = []
         await BatchProgressHold.until(startedAt)
         batch = nil
-        UXFeedback.success()
+        // Same success gate as OrphansView (if failed.isEmpty): an all-failed
+        // batch just rendered the red "Moved 0 files — N failed" message, so
+        // the success haptic must not fire over it.
+        if failed.isEmpty { UXFeedback.success() }
     }
 
     private var bottomBar: some View {

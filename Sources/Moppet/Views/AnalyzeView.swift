@@ -609,12 +609,29 @@ struct AnalyzeView: View {
                     removed.append(node)
                 }
             }
-            let freed = removed.reduce(0) { $0 + $1.bytes }
+            // Parent bytes already include every descendant's bytes (the
+            // recursive sizing on FileNode.bytes), so when a parent and its
+            // child are BOTH removed in the same batch the naive sum counts
+            // the child's size twice — freedBytes overstates by exactly the
+            // child's size. Sum only the roots of the removed set: a node
+            // nested inside another removed node's subtree adds nothing the
+            // parent's bytes haven't already counted.
+            let freed = removed
+                .filter { node in
+                    !removed.contains { other in
+                        other != node && node.url.path.hasPrefix(other.url.path + "/")
+                    }
+                }
+                .reduce(0) { $0 + $1.bytes }
+            // requestedBytes = the user's selection sum INCLUDING failed and
+            // blocked nodes (CleanRecord's "requested" semantics, same as the
+            // Clean paths); freed stays the actual removal.
+            let requested = nodes.reduce(0) { $0 + $1.bytes }
             let record = CleanRecord(
                 date: Date(), sectionTitles: [
                     String(format: L("%lld analyzed paths"), nodes.count)
                 ],
-                requestedBytes: freed, freedBytes: freed, itemCount: nodes.count,
+                requestedBytes: requested, freedBytes: freed, itemCount: nodes.count,
                 items: removed.map {
                     CleanRecordItem(path: $0.url.path, bytes: $0.bytes, mode: .permanent,
                                     success: true, error: nil)
@@ -650,6 +667,12 @@ struct AnalyzeView: View {
             for source in Self.scanSources {
                 SizeCache.shared.remove(source)
             }
+            // One flush at the end of the batch: remove()/invalidate() are
+            // throttled like store() now, and the final cache state (fresh
+            // ancestor summaries + dropped source entries) must reach disk so
+            // a quit right after doesn't serve stale totals. Same pattern as
+            // ScanEngine's post-walk persistNow().
+            SizeCache.shared.persistNow()
             // A handful of small files deletes in a few milliseconds — the
             // ring would appear and vanish inside one frame, which reads as a
             // glitch. Hold it long enough to register, then fade out onto the

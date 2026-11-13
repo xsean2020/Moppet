@@ -39,7 +39,10 @@ struct SDKChatModel: BrainModel {
 
         // System prompt goes via `instructions` — the SDK rejects system
         // messages inside `messages` (AI_InvalidPromptError).
-        var messages: [ModelMessage] = [.user(developer)]
+        // One-shot callers pass an empty developer note; strict vendors
+        // reject an empty user message, so only send one when present.
+        var messages: [ModelMessage] = []
+        if !developer.isEmpty { messages.append(.user(developer)) }
         for item in history {
             switch item {
             case .message(let role, let content):
@@ -158,11 +161,14 @@ final class ScriptedModel: BrainModel {
     private var scripted: [[BrainStreamEvent]]
     /// 每轮收到的 history 尾部 user 文本（依赖上下文注入等 prompt 断言用）。
     private(set) var receivedUserTexts: [String] = []
+    /// 每轮收到的 system prompt（工人模式附加块等 system 层断言用）。
+    private(set) var receivedSystems: [String] = []
     init(scripted: [[BrainStreamEvent]]) { self.scripted = scripted }
 
     func streamTurn(system: String, developer: String,
                     history: [BrainResponseItem],
                     specs: [BrainTools.Spec]) async throws -> AsyncThrowingStream<BrainStreamEvent, Error> {
+        receivedSystems.append(system)
         if let lastUser = history.reversed().first(where: {
             if case .message("user", _) = $0 { return true }
             return false
@@ -241,6 +247,11 @@ final class BrainAgent {
     private var writer: BrainRollout.Writer?
     private var mcpClients: [String: BrainMCPClient] = [:]
     private var mcpToolInfos: [(server: String, name: String, description: String, schema: [String: Any])] = []
+    /// Serializes MCP state: connectMCP writes from beginSession's fire-and-
+    /// forget Task (:353) while runLoop/statusText/toolContext/task-child
+    /// copies read in parallel — unguarded Array/Dictionary access is UB
+    /// (itemsLock §5.5 同款，锁内不含 await).
+    private let mcpLock = NSLock()
     private var runTask: Task<Void, Never>?
     /// Resumable exec sessions (codex unified_exec session map).
     private let execSessions = BrainExecSessionRegistry()
@@ -400,16 +411,18 @@ final class BrainAgent {
     func connectMCP() async {
         // Reconnecting must not duplicate the tool list (each beginSession
         // used to append another copy of every server's tools).
-        mcpToolInfos.removeAll()
+        mcpLock.withLock { mcpToolInfos.removeAll() }
         for (name, config) in BrainMCPClient.loadConfig() {
-            if mcpClients[name] != nil { continue }   // already connected
+            if mcpLock.withLock({ mcpClients[name] != nil }) { continue }   // already connected
             guard let client = try? BrainMCPClient(serverName: name, config: config) else { continue }
             do {
                 try await client.initialize()
                 let tools = try await client.listTools()
-                mcpClients[name] = client
-                for tool in tools {
-                    mcpToolInfos.append((name, tool.name, tool.description, tool.schema))
+                mcpLock.withLock {
+                    mcpClients[name] = client
+                    for tool in tools {
+                        mcpToolInfos.append((name, tool.name, tool.description, tool.schema))
+                    }
                 }
                 emit(.toolStarted(name: "mcp:\(name)", callID: "-"))
                 emit(.toolFinished(name: "mcp:\(name) connected (\(tools.count) tools)",
@@ -631,20 +644,35 @@ final class BrainAgent {
         else { return "nothing to compact (empty session)" }
         // check-and-set 收进 stateLock（§5.3/§7）：compact 的 isRunning 置位与
         // trySubmit 原子占位互斥，同一窗口不再有两个写者能各自过 guard。
-        let running = stateLock.withLock { () -> Bool in
-            let busy = isRunning
-            if !busy { isRunning = true }
-            return busy
+        // compact 也是一次 claim：generation bump 与占位同一临界区，并记下
+        // 自己的 epoch——占位纪律与 trySubmit 对齐。
+        let claim = stateLock.withLock { () -> Int? in
+            guard !isRunning else { return nil }
+            isRunning = true
+            loopGeneration += 1
+            return loopGeneration
         }
-        guard !running else { return "wait for the current turn to finish first" }
+        guard let compactGeneration = claim
+        else { return "wait for the current turn to finish first" }
         defer {
-            stateLock.withLock {
-                loopGeneration += 1   // invalidate any racing loop's ownership
+            // 清位前锁内复查所有权（对齐 trySubmit 收尾的纪律）：模型 await
+            // 期间 Stop/切会话/关窗触发 cancel() 清位后，用户的下一条消息会
+            // 正常占位并启动新 loop（启动校验早已通过）——此时无条件 bump+
+            // 清位是从背后拆台：新 loop 的收尾因 generation 不匹配拒绝清位，
+            // isRunning 却已被这里清掉，下一次 submit 再过 guard → 同一
+            // agent 两个并发 runLoop（streamingText 交叉写、rollout 交错）。
+            // generation 未变 = 占位→收尾窗口无人 cancel、无新 claim，清位
+            // 才安全。
+            let owned = stateLock.withLock { () -> Bool in
+                guard loopGeneration == compactGeneration else { return false }
                 isRunning = false
+                return true
             }
             // 清 flag 后同步 emit（§5.3 三个清 flag 点之三，rev.3 #2）：
             // /compact 持 isRunning 数秒，期间入队的人消息由此续发。
-            emit(.turnSettled)
+            // 丢了所有权的 defer 不得 emit——活 turn 中途的 turnSettled 是
+            // 假空闲信号。
+            if owned { emit(.turnSettled) }
         }
         let (summarizable, head) = itemsLock.withLock { () -> ([BrainResponseItem], [BrainResponseItem]) in
             let summarizable = items.filter { item in
@@ -690,6 +718,8 @@ final class BrainAgent {
 
     /// `/status` — session configuration + token usage (codex slash_dispatch).
     var statusText: String {
+        // 锁内快照（§5.5）：connectMCP 并行写 mcpClients 时不能裸读。
+        let connectedServers = mcpLock.withLock { mcpClients.keys.sorted() }
         var lines = [
             "session: \(sessionID)",
             "provider: \(settings.vendor.rawValue)",
@@ -699,7 +729,7 @@ final class BrainAgent {
                 (sandboxMode == .workspaceWrite ? " (network \(networkAccess ? "on" : "off"))" : ""),
             "approval: \(approvalPolicy.rawValue)",
             "web_search: \(webSearchEnabled && settings.vendor.usesCodexResponsesTransport ? "on" : "off")",
-            "mcp: \(mcpClients.isEmpty ? "none" : mcpClients.keys.sorted().joined(separator: ", "))",
+            "mcp: \(connectedServers.isEmpty ? "none" : connectedServers.joined(separator: ", "))",
         ]
         if let usage = lastUsage {
             lines.append("tokens (last turn): \(usage.inputTokens) in + \(usage.outputTokens) out = \(usage.totalTokens)")
@@ -718,12 +748,13 @@ final class BrainAgent {
 
     /// `/mcp` — connected servers, their tools and resource availability.
     var mcpStatusText: String {
-        guard !mcpClients.isEmpty else {
+        let (clients, allTools) = mcpLock.withLock { (mcpClients, mcpToolInfos) }
+        guard !clients.isEmpty else {
             return "no MCP servers connected — configure ~/.moppet/brain/mcp.json"
         }
         var lines: [String] = []
-        for name in mcpClients.keys.sorted() {
-            let tools = mcpToolInfos.filter { $0.server == name }
+        for name in clients.keys.sorted() {
+            let tools = allTools.filter { $0.server == name }
             lines.append("\(name): \(tools.count) tools" +
                 (tools.isEmpty ? "" : " (" + tools.map(\.name).sorted().joined(separator: ", ") + ")"))
         }
@@ -903,14 +934,19 @@ final class BrainAgent {
             if !event.approved { denied.set() }
             self?.appendApproval(event)
         }
-        let system = BrainInstructions.systemPrompt(
+        var system = BrainInstructions.systemPrompt(
             cwd: cwd, sandboxMode: sandboxMode, approvalPolicy: approvalPolicy,
             networkAccess: networkAccess)
+        // 任务车道子 agent 追加工人模式契约（借鉴 Claude Code fork
+        // boilerplate）；主对话 agent 不追加——system prompt 逐字节不变。
+        if taskSource != nil {
+            system += "\n\n" + BrainInstructions.taskWorkerAddon
+        }
         let promptIntent = IntentClass.classify(text: turnPrompt, previous: previousIntent)
         let developer = BrainInstructions.assembleDeveloperMessage(cwd: cwd)
             + growthDeveloperBlock(intent: promptIntent)
-        let specs = BrainTools.allSpecs(mcpTools: mcpToolInfos,
-                                        mcpConnected: !mcpClients.isEmpty)
+        let (mcpTools, mcpConnected) = mcpLock.withLock { (mcpToolInfos, !mcpClients.isEmpty) }
+        let specs = BrainTools.allSpecs(mcpTools: mcpTools, mcpConnected: mcpConnected)
 
         var outcome = TurnOutcome(sessionID: sessionID, turnIndex: turnIndex,
                                   intent: promptIntent, startedAt: turnStartedAt)
@@ -1153,7 +1189,7 @@ final class BrainAgent {
                                    approvalPolicy: approvalPolicy, model: modelDescription,
                                    networkAccess: networkAccess, writableRoots: writableRoots),
             workspaceRoot: URL(fileURLWithPath: cwd),
-            mcpClients: mcpClients,
+            mcpClients: mcpLock.withLock { mcpClients },
             plan: plan,
             execSessions: execSessions,
             networkAccess: networkAccess,
@@ -1211,8 +1247,9 @@ final class BrainAgent {
         // queue 保护的 @unchecked Sendable，并行 dispatch 安全），工具清单拷贝
         // 后只读——specs 与 dispatch 都齐了，也无重复连接。
         child.mcpEnabled = false
-        child.mcpClients = mcpClients
-        child.mcpToolInfos = mcpToolInfos
+        let (clients, toolInfos) = mcpLock.withLock { (mcpClients, mcpToolInfos) }
+        child.mcpClients = clients
+        child.mcpToolInfos = toolInfos
         child.sessionID = "\(sessionID)-t\(taskID.dropFirst("task-".count))"
         child.originator = BrainRollout.taskOriginator
         child.taskSource = taskID
@@ -1226,6 +1263,14 @@ final class BrainAgent {
         child.originator = BrainRollout.taskOriginator
         child.taskSource = taskID
         return child
+    }
+
+    /// 三态裁决器（BrainTaskResolver）的一次性小调用模型。共享本实例——
+    /// makeTaskChild 的先例（任务子 agent 与主流式共享同一 BrainModel），
+    /// streamTurn 是无状态请求，解析调用不干扰在途回合。测试注入的假模型
+    /// 同样经此到达，罐头应答断言可达。
+    func resolverModel() -> BrainModel {
+        model
     }
 
     /// Serializes transcript mutations: emit(.planUpdated) fires from PARALLEL

@@ -78,7 +78,7 @@ final class PetBus {
     /// never reach it: an empty card reads as a broken bubble. Callers that
     /// genuinely have nothing to say (model returned no text, error without
     /// detail) get this hint instead.
-    static let emptyAnswerHint = L("The model returned no text — open the chat window for details.")
+    static var emptyAnswerHint: String { L("The model returned no text — open the chat window for details.") }
 
     /// Streaming bubble placeholder, shown from `beginStreamingTurn()` until
     /// the first non-blank delta arrives (a slow first token used to sit as
@@ -241,18 +241,24 @@ final class PetBus {
             self.messageID = UUID()
             self.messageHideInterval = 6
             self.state = pose
-        }
-        switch pose {
-        case .celebrating: scheduleSettle(after: 3.2)
-        case .sad: scheduleSettle(after: 4.0)
-        default: cancelSettle()
+            // settle 开关只在闭包真正落穿（改写了 state）时执行：上面的早退
+            // 分支（流式/审批占用、结果气泡在展、摘要已点掉）什么都没动，
+            // 照旧 cancelSettle() 会杀掉 showCurrentTaskAnswer/say 刚武装的
+            // 庆祝/悲伤 settle，而取消后无人重排——姿势 repeatForever 循环
+            // 到下一个状态事件。此刻必在主线程，两把锁保证线程安全。
+            switch pose {
+            case .celebrating: self.scheduleSettle(after: 3.2)
+            case .sad: self.scheduleSettle(after: 4.0)
+            default: self.cancelSettle()
+            }
         }
     }
 
     /// 任务完成：结果单独入队，气泡一次显示一条。
     ///
     /// - 已在看某条结果：新结果只追加到队列尾部，不抢走当前阅读位置；
-    /// - 气泡空闲/已被点掉：显示最新一条，`next/prev` 可回看队列里的其他结果。
+    /// - 气泡空闲/已被点掉：显示刚到的结果——新追加的最新一条，或刚被
+    ///   就地更新的那条，`next/prev` 可回看队列里的其他结果。
     func enqueueTaskAnswer(taskID: String, title: String, text: String, status: String) {
         let body = Self.nonBlank(text)
         applyOnMain {
@@ -260,13 +266,28 @@ final class PetBus {
             let answer = TaskAnswer(id: taskID, title: title, text: body, status: status)
             if let index = self.taskAnswers.firstIndex(where: { $0.id == taskID }) {
                 self.taskAnswers[index] = answer
-                if wasShowing { self.taskAnswerIndex = index }
+                // 就地替换不改变任何条目下标：正在看别的条目时不得抢走阅读
+                // 位置（:254 纪律，与追加路径的 `if !wasShowing` 同向）；只有
+                // 正在看的恰好是这条时才原地刷新正文，计数器与内容保持一致。
+                if wasShowing, index == self.taskAnswerIndex {
+                    self.showCurrentTaskAnswer()
+                }
+                // 气泡空闲时的就地更新同样是「刚到的结果」：重锚到被更新的
+                // 条目——否则下面的落穿展示按残留的旧阅读位置重开气泡，
+                // 显示一条旧的、已读过的条目，与 :255 契约矛盾。
+                if !wasShowing { self.taskAnswerIndex = index }
             } else {
                 self.taskAnswers.append(answer)
                 if self.taskAnswers.count > 20 {
                     let dropped = self.taskAnswers.count - 20
+                    // 正在展示的恰是被裁掉的最老条目时：下标平移后指向下一
+                    // 条，但正文只在 showCurrentTaskAnswer 里写入——补一次
+                    // 刷新让正文与计数器重新对齐（与 replace 分支的
+                    // index == taskAnswerIndex 刷新守卫同一纪律）。
+                    let refreshDisplayed = wasShowing && self.taskAnswerIndex < dropped
                     self.taskAnswers.removeFirst(dropped)
                     self.taskAnswerIndex = max(0, self.taskAnswerIndex - dropped)
+                    if refreshDisplayed { self.showCurrentTaskAnswer() }
                 }
                 if !wasShowing { self.taskAnswerIndex = self.taskAnswers.count - 1 }
             }
@@ -295,9 +316,15 @@ final class PetBus {
 
     private func showCurrentTaskAnswer() {
         guard let answer = currentTaskAnswer else { return }
-        // 流式回答 / 审批优先；结果留在队列里，等下一次任务事件或用户翻页再显示。
-        guard !streamingTurnActive, ApprovalCenter.shared.pending == nil else {
-            showingTaskAnswer = false
+        // 流式回答 / 审批优先；结果留在队列里，等下一次任务事件或用户翻页再
+        // 显示。但审批卡与结果气泡并存（审批到达不清 showingTaskAnswer）：
+        // 从翻页或原地刷新进入时已在展示，必须保持展示并让正文跟上当前条目
+        // ——把「本次不能展示」放大成「退出结果展示」（翻成 false）会撕掉
+        // 导航条（PetView.swift:1404 以本布尔为渲染条件），阅读位置在正文
+        // 不动的情况下隐形移动、搁浅到下一个任务事件。气泡空闲时（enqueue
+        // 落穿，本就未展示）维持不展示。
+        guard showingTaskAnswer
+                || (!streamingTurnActive && ApprovalCenter.shared.pending == nil) else {
             return
         }
         showingTaskAnswer = true

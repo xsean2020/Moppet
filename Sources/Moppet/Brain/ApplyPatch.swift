@@ -71,6 +71,9 @@ enum ApplyPatch {
         guard let endIdx = lines.lastIndex(of: "*** End Patch") else {
             throw PatchError.malformed("missing '*** End Patch'")
         }
+        guard endIdx > begin else {
+            throw PatchError.malformed("'*** End Patch' appears before '*** Begin Patch'")
+        }
         lines = Array(lines[(begin + 1)..<endIdx])
 
         var changes: [FileChange] = []
@@ -127,8 +130,16 @@ enum ApplyPatch {
                     }
                 }
                 if let h = current { hunks.append(h) }
-                guard !hunks.isEmpty else {
-                    throw PatchError.malformed("Update File without hunks: \(path)")
+                if hunks.isEmpty {
+                    // A hunk-less Update File is only meaningful as a pure
+                    // rename: the "*** Move to:" line right after converts it
+                    // into a .move with no content change (codex's rename-only
+                    // patch). Without a Move to there is nothing to apply —
+                    // keep the historical error.
+                    guard index < lines.count,
+                          lines[index].hasPrefix("*** Move to: ") else {
+                        throw PatchError.malformed("Update File without hunks: \(path)")
+                    }
                 }
                 return .update(path: path, hunks: hunks)
             }
@@ -218,9 +229,12 @@ enum ApplyPatch {
         // first two files mutated with no rollback.
         enum WriteRecord { case added(String), updated(String), movedDestination(String) }
         enum RemoveRecord { case deleted(String), movedSource(from: String, to: String) }
+        // Every planned step carries what it takes to undo itself: `previous`
+        // is the target's pre-step content, or nil when the file did not
+        // exist before the step (undo = delete it).
         enum Planned {
-            case write(url: URL, content: String, record: WriteRecord)
-            case remove(url: URL, record: RemoveRecord)
+            case write(url: URL, content: String, record: WriteRecord, previous: String?)
+            case remove(url: URL, record: RemoveRecord, previous: String?)
             case rename(fromPath: String, fromURL: URL, toURL: URL)
         }
         var planned: [Planned] = []
@@ -232,17 +246,24 @@ enum ApplyPatch {
                 guard !fm.fileExists(atPath: url.path) else {
                     throw PatchError.alreadyExists(path)
                 }
-                planned.append(.write(url: url, content: content, record: .added(path)))
+                planned.append(.write(url: url, content: content,
+                                      record: .added(path), previous: nil))
 
             case .update(let path, let hunks):
                 let url = try resolve(path)
                 guard fm.fileExists(atPath: url.path) else {
                     throw PatchError.notFound(path)
                 }
+                // Same gate as delete/move below: a whitelisted file must be
+                // untouchable — an Update rewrites it entirely, which is data
+                // destruction equivalent to deleting it.
+                guard !SafetyGuard.isWhitelisted(url) else {
+                    throw PatchError.protected(path)
+                }
                 let original = try String(contentsOf: url, encoding: .utf8)
                 planned.append(.write(url: url,
                                       content: try applyHunks(hunks, to: original, path: path),
-                                      record: .updated(path)))
+                                      record: .updated(path), previous: original))
 
             case .delete(let path):
                 let url = try resolve(path)
@@ -252,7 +273,8 @@ enum ApplyPatch {
                 guard !SafetyGuard.isWhitelisted(url) else {
                     throw PatchError.protected(path)
                 }
-                planned.append(.remove(url: url, record: .deleted(path)))
+                planned.append(.remove(url: url, record: .deleted(path),
+                                       previous: try? String(contentsOf: url, encoding: .utf8)))
 
             case .move(let from, let to, let hunks):
                 let fromURL = try resolve(from)
@@ -263,7 +285,13 @@ enum ApplyPatch {
                 guard !SafetyGuard.isWhitelisted(fromURL) else {
                     throw PatchError.protected(from)
                 }
-                if hunks.isEmpty, fromURL.path != toURL.path {
+                // A pure rename carries no content change — either no hunks
+                // at all (the natural "Update File + Move to" form) or only
+                // zero-line hunks (the bare "@@" workaround shape). Both land
+                // in the rename branch; anything with a real edit goes through
+                // applyHunks below.
+                let contentUnchanged = hunks.allSatisfy { $0.lines.isEmpty }
+                if contentUnchanged, fromURL.path != toURL.path {
                     guard !fm.fileExists(atPath: toURL.path) else {
                         throw PatchError.alreadyExists(to)
                     }
@@ -275,58 +303,94 @@ enum ApplyPatch {
                         guard !fm.fileExists(atPath: toURL.path) else {
                             throw PatchError.alreadyExists(to)
                         }
+                        // The write lands on the destination — same whitelist
+                        // gate as the source above.
+                        guard !SafetyGuard.isWhitelisted(toURL) else {
+                            throw PatchError.protected(to)
+                        }
                     }
                     let original = try String(contentsOf: fromURL, encoding: .utf8)
                     planned.append(.write(url: toURL,
                                           content: try applyHunks(hunks, to: original, path: from),
-                                          record: .movedDestination(to)))
+                                          record: .movedDestination(to),
+                                          // A real rename lands on a path that
+                                          // didn't exist (checked above); a
+                                          // no-op rename overwrites the source.
+                                          previous: fromURL.path == toURL.path ? original : nil))
                     if fromURL.path != toURL.path {
-                        planned.append(.remove(url: fromURL, record: .movedSource(from: from, to: to)))
+                        planned.append(.remove(url: fromURL,
+                                               record: .movedSource(from: from, to: to),
+                                               previous: original))
                     }
                 }
             }
         }
 
         // Phase 2 — commit (validation already passed; only IO can fail here).
+        // If a step dies mid-commit, undo the steps that already landed — in
+        // reverse order — so a partially applied patch never survives on disk.
         var result = Result()
-        for step in planned {
-            switch step {
-            case .write(let url, let content, let record):
-                try fm.createDirectory(at: url.deletingLastPathComponent(),
-                                       withIntermediateDirectories: true)
-                try content.write(to: url, atomically: true, encoding: .utf8)
-                if case .added(let path) = record { result.added.append(path) }
-                if case .updated(let path) = record { result.updated.append(path) }
-                if case .movedDestination = record { /* paired below */ }
+        var committed: [Planned] = []
+        do {
+            for step in planned {
+                switch step {
+                case .write(let url, let content, let record, _):
+                    try fm.createDirectory(at: url.deletingLastPathComponent(),
+                                           withIntermediateDirectories: true)
+                    try content.write(to: url, atomically: true, encoding: .utf8)
+                    if case .added(let path) = record { result.added.append(path) }
+                    if case .updated(let path) = record { result.updated.append(path) }
+                    if case .movedDestination = record { /* paired below */ }
 
-            case .remove(let url, let record):
-                try fm.removeItem(at: url)
-                switch record {
-                case .deleted(let path): result.deleted.append(path)
-                case .movedSource(let from, let to): result.moved.append((from, to))
+                case .remove(let url, let record, _):
+                    try fm.removeItem(at: url)
+                    switch record {
+                    case .deleted(let path): result.deleted.append(path)
+                    case .movedSource(let from, let to): result.moved.append((from, to))
+                    }
+
+                case .rename(let fromPath, let fromURL, let toURL):
+                    try fm.createDirectory(at: toURL.deletingLastPathComponent(),
+                                           withIntermediateDirectories: true)
+                    try fm.moveItem(at: fromURL, to: toURL)
+                    result.moved.append((fromPath, toURL.lastPathComponent))
                 }
-
-            case .rename(let fromPath, let fromURL, let toURL):
-                try fm.createDirectory(at: toURL.deletingLastPathComponent(),
-                                       withIntermediateDirectories: true)
-                try fm.moveItem(at: fromURL, to: toURL)
-                result.moved.append((fromPath, toURL.lastPathComponent))
+                committed.append(step)
             }
+        } catch {
+            for step in committed.reversed() {
+                switch step {
+                case .write(let url, _, _, let previous):
+                    if let previous = previous {
+                        try? previous.write(to: url, atomically: true, encoding: .utf8)
+                    } else {
+                        try? fm.removeItem(at: url)
+                    }
+                case .remove(let url, _, let previous):
+                    if let previous = previous {
+                        try? previous.write(to: url, atomically: true, encoding: .utf8)
+                    }
+                case .rename(_, let fromURL, let toURL):
+                    try? fm.moveItem(at: toURL, to: fromURL)
+                }
+            }
+            throw error
         }
         return result
     }
 
     // MARK: - Hunks
 
-    /// Applies parsed hunks against file content. Hunks are applied bottom-up
-    /// so earlier line indices stay valid; each hunk must match at or above
-    /// the previous (lower) hunk's position — the search window tightens so
-    /// duplicate text deeper in the file can't swallow two hunks.
+    /// Applies parsed hunks against file content in patch order (top-down,
+    /// like codex): each hunk must match at or below the cursor — the line
+    /// just past the previous hunk's applied region — so a later hunk can't
+    /// steal an earlier occurrence of its anchor, and the next hunk can't
+    /// land inside the region the previous one already rewrote.
     static func applyHunks(_ hunks: [Hunk], to original: String, path: String) throws -> String {
         var lines = original.components(separatedBy: "\n")
         let crlf = original.contains("\r\n")
-        var searchCeiling = lines.count
-        for hunk in hunks.reversed() {
+        var searchFloor = 0
+        for hunk in hunks {
             // A hunk with no context/remove lines has no anchor — it would
             // silently insert at line 0 no matter what the @@ hint says.
             let anchored = hunk.lines.contains { if case .add = $0 { return false }; return true }
@@ -334,39 +398,42 @@ enum ApplyPatch {
                 throw PatchError.malformed(
                     "hunk in \(path) has only '+' lines — include a context or '-' line to locate the insertion")
             }
-            let start = try findHunkStart(hunk, in: lines, upperBound: searchCeiling, path: path)
-            try replace(hunk, at: start, in: &lines, path: path, crlf: crlf)
-            searchCeiling = start
+            let start = try findHunkStart(hunk, in: lines, lowerBound: searchFloor, path: path)
+            searchFloor = try replace(hunk, at: start, in: &lines, path: path, crlf: crlf)
         }
         return lines.joined(separator: "\n")
     }
 
     private static func findHunkStart(_ hunk: Hunk, in lines: [String],
-                                      upperBound: Int, path: String) throws -> Int {
-        let bound = min(upperBound, lines.count)
-        for start in 0...max(0, bound) {
-            var ok = true
-            var li = start
-            for pl in hunk.lines {
-                switch pl {
-                case .context(let text):
-                    if li >= lines.count || normalize(lines[li]) != normalize(text) { ok = false }
-                case .remove(let text):
-                    if li >= lines.count || normalize(lines[li]) != normalize(text) { ok = false }
-                case .add:
-                    continue
+                                      lowerBound: Int, path: String) throws -> Int {
+        let bound = max(0, lowerBound)
+        if bound <= lines.count {
+            for start in bound...lines.count {
+                var ok = true
+                var li = start
+                for pl in hunk.lines {
+                    switch pl {
+                    case .context(let text):
+                        if li >= lines.count || normalize(lines[li]) != normalize(text) { ok = false }
+                    case .remove(let text):
+                        if li >= lines.count || normalize(lines[li]) != normalize(text) { ok = false }
+                    case .add:
+                        continue
+                    }
+                    if !ok { break }
+                    li += 1
                 }
-                if !ok { break }
-                li += 1
+                if ok { return start }
             }
-            if ok { return start }
         }
         // No exact window inside the search region: fall back to the first
         // line match of the first non-add line, still bounded by the region.
         if case .context(let text)? = hunk.lines.first(where: { if case .add = $0 { return false }; return true }) {
-            let bounded = lines[0..<max(0, min(bound + 1, lines.count))]
-            if let idx = bounded.firstIndex(where: { normalize($0) == normalize(text) }) {
-                return idx
+            if bound < lines.count {
+                let bounded = lines[bound...]
+                if let idx = bounded.firstIndex(where: { normalize($0) == normalize(text) }) {
+                    return idx
+                }
             }
         }
         throw PatchError.contextMismatch(path: path, line: 0,
@@ -378,8 +445,10 @@ enum ApplyPatch {
                                          actual: lines.first ?? "")
     }
 
+    /// Applies the hunk at `start` and returns the line index just past the
+    /// hunk's applied region — the next hunk's search floor.
     private static func replace(_ hunk: Hunk, at start: Int, in lines: inout [String],
-                                path: String, crlf: Bool) throws {
+                                path: String, crlf: Bool) throws -> Int {
         // Unified cursor model: insertAt always points at the line currently
         // being examined (context/remove consume it, add inserts above it).
         var insertAt = start
@@ -407,6 +476,7 @@ enum ApplyPatch {
                 insertAt += 1
             }
         }
+        return insertAt
     }
 
     /// Codex tolerates trailing-whitespace drift between patch context and

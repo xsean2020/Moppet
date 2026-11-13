@@ -124,6 +124,28 @@ enum HomebrewEngine {
         return try await OptimizeEngine.shell("\(shellQuote(brewBin())) cleanup", timeout: 900)
     }
 
+    /// Real footprint of everything `brew cleanup` may reclaim: the Cellar
+    /// (superseded versions) plus the download cache (expired archives).
+    /// Walked UNCACHED on purpose — the value is the before/after diff
+    /// across a real run, and removing an old version only bumps its
+    /// formula dir's mtime, NOT the Cellar's, so a cached summary would
+    /// serve the stale total and read as a 0-byte diff. Unlike the dry-run
+    /// preview (an estimate of what WILL go), this measures what actually
+    /// exists — callers diff it around `run()`.
+    static func cleanupFootprint() -> Int64 {
+        let bin = brewBin()
+        let prefix = bin.hasPrefix("/")
+            ? ((bin as NSString).deletingLastPathComponent as NSString).deletingLastPathComponent
+            : "/opt/homebrew"
+        let cache = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Caches/Homebrew").path
+        var total: Int64 = 0
+        for root in [prefix + "/Cellar", cache] {
+            total += ScanEngine.size(of: URL(fileURLWithPath: root)).bytes
+        }
+        return total
+    }
+
     static func shellQuote(_ s: String) -> String {
         "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }

@@ -128,9 +128,27 @@ enum BrainSmokeTest {
         let expected = legacy
             .replacingOccurrences(of: "7. request_user_input", with: "8. request_user_input")
             .replacingOccurrences(of: "\n8. Keep responses", with: "\n9. Keep responses")
+        // Rule 10（并行任务防臆测，借鉴 Claude Code "Don't race"）晚于 legacy
+        // 副本：种子 guardrails 恰好多出这一条是合法演化。把种子的增量拼接进
+        // 期望值，逐字节断言的口径保持锋利——种子不许再悄悄多别的。
+        // （guardrails 文件只是 legacy 的规则段——比较对象必须截到那一段。）
+        let legacyRules = expected.range(of: "Operating rules:").map {
+            String(expected[$0.lowerBound...])
+        } ?? expected
+        let seedGuardrails = (seeded["guardrails.md"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let seedExtension = String(seedGuardrails.dropFirst(legacyRules.count))
+        expect("harness seed extends the legacy guardrails by exactly rule 10",
+               seedGuardrails.hasPrefix(legacyRules)
+               && seedExtension.hasPrefix("\n10. Parallel tasks"),
+               "seed=\(seedGuardrails.count) legacyRules=\(legacyRules.count) "
+               + "tail=[\(seedExtension.prefix(120))]")
+        let expectedWithSeed = seedGuardrails.hasPrefix(legacyRules)
+            ? expected + seedExtension
+            : expected
         expect("harness compose preserves the legacy prompt byte for byte",
-               composed.hasPrefix(expected),
-               "legacy \(expected.count) chars, composed \(composed.count) chars")
+               composed.hasPrefix(expectedWithSeed),
+               "legacy \(expectedWithSeed.count) chars, composed \(composed.count) chars")
         let guidance = HarnessSeeds.toolGuidance
             .replacingOccurrences(of: PetHarness.skillsPlaceholder,
                                   with: SkillCatalog.advertisement(tree: seeded))
@@ -138,8 +156,8 @@ enum BrainSmokeTest {
         let index = (seeded["memory/INDEX.md"] ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         expect("harness compose appends only tool guidance and the memory index",
-               String(composed.dropFirst(expected.count)) == "\n\n" + guidance + "\n\n" + index,
-               "delta \(composed.count - expected.count) chars")
+               String(composed.dropFirst(expectedWithSeed.count)) == "\n\n" + guidance + "\n\n" + index,
+               "delta \(composed.count - expectedWithSeed.count) chars")
         expect("harness prompt advertises every skill",
                composed.contains("- cleanup-scope:") && composed.contains("- slim-gate:"))
         expect("harness prompt renumbers rules 7/8/9",
@@ -1571,6 +1589,7 @@ enum BrainSmokeTest {
                 scripted: [turnScript, turnScript, turnScript, turnScript]))
             let scheduler = BrainTaskScheduler()
             scheduler.mainAgent = agent
+            scheduler.resolverEnabled = false   // 本节测调度机械，不测三态裁决（7x 专测）
             scheduler.maxConcurrent = 2
 
             // 7a) 双任务并行 → 两条 completed 结果 + 各自的 prompt 行。
@@ -1670,6 +1689,7 @@ enum BrainSmokeTest {
             let chainAgent = BrainAgent(model: chainModel)
             let chainScheduler = BrainTaskScheduler()
             chainScheduler.mainAgent = chainAgent
+            chainScheduler.resolverEnabled = false   // 依赖链机械测试（7x 专测裁决）
             chainScheduler.maxConcurrent = 2
             let prereqID = chainScheduler.submitTask("分析磁盘占用的大头", images: [])
             let chainedID = chainScheduler.submitTask("基于刚才的结果把占用最大的三个缓存删掉", images: [])
@@ -1711,8 +1731,663 @@ enum BrainSmokeTest {
             expect("dependency: cancelled prerequisite cancels its dependent",
                    chainScheduler.recentEnded.contains { $0.id == cancelB && $0.outcome == .cancelled },
                    "\(chainScheduler.recentEnded.suffix(2).map { "\($0.id):\($0.outcome.rawValue)" })")
+
+            // 7e) 任务记忆（自动学习）：结账落账 → 同类任务启动时 briefing 注入。
+            //     GrowthPaths.rootOverride 已指向 temp——账本读写不碰开发者家目录。
+            //     指纹归一化：标点/空白不影响同类判定。
+            expect("task memory: signature ignores punctuation and case",
+                   BrainTaskMemory.signature(for: "清理下载文件夹！")
+                       == BrainTaskMemory.signature(for: "清理下载文件夹"),
+                   "\(BrainTaskMemory.signature(for: "清理下载文件夹！"))")
+            expect("task memory: identical prompts are fully similar",
+                   BrainTaskMemory.similarity(
+                       BrainTaskMemory.signature(for: "清理下载文件夹的安装包"),
+                       BrainTaskMemory.signature(for: "清理下载文件夹的安装包")) == 1.0)
+            expect("task memory: unrelated prompts stay below threshold",
+                   BrainTaskMemory.similarity(
+                       BrainTaskMemory.signature(for: "清理下载文件夹的安装包"),
+                       BrainTaskMemory.signature(for: "整理桌面截图"))
+                       < BrainTaskMemory.similarityThreshold)
+            // 落账：本节此前跑完的 completed 任务都已进账本（7a×2 + 7b 的
+            // idA + 7d×2；取消不记）。取 7a 第一条为锚点断言。
+            let memoryAnchor = BrainTaskMemory.signature(for: "清理下载文件夹的安装包")
+            expect("task memory: finished tasks land in the ledger",
+                   BrainTaskMemory.load().contains {
+                       $0.signature == memoryAnchor && $0.outcome == "completed"
+                   },
+                   "\(BrainTaskMemory.load().count) records")
+            // briefing e2e：同文任务再跑一次 → 子 agent 的 prompt 带记忆块。
+            let memScript: [BrainStreamEvent] = [
+                .completed(finalMessage: "memory task finished",
+                           usage: BrainUsage(inputTokens: 1, outputTokens: 1)),
+            ]
+            let memModel = ScriptedModel(scripted: [memScript])
+            let memAgent = BrainAgent(model: memModel)   // 强持有：mainAgent 是 weak
+            let memScheduler = BrainTaskScheduler()
+            memScheduler.mainAgent = memAgent
+            memScheduler.resolverEnabled = false   // 任务记忆机械测试（7x 专测裁决）
+            memScheduler.submitTask("清理下载文件夹的安装包", images: [])
+            var memDeadline = Date().addingTimeInterval(5)
+            while !memScheduler.tasks.isEmpty && Date() < memDeadline {
+                try? await Task.sleep(nanoseconds: 20_000_000)
+            }
+            expect("task memory: similar task receives briefing in child prompt",
+                   memModel.receivedUserTexts.contains { $0.contains(BrainTaskMemory.briefingMarker) },
+                   "ended=\(memScheduler.recentEnded.map { "\($0.id):\($0.outcome.rawValue):\($0.lastError ?? "-")" }) "
+                   + "ledger=\(BrainTaskMemory.load().count) "
+                   + "prompt=\(memModel.receivedUserTexts.last?.prefix(200) ?? "none")")
+            // 工人模式契约（借鉴 Claude Code fork boilerplate）：任务子 agent
+            // 的 system prompt 带附加块；直接提交（非任务）的 agent 不带。
+            expect("task worker mode: task children get the worker contract",
+                   memModel.receivedSystems.contains { $0.contains("Parallel task worker mode") },
+                   "\(memModel.receivedSystems.last.map { String($0.suffix(120)) } ?? "none")")
+            let soloModel = ScriptedModel(scripted: [memScript])
+            let solo = BrainAgent(model: soloModel)
+            solo.announcesToPet = false
+            _ = await solo.trySubmit("普通对话，不走任务车道", images: [])
+            expect("task worker mode: direct submit keeps the bare system prompt",
+                   !(soloModel.receivedSystems.last?.contains("Parallel task worker mode") ?? true),
+                   "\(soloModel.receivedSystems.last.map { String($0.suffix(120)) } ?? "none")")
+            // 失败也进账本，且 briefing 带出失败原因；完全无关的 prompt 不注入。
+            BrainTaskMemory.record(BrainTaskRun(
+                signature: BrainTaskMemory.signature(for: "发布版本 v9"),
+                title: "发布版本 v9", outcome: "failed",
+                error: "codesign: sealed resource missing", tools: ["shell"],
+                wallSeconds: 3.2, tokens: 42, resumed: false, at: Date()))
+            let failedBrief = BrainTaskMemory.briefing(for: "帮我发布版本 v9！")
+            expect("task memory: failed history surfaces its cause",
+                   failedBrief?.contains("sealed resource missing") == true,
+                   "\(failedBrief?.prefix(160) ?? "nil")")
+            expect("task memory: unrelated prompt gets no briefing",
+                   BrainTaskMemory.briefing(for: "qqq www eee") == nil,
+                   "\(BrainTaskMemory.briefing(for: "qqq www eee") ?? "nil")")
+            // 容量：超过 cap 从最老开始淘汰，最新的记录永远在。
+            for index in 0..<(BrainTaskMemory.cap + 3) {
+                BrainTaskMemory.record(BrainTaskRun(
+                    signature: "captop\(index)", title: "cap \(index)",
+                    outcome: "completed", error: nil, tools: [],
+                    wallSeconds: 0.1, tokens: 1, resumed: false, at: Date()))
+            }
+            let capped = BrainTaskMemory.load()
+            expect("task memory: ledger is capped and keeps the newest",
+                   capped.count == BrainTaskMemory.cap
+                   && capped.contains { $0.signature == "captop\(BrainTaskMemory.cap + 2)" },
+                   "\(capped.count) records")
         }
         trace("scheduler section done")
+
+        // 7x) 三态裁决（P1 并发上下文关联）+ 工具健康（P2）+ 进化节拍器（P3）。
+        //     独立 temp 根：questions.jsonl / runs.jsonl / library 与前文完全
+        //     隔离。裁决断言经 ScriptedModel 罐头应答——resolver 的一次性调用
+        //     与任务回合共用同一脚本序列（调用序 = 脚本序）。
+        trace("resolver section start")
+        let resolverRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("moppet-resolver-\(UUID().uuidString)", isDirectory: true)
+        GrowthPaths.rootOverride = resolverRoot
+        awaitMainValue { @MainActor in
+            let savedMax = UserDefaults.standard.integer(forKey: "brain.task.maxConcurrent")
+            defer { UserDefaults.standard.set(savedMax, forKey: "brain.task.maxConcurrent") }
+            func resolverTurn(_ json: String) -> [BrainStreamEvent] {
+                [.textDelta(json), .completed(finalMessage: json,
+                                              usage: BrainUsage(inputTokens: 1, outputTokens: 1))]
+            }
+            func taskTurn(_ text: String) -> [BrainStreamEvent] {
+                [.textDelta(text), .completed(finalMessage: text,
+                                              usage: BrainUsage(inputTokens: 1, outputTokens: 1))]
+            }
+            func waitUntil(_ seconds: TimeInterval, _ condition: () -> Bool) async {
+                let deadline = Date().addingTimeInterval(seconds)
+                while !condition() && Date() < deadline {
+                    try? await Task.sleep(nanoseconds: 20_000_000)
+                }
+            }
+            func makeOutcome(tools: [String], errors: Int) -> TurnOutcome {
+                var outcome = TurnOutcome(sessionID: "s", turnIndex: 0, intent: .chat, startedAt: Date())
+                outcome.toolNames = tools
+                outcome.toolErrors = errors
+                return outcome
+            }
+
+            // ── 台账（BrainQuestionLog）────────────────────────────
+            BrainQuestionLog.record(text: "  a 公司营收如何  ", source: "task", taskID: "task-aaaa")
+            let loadedQ = BrainQuestionLog.load()
+            expect("question log: record/load roundtrip with clip",
+                   loadedQ.count == 1 && loadedQ[0].text == "a 公司营收如何"
+                       && loadedQ[0].source == "task" && loadedQ[0].taskID == "task-aaaa"
+                       && loadedQ[0].id.hasPrefix("q-"),
+                   "\(loadedQ)")
+            BrainQuestionLog.record(text: "一小时前的旧问题", source: "chat",
+                                    at: Date().addingTimeInterval(-3600))
+            expect("question log: 30min window drops stale entries",
+                   BrainQuestionLog.window().count == 1
+                       && BrainQuestionLog.window().first?.text == "a 公司营收如何",
+                   "\(BrainQuestionLog.window().map(\.text))")
+            for index in 0..<(BrainQuestionLog.cap + 4) {
+                BrainQuestionLog.record(text: "capq\(index)", source: "chat")
+            }
+            expect("question log: capped and keeps the newest",
+                   BrainQuestionLog.load().count == BrainQuestionLog.cap
+                       && BrainQuestionLog.load().contains { $0.text == "capq\(BrainQuestionLog.cap + 3)" },
+                   "\(BrainQuestionLog.load().count) records")
+            // 后续流程测试换干净根，窗口不受 cap 洪泛污染。
+            GrowthPaths.rootOverride = resolverRoot.appendingPathComponent("flow", isDirectory: true)
+
+            // ── 分层窗构建（buildPrompt，纯函数）───────────────────
+            var layered: [BrainQuestion] = []
+            for index in 0..<7 {
+                layered.append(BrainQuestion(
+                    id: "q-\(index)", at: Date().addingTimeInterval(TimeInterval(-index)),
+                    text: "问题\(index) " + String(repeating: "详", count: 50),
+                    source: "chat", taskID: nil))
+            }
+            let prompt7 = BrainTaskResolver.buildPrompt(window: layered, taskStatus: [:], newPrompt: "他后来怎么样")
+            expect("resolver: layered window splits L1 full and L2 index",
+                   prompt7.contains("问题0") && prompt7.contains("## 更早（仅索引行")
+                       && prompt7.contains("q-6") && prompt7.contains("# 本次新任务"),
+                   String(prompt7.suffix(160)))
+            var bigWindow: [BrainQuestion] = []
+            for index in 0..<20 {
+                bigWindow.append(BrainQuestion(
+                    id: "qb-\(index)", at: Date().addingTimeInterval(TimeInterval(-index)),
+                    text: "标记\(index)" + String(repeating: "长", count: 500),
+                    source: "chat", taskID: nil))
+            }
+            let bigPrompt = BrainTaskResolver.buildPrompt(window: bigWindow, taskStatus: [:], newPrompt: "新任务")
+            expect("resolver: budget gate evicts oldest first, newest two survive",
+                   bigPrompt.contains("标记0") && bigPrompt.contains("标记1")
+                       && !bigPrompt.contains("标记19")
+                       && bigPrompt.count <= BrainTaskResolver.promptBudget + 200,
+                   "len=\(bigPrompt.count)")
+
+            // ── parse（宽松 JSON 提取）────────────────────────────
+            let bare = BrainTaskResolver.parse(
+                #"{"relation":"enrich","rewritten":"a 公司什么时候上市的","note":"n"}"#)
+            expect("resolver: parse bare JSON",
+                   bare?.relation == .enrich && bare?.rewritten == "a 公司什么时候上市的"
+                       && bare?.needFull.isEmpty == true,
+                   "\(String(describing: bare))")
+            let fenced = BrainTaskResolver.parse(
+                "前置说明\n```json\n{\"relation\":\"wait\",\"targets\":[\"task-x\"]}\n```\n后缀杂讯")
+            expect("resolver: parse fenced JSON with noise",
+                   fenced?.relation == .wait && fenced?.targets == ["task-x"])
+            expect("resolver: parse rejects no-JSON text",
+                   BrainTaskResolver.parse("完全没有 JSON") == nil)
+            expect("resolver: parse rejects unknown relation",
+                   BrainTaskResolver.parse(#"{"relation":"maybe"}"#) == nil)
+            expect("resolver: rewritten self-check rejects referent prefix",
+                   !BrainTaskResolver.rewrittenSelfContained("他后来怎么样了", original: "他怎么样")
+                       && BrainTaskResolver.rewrittenSelfContained("a 公司什么时候上市的", original: "他怎么样")
+                       && !BrainTaskResolver.rewrittenSelfContained("他怎么样", original: "他怎么样"))
+
+            // ── needFull 回环（语意不足取回原文重判，防过度压缩）──────
+            var flowQs: [BrainQuestion] = []
+            for index in 0..<7 {   // q-full 排第 6 → 落在 L2 索引层
+                flowQs.append(BrainQuestion(
+                    id: "q-pad\(index)", at: Date().addingTimeInterval(TimeInterval(-index - 1)),
+                    text: "填充问题\(index)", source: "chat", taskID: nil))
+            }
+            flowQs.append(BrainQuestion(id: "q-full", at: Date().addingTimeInterval(-6),
+                                        text: "简写行", source: "task", taskID: nil))
+            let fullTexts = ["q-full": "a 公司 2024 年第四季度在港交所上市的完整背景与细节"]
+            let needModel = ScriptedModel(scripted: [
+                resolverTurn(#"{"relation":"independent","needFull":["q-full"]}"#),
+                resolverTurn(#"{"relation":"enrich","rewritten":"a 公司什么时候上市的","note":"指代已解析"}"#),
+            ])
+            let needDecision = await BrainTaskResolver.resolve(
+                model: needModel, window: flowQs, taskStatus: [:],
+                newPrompt: "他什么时候上市的", fullTextProvider: { fullTexts[$0] })
+            expect("resolver: needFull loop fetches full text and re-decides",
+                   needDecision?.relation == .enrich
+                       && needDecision?.rewritten == "a 公司什么时候上市的",
+                   "\(String(describing: needDecision))")
+            expect("resolver: needFull loop costs exactly two calls",
+                   needModel.receivedUserTexts.count == 2,
+                   "\(needModel.receivedUserTexts.count)")
+            expect("resolver: second prompt carries the fetched full text",
+                   needModel.receivedUserTexts.last?.contains("港交所上市的完整背景") == true,
+                   String(needModel.receivedUserTexts.last?.suffix(120) ?? "none"))
+            let noFullModel = ScriptedModel(scripted: [
+                resolverTurn(#"{"relation":"independent","needFull":["q-missing"]}"#),
+            ])
+            let noFull = await BrainTaskResolver.resolve(
+                model: noFullModel, window: flowQs, taskStatus: [:], newPrompt: "他呢",
+                fullTextProvider: { _ in nil })
+            expect("resolver: needFull without fetchable source returns first decision",
+                   noFull?.relation == .independent && noFullModel.receivedUserTexts.count == 1,
+                   "\(String(describing: noFull)) calls=\(noFullModel.receivedUserTexts.count)")
+
+            // ── enrich 流（调度器全链路）──────────────────────────
+            BrainQuestionLog.record(text: "a 公司营收如何", source: "task", taskID: "task-seed")
+            let enrichModel = ScriptedModel(scripted: [
+                resolverTurn(#"{"relation":"enrich","rewritten":"a 公司什么时候上市的","note":"「他」指 a 公司"}"#),
+                taskTurn("a 公司于 2024 年上市"),
+            ])
+            let enrichAgent = BrainAgent(model: enrichModel)
+            let enrichScheduler = BrainTaskScheduler()
+            enrichScheduler.mainAgent = enrichAgent
+            enrichScheduler.maxConcurrent = 2
+            let enrichID = enrichScheduler.submitTask("他什么时候上市的", images: [])
+            await waitUntil(8) {
+                enrichScheduler.recentEnded.contains { $0.id == enrichID }
+            }
+            let enrichTask = enrichScheduler.recentEnded.first { $0.id == enrichID }
+            expect("resolver: enrich rewrites prompt and title, keeps rawPrompt",
+                   enrichTask?.outcome == .completed
+                       && enrichTask?.prompt == "a 公司什么时候上市的"
+                       && enrichTask?.title == "a 公司什么时候上市的"
+                       && enrichTask?.rawPrompt == "他什么时候上市的"
+                       && enrichTask?.dependencies.isEmpty == true,
+                   enrichTask.map { "\($0.prompt)|\($0.title)|\($0.outcome.rawValue)" } ?? "nil")
+            expect("resolver: enrich note reaches the child prompt",
+                   enrichModel.receivedUserTexts.contains { $0.contains("上下文关联") && $0.contains("a 公司") },
+                   String(enrichModel.receivedUserTexts.last?.prefix(140) ?? "none"))
+
+            // ── 自足校验降级（改写不行但有目标 → wait）─────────────
+            let badAgent = BrainAgent(model: ScriptedModel(scripted: []))
+            let badScheduler = BrainTaskScheduler()
+            badScheduler.mainAgent = badAgent
+            badScheduler.resolverEnabled = false
+            badScheduler.maxConcurrent = 1
+            let badPrereq = badScheduler.submitTask("前置任务甲", images: [])
+            await waitUntil(5) { badScheduler.recentEnded.contains { $0.id == badPrereq } }
+            badAgent.swapModel(ScriptedModel(scripted: [
+                resolverTurn("{\"relation\":\"enrich\",\"rewritten\":\"他后来怎么样了\","
+                    + "\"targets\":[\"\(badPrereq)\"]}"),
+                taskTurn("降级等待后执行完成"),
+            ]))
+            badScheduler.resolverEnabled = true
+            let badQ = badScheduler.submitTask("那他呢", images: [])
+            await waitUntil(8) { badScheduler.recentEnded.contains { $0.id == badQ } }
+            let badTask = badScheduler.recentEnded.first { $0.id == badQ }
+            expect("resolver: non-self-contained rewrite degrades to wait",
+                   badTask?.dependencies == [badPrereq] && badTask?.prompt == "那他呢"
+                       && badTask?.outcome == .completed,
+                   badTask.map { "\($0.dependencies)|\($0.prompt)|\($0.outcome.rawValue)" } ?? "nil")
+            badAgent.swapModel(ScriptedModel(scripted: [
+                resolverTurn(#"{"relation":"enrich","rewritten":"它怎么样了"}"#),
+                taskTurn("原样跑完"),
+            ]))
+            let badQ2 = badScheduler.submitTask("它怎么样了", images: [])
+            await waitUntil(8) { badScheduler.recentEnded.contains { $0.id == badQ2 } }
+            let badTask2 = badScheduler.recentEnded.first { $0.id == badQ2 }
+            expect("resolver: rewrite equal to original falls back to independent",
+                   badTask2?.prompt == "它怎么样了" && badTask2?.dependencies.isEmpty == true
+                       && badTask2?.outcome == .completed,
+                   badTask2.map { "\($0.dependencies)|\($0.outcome.rawValue)" } ?? "nil")
+
+            // ── wait 流（前置运行中 → 后继挂依赖等结果）──────────────
+            // （脚本化任务完成极快，「仍排队」断言会抖——排队行为已由 7f 的
+            // 信号词链覆盖，这里断言依赖映射与结果注入两个实质点。）
+            let waitAgent = BrainAgent(model: ScriptedModel(scripted: [
+                taskTurn("a 公司 2024 年营收 12 亿"),
+            ]))
+            let waitScheduler = BrainTaskScheduler()
+            waitScheduler.mainAgent = waitAgent
+            waitScheduler.resolverEnabled = false
+            waitScheduler.maxConcurrent = 1
+            let waitPrereq = waitScheduler.submitTask("统计 a 公司的年度营收", images: [])
+            let waitModel2 = ScriptedModel(scripted: [
+                resolverTurn("{\"relation\":\"wait\",\"targets\":[\"\(waitPrereq)\"]}"),
+                taskTurn("基于结果算得利润率约 18%"),
+            ])
+            waitAgent.swapModel(waitModel2)
+            waitScheduler.resolverEnabled = true
+            let waitQ = waitScheduler.submitTask("那利润率是多少", images: [])
+            await waitUntil(8) { waitScheduler.recentEnded.contains { $0.id == waitQ } }
+            let waitTask = waitScheduler.recentEnded.first { $0.id == waitQ }
+            expect("resolver: wait decision maps the prerequisite dependency",
+                   waitTask?.dependencies == [waitPrereq] && waitTask?.outcome == .completed
+                       && waitTask?.prompt == "那利润率是多少",
+                   waitTask.map { "\($0.dependencies)|\($0.outcome.rawValue)|\($0.prompt)" } ?? "nil")
+            expect("resolver: prerequisite result injected into waited prompt",
+                   waitModel2.receivedUserTexts.last?.contains("前置任务") == true
+                       && waitModel2.receivedUserTexts.last?.contains("营收 12 亿") == true,
+                   String(waitModel2.receivedUserTexts.last?.prefix(140) ?? "none"))
+
+            // ── 回退流（解析失败 = 现状行为）───────────────────────
+            let fallbackModel = ScriptedModel(scripted: [
+                resolverTurn("抱歉，我无法按要求输出。"),
+                taskTurn("原样完成"),
+            ])
+            let fallbackAgent = BrainAgent(model: fallbackModel)
+            let fallbackScheduler = BrainTaskScheduler()
+            fallbackScheduler.mainAgent = fallbackAgent
+            fallbackScheduler.maxConcurrent = 2
+            let fallbackID = fallbackScheduler.submitTask("独立任务正常跑", images: [])
+            await waitUntil(8) { fallbackScheduler.recentEnded.contains { $0.id == fallbackID } }
+            let fallbackTask = fallbackScheduler.recentEnded.first { $0.id == fallbackID }
+            expect("resolver: unparseable reply falls back to as-is run",
+                   fallbackTask?.outcome == .completed && fallbackTask?.prompt == "独立任务正常跑"
+                       && fallbackTask?.dependencies.isEmpty == true,
+                   fallbackTask.map { "\($0.outcome.rawValue)|\($0.prompt)" } ?? "nil")
+
+            // ── 零成本快路（信号词命中 → resolver 零调用）────────────
+            let fastModel = ScriptedModel(scripted: [
+                taskTurn("分析完成"), taskTurn("续跑完成"),
+            ])
+            let fastAgent = BrainAgent(model: fastModel)
+            let fastScheduler = BrainTaskScheduler()
+            fastScheduler.mainAgent = fastAgent
+            fastScheduler.resolverEnabled = false
+            fastScheduler.maxConcurrent = 1
+            _ = fastScheduler.submitTask("分析日志文件", images: [])
+            fastScheduler.resolverEnabled = true
+            let fast2 = fastScheduler.submitTask("继续刚才的分析", images: [])
+            await waitUntil(8) { fastScheduler.recentEnded.count >= 2 }
+            expect("resolver: marker hit skips the model call",
+                   fastScheduler.recentEnded.count == 2
+                       && fastScheduler.recentEnded.allSatisfy { $0.outcome == .completed }
+                       && !fastModel.receivedUserTexts.contains { $0.contains("# 近期用户问题") },
+                   "calls=\(fastModel.receivedUserTexts.count)")
+
+            // ── 虚拟主回合依赖（跨车道 wait，走真实 resolver 路径）────
+            // 主车道问题经 trySubmit 入items（不经台账）——种一条 chat 提问
+            // 让窗口非空；resolver 判 wait turn:main → 主忙排队、settle 后
+            // 带主车道答复启动。（脚本化主回合完成极快，「仍排队」不保证——
+            // 两种到达顺序殊途同归：依赖满足即启动且注入答复。）
+            BrainQuestionLog.record(text: "a 公司营收如何", source: "chat")
+            // 脚本序 = streamTurn 调用序：① 主回合（trySubmit）② 任务 resolver ③ 任务回合。
+            let turnModel = ScriptedModel(scripted: [
+                taskTurn("主车道结论：营收 12 亿"),
+                resolverTurn(#"{"relation":"wait","targets":["turn:main"],"note":"等主车道结论"}"#),
+                taskTurn("带主车道上下文跑完"),
+            ])
+            let turnAgent = BrainAgent(model: turnModel)
+            let turnScheduler = BrainTaskScheduler()
+            turnScheduler.mainAgent = turnAgent
+            turnScheduler.maxConcurrent = 2
+            let mainTurnHandle = Task { @MainActor in
+                _ = await turnAgent.trySubmit("a 公司营收如何", images: [])
+            }
+            await waitUntil(5) { turnAgent.isRunning }
+            let turnTaskID = turnScheduler.submitTask("那利润率呢", images: [])
+            _ = await mainTurnHandle.value
+            await waitUntil(8) { turnScheduler.recentEnded.contains { $0.id == turnTaskID } }
+            expect("resolver: main-turn answer injected into dependent task",
+                   turnScheduler.recentEnded.first { $0.id == turnTaskID }?.outcome == .completed
+                       && turnModel.receivedUserTexts.last?.contains("主车道结论：营收 12 亿") == true,
+                   String(turnModel.receivedUserTexts.last?.prefix(140) ?? "none"))
+
+            // ── 注入总量闸（纯函数）───────────────────────────────
+            let depBlocks = [String(repeating: "旧", count: 600),
+                             String(repeating: "中", count: 600),
+                             String(repeating: "新", count: 600)]
+            let clippedBlocks = BrainTaskScheduler.clipDependencyBlocks(depBlocks, budget: 1200)
+            expect("resolver: injection budget keeps the newest blocks",
+                   clippedBlocks.count == 2 && clippedBlocks[0] == depBlocks[1]
+                       && clippedBlocks[1] == depBlocks[2],
+                   "\(clippedBlocks.count) kept")
+
+            // ── 工具健康（P2，纯聚合）─────────────────────────────
+            let toolOutcomes: [TurnOutcome] = [
+                makeOutcome(tools: ["shell"], errors: 1),
+                makeOutcome(tools: ["shell"], errors: 1),
+                makeOutcome(tools: ["shell"], errors: 0),
+                makeOutcome(tools: ["shell"], errors: 0),
+                makeOutcome(tools: ["shell"], errors: 1),
+                makeOutcome(tools: ["read_file"], errors: 0),
+                makeOutcome(tools: ["read_file"], errors: 0),
+                makeOutcome(tools: ["read_file"], errors: 0),
+                makeOutcome(tools: ["read_file"], errors: 0),
+                makeOutcome(tools: ["read_file"], errors: 0),
+            ]
+            let toolRuns: [BrainTaskRun] = [BrainTaskRun(
+                signature: "tr", title: "失败任务", outcome: "failed",
+                error: "codesign: sealed resource missing", tools: ["shell"],
+                wallSeconds: 1, tokens: 1, resumed: false, at: Date())]
+            let stats = ToolStats.aggregate(outcomes: toolOutcomes, runs: toolRuns)
+            expect("toolstats: aggregate counts calls and co-occurring errors",
+                   stats.first { $0.name == "shell" }?.calls == 5
+                       && stats.first { $0.name == "shell" }?.errors == 3,
+                   "\(stats)")
+            let tip = ToolStats.tipBlock(stats)
+            expect("toolstats: risky tool surfaces a tip with sample",
+                   tip?.contains("shell") == true && tip?.contains("sealed resource missing") == true,
+                   tip ?? "nil")
+            expect("toolstats: healthy tools stay silent",
+                   ToolStats.tipBlock([ToolStat(name: "read_file", calls: 9, errors: 0, errorSample: nil)]) == nil)
+
+            // ── 进化节拍器（P3）───────────────────────────────────
+            GrowthPaths.rootOverride = resolverRoot.appendingPathComponent("hb", isDirectory: true)
+            let savedGrowth = GrowthSettings.enabledOverride
+            defer { GrowthSettings.enabledOverride = savedGrowth }
+            GrowthSettings.enabledOverride = true
+            // 前文 ledger 纪律测试把当日预算打满且单例内存态跨 rootOverride
+            // 存活——重置，否则 canSpend 把 sweep 静默拦下。
+            GrowthLedger.shared.resetForTesting()
+            // 无料不跑：空台账 → 零调用。
+            let hbIdle = ScriptedModel(scripted: [])
+            EvolutionHeartbeat.noteTaskFinished(model: hbIdle)
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            expect("heartbeat: nothing to learn from, no sweep", hbIdle.receivedUserTexts.isEmpty)
+            // 失败 ≥3 → sweep → 经验入库（门禁全走既有 LessonLibrary）。
+            for index in 0..<3 {
+                BrainTaskMemory.record(BrainTaskRun(
+                    signature: "hb\(index)", title: "hb 任务\(index)", outcome: "failed",
+                    error: "docker df 输出不是 JSON，解析崩溃", tools: ["shell"],
+                    wallSeconds: 1, tokens: 1, resumed: false, at: Date()))
+            }
+            let hbReply = """
+            <edits>
+            component: guardrails.md
+            change: 无
+            observed: 任务台账
+            verdict: helped
+            </edits>
+            <experience>
+            cue: 需要解析外部命令输出的 JSON 时
+            lesson: 动手解析前先用 shell 预检输出格式，非 JSON 先走纯文本路径
+            evidence: 任务台账三条失败均为 docker df 输出解析错误
+            confidence: high
+            </experience>
+            """
+            let hbModel = ScriptedModel(scripted: [[
+                .textDelta(hbReply),
+                .completed(finalMessage: hbReply, usage: BrainUsage(inputTokens: 1, outputTokens: 1)),
+            ]])
+            EvolutionHeartbeat.noteTaskFinished(model: hbModel)
+            await waitUntil(6) { !LessonLibrary.all().isEmpty }
+            expect("heartbeat: sweep distills a lesson into the library",
+                   LessonLibrary.all().contains { $0.cue.contains("JSON") },
+                   "\(LessonLibrary.all().map(\.cue))")
+            // marker 新鲜 → 24h 内不重跑。
+            let hbAgain = ScriptedModel(scripted: [])
+            EvolutionHeartbeat.noteTaskFinished(model: hbAgain)
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            expect("heartbeat: fresh marker holds the next sweep",
+                   hbAgain.receivedUserTexts.isEmpty)
+            // confounded 经验 → 仅审计不入库。
+            try? FileManager.default.removeItem(at: EvolutionHeartbeat.markerURL)
+            for index in 3..<6 {
+                BrainTaskMemory.record(BrainTaskRun(
+                    signature: "hbc\(index)", title: "hbc 任务\(index)", outcome: "failed",
+                    error: "又一次失败", tools: ["shell"],
+                    wallSeconds: 1, tokens: 1, resumed: false, at: Date()))
+            }
+            let confReply = """
+            <edits>
+            component: guardrails.md
+            change: 无
+            observed: 台账
+            verdict: confounded
+            </edits>
+            <experience>
+            cue: 秘密标记的混淆经验
+            lesson: 不要入库
+            evidence: 无
+            confidence: low
+            </experience>
+            """
+            let confModel = ScriptedModel(scripted: [[
+                .textDelta(confReply),
+                .completed(finalMessage: confReply, usage: BrainUsage(inputTokens: 1, outputTokens: 1)),
+            ]])
+            EvolutionHeartbeat.noteTaskFinished(model: confModel)
+            var auditDeadline = Date().addingTimeInterval(6)
+            var auditText: String?
+            while auditText == nil && Date() < auditDeadline {
+                auditText = GrowthPaths.read(
+                    GrowthPaths.subdir("sweep").appendingPathComponent("audit-confounded.md"))
+                if auditText == nil { try? await Task.sleep(nanoseconds: 50_000_000) }
+            }
+            expect("heartbeat: confounded lesson stays audit-only",
+                   auditText != nil
+                       && !LessonLibrary.all().contains { $0.cue.contains("秘密标记") },
+                   "audit=\(auditText != nil) library=\(LessonLibrary.all().count)")
+            // Growth 关闭 → 完全静默。
+            GrowthSettings.enabledOverride = false
+            try? FileManager.default.removeItem(at: EvolutionHeartbeat.markerURL)
+            let hbOff = ScriptedModel(scripted: [])
+            EvolutionHeartbeat.noteTaskFinished(model: hbOff)
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            expect("heartbeat: growth disabled stays silent", hbOff.receivedUserTexts.isEmpty)
+        }
+        trace("resolver section done")
+
+        // 7y) 记忆分层（L1 常驻 / L2 RAM 写穿透 / L3 磁盘+归档折叠）+ 防污染四防线。
+        //     每组换独立子根——顺带验证 L2 的根切换失效闸（GrowthLedger 跨根
+        //     存活教训的回归测试）。
+        trace("memory-tiers section start")
+        awaitMainValue { @MainActor in
+            func tierRoot(_ name: String) -> URL {
+                resolverRoot.appendingPathComponent(name, isDirectory: true)
+            }
+            func makeTierOutcome(tools: [String], errors: Int) -> TurnOutcome {
+                var outcome = TurnOutcome(sessionID: "tier", turnIndex: 0, intent: .cleanup, startedAt: Date())
+                outcome.toolNames = tools
+                outcome.toolErrors = errors
+                return outcome
+            }
+            let cleanSig = BrainTaskMemory.signature(for: "清理下载文件夹的安装包")
+
+            // ── L2 写穿透一致性 + 命中不重读盘 + 失效重载 ────────────
+            GrowthPaths.rootOverride = tierRoot("t1")
+            BrainMemoryCache.invalidateAll()
+            BrainTaskMemory.record(BrainTaskRun(
+                signature: cleanSig, title: "清理下载文件夹的安装包", outcome: "completed",
+                error: nil, tools: ["scan_clean", "execute_clean"],
+                wallSeconds: 3, tokens: 10, resumed: false, at: Date()))
+            let cachedRuns = BrainTaskMemory.load()
+            BrainMemoryCache.invalidateAll()
+            expect("tiers: write-through cache matches disk",
+                   cachedRuns == BrainTaskMemory.load() && cachedRuns.count == 1,
+                   "\(cachedRuns.count)")
+            GrowthPaths.write("tampered\n", to: BrainTaskMemory.file)
+            expect("tiers: cache hit does not re-read disk",
+                   BrainTaskMemory.load().count == 1, "\(BrainTaskMemory.load().count)")
+            BrainMemoryCache.invalidateAll()
+            expect("tiers: invalidate reloads from disk", BrainTaskMemory.load().isEmpty)
+
+            // ── 根切换失效（跨根不串数据）──────────────────────────
+            GrowthPaths.rootOverride = tierRoot("t2")
+            expect("tiers: root switch auto-reloads empty",
+                   BrainTaskMemory.load().isEmpty && BrainQuestionLog.load().isEmpty)
+            BrainTaskMemory.record(BrainTaskRun(
+                signature: "other-root-sig", title: "另一根的任务", outcome: "completed",
+                error: nil, tools: [], wallSeconds: 1, tokens: 1, resumed: false, at: Date()))
+            GrowthPaths.rootOverride = tierRoot("t1")
+            expect("tiers: switching back does not leak across roots",
+                   BrainTaskMemory.load().isEmpty,
+                   "\(BrainTaskMemory.load().count)")
+
+            // ── L3 归档折叠（只事实字段）+ briefing 三层 ─────────────
+            GrowthPaths.rootOverride = tierRoot("t3")
+            BrainMemoryCache.invalidateAll()
+            for index in 0..<(BrainTaskMemory.cap + 5) {
+                BrainTaskMemory.record(BrainTaskRun(
+                    signature: cleanSig, title: "清理下载文件夹的安装包",
+                    outcome: index % 4 == 0 ? "failed" : "completed",
+                    error: index % 4 == 0 ? "docker df 输出不是 JSON" : nil,
+                    tools: ["scan_clean"], wallSeconds: 1, tokens: 1, resumed: false,
+                    at: Date().addingTimeInterval(TimeInterval(-index))))
+            }
+            var archiveEntry = BrainTaskMemory.loadArchive()[cleanSig]
+            expect("tiers: evicted runs fold into archive with correct aggregates",
+                   archiveEntry?.runs == 5 && archiveEntry?.completed == 3 && archiveEntry?.failed == 2,
+                   archiveEntry.map { "\($0.runs)/\($0.completed)/\($0.failed)" } ?? "nil")
+            // 再灌 3 条 → FIFO 淘汰的是最老 3 条（第一轮的保留头部），归档累加：
+            // runs 5→8；淘汰的 3 条全是 completed → failed 维持 2，lastError 不被覆盖。
+            for index in 0..<3 {
+                BrainTaskMemory.record(BrainTaskRun(
+                    signature: cleanSig, title: "清理下载文件夹的安装包", outcome: "completed",
+                    error: nil, tools: ["scan_clean"], wallSeconds: 1, tokens: 1,
+                    resumed: false, at: Date()))
+            }
+            archiveEntry = BrainTaskMemory.loadArchive()[cleanSig]
+            expect("tiers: same-signature folds accumulate",
+                   archiveEntry?.runs == 8 && archiveEntry?.completed == 6 && archiveEntry?.failed == 2,
+                   archiveEntry.map { "\($0.runs)/\($0.completed)/\($0.failed)" } ?? "nil")
+            let archiveText = GrowthPaths.read(BrainTaskMemory.archiveFile) ?? ""
+            expect("tiers: archive carries facts only (defense 1)",
+                   archiveText.contains("\"runs\"") && archiveText.contains("\"failed\"")
+                       && !archiveText.contains("\"cue\"") && !archiveText.contains("\"lesson\"")
+                       && !archiveText.contains("\"confidence\""),
+                   String(archiveText.prefix(120)))
+            let tieredBrief = BrainTaskMemory.briefing(for: "清理下载文件夹的安装包")
+            expect("tiers: briefing composes recent + archive + safety tail (defense 2/3)",
+                   tieredBrief?.contains(BrainTaskMemory.briefingMarker) == true
+                       && tieredBrief?.contains("更早同类任务：8 次") == true
+                       && tieredBrief?.contains("仅存最近失败记录") == true
+                       && tieredBrief?.contains("当线索不当结论") == true
+                       && (tieredBrief?.count ?? 0) <= BrainTaskMemory.briefingBudget,
+                   tieredBrief.map { String($0.prefix(300)) } ?? "nil")
+            expect("tiers: unrelated prompt gets no briefing",
+                   BrainTaskMemory.briefing(for: "完全无关的问题 qqz") == nil)
+
+            // ── L1 命中计数 + 经验缓存失效 + INDEX 重排 + sweep 证据 ──
+            GrowthPaths.rootOverride = tierRoot("t4")
+            BrainMemoryCache.invalidateAll()
+            let jsonLesson = Lesson(
+                id: "", intent: .cleanup, cue: "解析外部命令输出先预检 JSON 格式",
+                lesson: "动手解析前先用 shell 预检输出格式", evidence: "任务台账多条失败",
+                confidence: "high", aliases: ["解析", "JSON"], verdict: "helped")
+            _ = try? LessonLibrary.write(jsonLesson)
+            let picked = LessonLibrary.retrieve(intent: .cleanup, query: "解析 JSON 输出")
+            expect("tiers: lesson retrieve records hit counts",
+                   picked.contains { $0.cue.contains("JSON") }
+                       && BrainMemoryCache.lessonHitCount(picked[0].id) >= 1,
+                   "\(BrainMemoryCache.allLessonHits())")
+            _ = try? LessonLibrary.write(Lesson(
+                id: "", intent: .cleanup, cue: "另一条经验的触发语",
+                lesson: "另一条可执行操作", evidence: "证据文本",
+                confidence: "medium", verdict: "helped"))
+            expect("tiers: lesson cache invalidates after write",
+                   LessonLibrary.entries(intent: .cleanup).count == 2,
+                   "\(LessonLibrary.entries(intent: .cleanup).count)")
+            BrainMemoryCache.persistNow()
+            let hitsText = GrowthPaths.read(GrowthPaths.root.appendingPathComponent("lesson-hits.json")) ?? ""
+            expect("tiers: lesson hits persisted to disk",
+                   hitsText.contains(":"), String(hitsText.prefix(80)))
+            MemoryBank.write(MemoryFact(
+                slug: "fact-a", cue: "甲习惯：先扫描后清理", fact: "内容甲", source: "session-t"))
+            MemoryBank.write(MemoryFact(
+                slug: "fact-b", cue: "乙习惯：保留登录态", fact: "内容乙", source: "session-t"))
+            MemoryBank.recordHit("fact-b")
+            let index = MemoryBank.rebuildIndex()
+            if let posB = index.range(of: "乙习惯")?.lowerBound,
+               let posA = index.range(of: "甲习惯")?.lowerBound {
+                expect("tiers: INDEX ranks hot facts first (cache-line replacement)",
+                       posB < posA)
+            } else {
+                expect("tiers: INDEX ranks hot facts first (cache-line replacement)", false, index)
+            }
+            let tierEvidence = EvolutionHeartbeat.evidence()
+            expect("tiers: sweep evidence carries hit stats paired with verdict (defense 4)",
+                   tierEvidence.contains("## 经验命中统计")
+                       && tierEvidence.contains("verdict: helped"),
+                   String(tierEvidence.suffix(160)))
+
+            // ── outcomes 写穿透 ───────────────────────────────────
+            GrowthPaths.rootOverride = tierRoot("t5")
+            BrainMemoryCache.invalidateAll()
+            _ = ToolStats.aggregate(days: 1, runs: [])   // 回填缓存
+            TurnOutcomeLog.append(makeTierOutcome(tools: ["shell"], errors: 1))
+            TurnOutcomeLog.append(makeTierOutcome(tools: ["shell"], errors: 0))
+            expect("tiers: outcome append visible through cache immediately",
+                   ToolStats.aggregate(days: 1, runs: []).first { $0.name == "shell" }?.calls == 2,
+                   "\(ToolStats.aggregate(days: 1, runs: []))")
+        }
+        trace("memory-tiers section done")
 
         // MARK: pet task-result queue (one at a time, next/prev)
         PetBus.shared.say("reset", state: .idle)

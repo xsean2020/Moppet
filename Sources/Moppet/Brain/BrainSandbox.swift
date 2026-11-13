@@ -113,7 +113,11 @@ enum BrainSandbox {
                              workspaceRoot: String, networkAccess: Bool = false,
                              writableRoots: [String] = []) -> Process {
         let proc = Process()
-        proc.currentDirectoryURL = URL(fileURLWithPath: FileManager.default.fileExists(atPath: cwd) ? cwd : NSHomeDirectory())
+        // No silent HOME fallback: a missing cwd makes Process.run() throw a
+        // catchable error, so callers fail loudly instead of silently running
+        // in HOME. Both prod callers guard the cwd up front (run below,
+        // BrainTools.runExecCommand).
+        proc.currentDirectoryURL = URL(fileURLWithPath: cwd)
 
         // Sandboxed commands run through /bin/sh: zsh's output redirection is
         // rejected by Seatbelt even when the target subpath is allowed.
@@ -165,21 +169,19 @@ enum BrainSandbox {
                                   exitCode: 127, durationMS: 0)
         }
 
-        // Drain pipes concurrently: reading only AFTER termination deadlocks
-        // on any command whose output exceeds the ~64KB pipe buffer (the
-        // child blocks on write, never exits, and only the timeout kills it).
-        let outReader = Task.detached { outPipe.fileHandleForReading.readDataToEndOfFile() }
-        let errReader = Task.detached { errPipe.fileHandleForReading.readDataToEndOfFile() }
-
-        // Timeout enforcement (lock-guarded flag: written by the global-queue
+        // Termination causes (lock-guarded flags: written by the global-queue
         // timer / cancel handler, read after the continuation resumes).
-        final class TimedOutFlag: @unchecked Sendable {
+        // Deadline expiry and user cancellation are DISTINCT causes — one
+        // shared flag reported a 1.5s user cancel of a 30s command under a
+        // 120s budget as a full-length "command timed out after 120s".
+        final class TerminationCause: @unchecked Sendable {
             private let lock = NSLock()
             private var value = false
             func set() { lock.lock(); value = true; lock.unlock() }
             func get() -> Bool { lock.lock(); defer { lock.unlock() }; return value }
         }
-        let timedOut = TimedOutFlag()
+        let timedOut = TerminationCause()
+        let cancelledByUser = TerminationCause()
         let timer = DispatchWorkItem {
             if proc.isRunning {
                 timedOut.set()
@@ -188,25 +190,65 @@ enum BrainSandbox {
         }
         DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: timer)
 
-        await withTaskCancellationHandler {
-            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                proc.terminationHandler = { _ in
-                    timer.cancel()
-                    continuation.resume()
+        // Drain pipes concurrently: reading only AFTER termination deadlocks
+        // on any command whose output exceeds the ~64KB pipe buffer (the
+        // child blocks on write, never exits, and only the timeout kills it).
+        //
+        // EOF is not the lifetime bound: readDataToEndOfFile returns only
+        // once ALL write ends are closed, and a backgrounded child (`cmd &`,
+        // nohup, a daemon) leaves its inherited write end open in a
+        // grandchild — after the direct child exits, EOF may never come and
+        // run() hung for the grandchild's whole lifetime (forever for a
+        // daemon). The timeout timer only terminates the direct child (a
+        // no-op by then) and Stop's cancellation could not reach a blocking
+        // read inside a detached Task. So the readers are poll-driven and
+        // cancellable (each round blocks ≤100ms — cancellation lands by the
+        // next round), and after the direct child terminates they get a
+        // bounded grace to drain the remaining pipe data; past the grace,
+        // the wait is abandoned and whatever was read is returned.
+        let readerGrace: TimeInterval = 0.5   // after the direct child dies: EOF patience
+        let (outData, errData) = await withTaskGroup(
+            of: (Bool, Data).self, returning: (Data, Data).self) { group in
+            group.addTask { (true, await drainPipe(outPipe.fileHandleForReading)) }
+            group.addTask { (false, await drainPipe(errPipe.fileHandleForReading)) }
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    proc.terminationHandler = { _ in
+                        timer.cancel()
+                        continuation.resume()
+                    }
                 }
+            } onCancel: {
+                // Turn cancellation must not leave the child running (it keeps
+                // writing files / the network after the user pressed Stop).
+                cancelledByUser.set()
+                timer.cancel()
+                if proc.isRunning { proc.terminate() }
             }
-        } onCancel: {
-            // Turn cancellation must not leave the child running (it keeps
-            // writing files / the network after the user pressed Stop).
-            timedOut.set()
-            timer.cancel()
-            if proc.isRunning { proc.terminate() }
+            // The direct child is dead. Normal commands reach EOF right here
+            // (every write end closed) and pay nothing; only a grandchild
+            // still holding a write end consumes the full grace before the
+            // readers are cancelled. A user cancel interrupts the wait early.
+            try? await Task.sleep(nanoseconds: UInt64(readerGrace * 1_000_000_000))
+            group.cancelAll()
+            var out = Data()
+            var err = Data()
+            for await (isStdout, chunk) in group {
+                if isStdout { out = chunk } else { err = chunk }
+            }
+            return (out, err)
         }
-
-        let stdout = String(data: await outReader.value, encoding: .utf8) ?? ""
-        let stderr = String(data: await errReader.value, encoding: .utf8) ?? ""
+        let stdout = String(data: outData, encoding: .utf8) ?? ""
+        let stderr = String(data: errData, encoding: .utf8) ?? ""
         let duration = Int(Date().timeIntervalSince(start) * 1000)
 
+        if cancelledByUser.get() {
+            // The user pressed Stop: report the real cause, never the
+            // timeout wording — a cancel was being persisted into the
+            // transcript as a fabricated full-length deadline expiry.
+            return CommandResult(stdout: stdout, stderr: "command cancelled by user",
+                                 exitCode: proc.terminationStatus, durationMS: duration)
+        }
         if timedOut.get() {
             return CommandResult(stdout: stdout, stderr: "command timed out after \(Int(timeout))s",
                                  exitCode: 124, durationMS: duration)
@@ -223,7 +265,42 @@ enum BrainSandbox {
                   workspaceRoot: cwd, timeout: timeout)
     }
 
+    /// Poll-driven pipe drain: reads until EOF (all write ends closed) or
+    /// until the calling task is cancelled. Each round blocks at most 100ms,
+    /// so cancellation (user Stop, EOF-grace expiry) lands by the next round
+    /// — unlike readDataToEndOfFile, whose blocking read cannot be
+    /// interrupted and stays parked until the last writer (a backgrounded
+    /// grandchild) exits. On cancellation returns the data read so far:
+    /// the direct child's partial output beats waiting out a grandchild.
+    private static func drainPipe(_ handle: FileHandle) async -> Data {
+        let fd = handle.fileDescriptor
+        var data = Data()
+        var chunk = [UInt8](repeating: 0, count: 64 * 1024)
+        while !Task.isCancelled {
+            var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            guard poll(&descriptor, 1, 100) > 0 else { continue }   // no data (or signal): re-check cancellation
+            let n = read(fd, &chunk, chunk.count)
+            if n > 0 {
+                data.append(contentsOf: chunk[0..<n])
+            } else {
+                break   // n == 0: EOF — every write end closed. n < 0: fd error, treat as EOF.
+            }
+        }
+        return data
+    }
+
     // MARK: - Delete detection
+
+    /// Strips ONE matched pair of leading/trailing quotes (`'` or `"`).
+    /// Shell quoting that survives whitespace splitting — `sh -c 'rm -rf x'`,
+    /// `'/bin/rm' file` — otherwise hides the delete head from the token
+    /// checks below. Only a matched pair is removed, so ordinary words that
+    /// merely contain quotes are untouched.
+    static func stripPairedQuotes(_ s: String) -> String {
+        guard s.count >= 2, let first = s.first, let last = s.last,
+              first == last, first == "'" || first == "\"" else { return s }
+        return String(s.dropFirst().dropLast())
+    }
 
     /// Heuristic: does this command line DELETE things? Gates the shell tool's
     /// approval flow ("everything but delete runs without asking"): rm-family
@@ -242,9 +319,28 @@ enum BrainSandbox {
             .split(separator: ";")
         for segment in segments {
             var words = segment.split(whereSeparator: { $0 == " " || $0 == "\t" })
-                .map { String($0.split(separator: "/").last ?? $0) }
-            // Skip leading wrappers (sudo rm …, env rm …).
+                .map { word -> String in
+                    // Unquote BEFORE taking the basename: in `'/bin/rm'` the
+                    // leading quote rides on the "/" split and would strand a
+                    // lone trailing quote on the basename piece.
+                    let unquoted = stripPairedQuotes(String(word))
+                    return unquoted.split(separator: "/").last.map(String.init) ?? unquoted
+                }
+            // Skip leading wrappers (sudo rm …, env rm …), then their flag-form
+            // arguments so the wrapped command's head is visible (sudo -u root
+            // rm, nice -n 5 rm, env VAR=val rm): short flags consume the next
+            // word as their value, long flags and VAR=val assignments are
+            // self-contained. Swallowing only ever moves the head toward the
+            // wrapped command, so non-delete commands stay non-deletions.
             while let first = words.first, wrappers.contains(first) { words.removeFirst() }
+            while let first = words.first, first.hasPrefix("-") || first.contains("=") {
+                words.removeFirst()
+                // Short flags (-u/-n/-p) take their value separately; `--`,
+                // `--long=x` and VAR=val carry no separate value.
+                if first.hasPrefix("-"), !first.hasPrefix("--"), !words.isEmpty {
+                    words.removeFirst()
+                }
+            }
             guard let head = words.first else { continue }
             if deleteCommands.contains(head) { return true }
             // `git … clean` at any subcommand position (git -C path clean -fd).
@@ -263,7 +359,10 @@ enum BrainSandbox {
             if ["sh", "bash", "zsh"].contains(head),
                let cIndex = words.firstIndex(of: "-c"), cIndex > 0,
                cIndex + 1 < words.count {
-                if involvesDeletion(words[(cIndex + 1)...].joined(separator: " ")) { return true }
+                // The payload arrives with its wrapping quotes intact
+                // (`sh -c 'rm -rf x'`); peel them so the recursive call sees
+                // the inner command the shell would actually run.
+                if involvesDeletion(stripPairedQuotes(words[(cIndex + 1)...].joined(separator: " "))) { return true }
             }
         }
         // Command substitutions run their inner command: `echo $(rm -rf x)`,

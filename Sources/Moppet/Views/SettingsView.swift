@@ -480,7 +480,7 @@ struct SettingsView: View {
                 HStack(spacing: Airi.space2) {
                     Picker(L("Provider"), selection: providerSelection) {
                         ForEach(providerOptions) { option in
-                            Text(option.label).tag(option)
+                            Text(providerName(option)).tag(option)
                         }
                     }
                     .pickerStyle(.menu)
@@ -573,7 +573,17 @@ struct SettingsView: View {
 
     private var providerOptions: [AIProviderOption] {
         AIVendor.allCases.map(AIProviderOption.builtin)
-            + AIProviderRegistry.load().map { AIProviderOption.profile($0.id) }
+            + profiles.map { AIProviderOption.profile($0.id) }
+    }
+
+    /// Option display name resolved from the `profiles` snapshot — the
+    /// enum's `label` re-reads the registry file for every profile row on
+    /// every render (same fix ChatView applied to `providerOptions`).
+    private func providerName(_ option: AIProviderOption) -> String {
+        switch option {
+        case .builtin(let vendor): return vendor.displayName
+        case .profile(let id): return profiles.first { $0.id == id }?.name ?? id
+        }
     }
 
     private var providerSelection: Binding<AIProviderOption> {
@@ -731,7 +741,6 @@ struct SettingsView: View {
         AISettingsCoordinator.broadcast(ai)
     }
 
-    @State private var lastVendor: AIVendor = .glm
     /// `LaunchAtLogin.isEnabled` is an SMAppService XPC round-trip that
     /// measured 1.5–1.8s per call on this machine — reading it inside body
     /// froze every settings render. Cache it: read once off-main, write

@@ -28,22 +28,26 @@ struct SlashCommand {
     let summary: String
     let icon: String
 
-    static let all: [SlashCommand] = [
-        SlashCommand(name: "/help", summary: L("list commands"), icon: "questionmark.circle"),
-        SlashCommand(name: "/status", summary: L("session config + token usage"), icon: "info.circle"),
-        SlashCommand(name: "/mcp", summary: L("connected MCP servers & tools"), icon: "server.rack"),
-        SlashCommand(name: "/new", summary: L("start a new chat"), icon: "plus.circle"),
-        SlashCommand(name: "/compact", summary: L("summarize history to free context"), icon: "square.compress.vertical"),
-        SlashCommand(name: "/init", summary: L("have the agent write AGENTS.md for this folder"), icon: "doc.badge.plus"),
-        SlashCommand(name: "/diff", summary: L("git diff of the workspace"), icon: "arrow.triangle.branch"),
-        SlashCommand(name: "/pwd", summary: L("print working directory"), icon: "folder"),
-        SlashCommand(name: "/cd", summary: L("/cd <path> — change working directory"), icon: "folder.badge.gear"),
-        SlashCommand(name: "/ps", summary: L("running exec sessions"), icon: "terminal"),
-        SlashCommand(name: "/stop", summary: L("/stop [id] — stop exec sessions"), icon: "stop.circle"),
-        SlashCommand(name: "/tasks", summary: L("parallel task status"), icon: "list.bullet.rectangle"),
-        SlashCommand(name: "/export", summary: L("export chat as Markdown"), icon: "square.and.arrow.up"),
-        SlashCommand(name: "/copy", summary: L("copy last reply"), icon: "doc.on.doc"),
-    ]
+    // Computed (not stored) so a language switch re-resolves L() — a stored
+    // static would keep the first language's summaries for the whole run.
+    static var all: [SlashCommand] {
+        [
+            SlashCommand(name: "/help", summary: L("list commands"), icon: "questionmark.circle"),
+            SlashCommand(name: "/status", summary: L("session config + token usage"), icon: "info.circle"),
+            SlashCommand(name: "/mcp", summary: L("connected MCP servers & tools"), icon: "server.rack"),
+            SlashCommand(name: "/new", summary: L("start a new chat"), icon: "plus.circle"),
+            SlashCommand(name: "/compact", summary: L("summarize history to free context"), icon: "square.compress.vertical"),
+            SlashCommand(name: "/init", summary: L("have the agent write AGENTS.md for this folder"), icon: "doc.badge.plus"),
+            SlashCommand(name: "/diff", summary: L("git diff of the workspace"), icon: "arrow.triangle.branch"),
+            SlashCommand(name: "/pwd", summary: L("print working directory"), icon: "folder"),
+            SlashCommand(name: "/cd", summary: L("/cd <path> — change working directory"), icon: "folder.badge.gear"),
+            SlashCommand(name: "/ps", summary: L("running exec sessions"), icon: "terminal"),
+            SlashCommand(name: "/stop", summary: L("/stop [id] — stop exec sessions"), icon: "stop.circle"),
+            SlashCommand(name: "/tasks", summary: L("parallel task status"), icon: "list.bullet.rectangle"),
+            SlashCommand(name: "/export", summary: L("export chat as Markdown"), icon: "square.and.arrow.up"),
+            SlashCommand(name: "/copy", summary: L("copy last reply"), icon: "doc.on.doc"),
+        ]
+    }
 }
 
 /// Ephemeral command output (TUI popups → chat cards; never persisted to

@@ -86,7 +86,15 @@ final class BrainExecSession: @unchecked Sendable {
         }
         totalBytes += chunk.count
         if pendingOutput.utf8.count > Self.bufferCap {
-            pendingOutput = String(pendingOutput.suffix(Self.bufferCap))
+            // Byte-budget trim — same unit as the check above: keep the last
+            // ≤ bufferCap UTF-8 bytes, walking the cut forward to the next
+            // scalar boundary so the tail stays valid UTF-8.
+            let view = pendingOutput.utf8
+            var cut = view.index(view.endIndex, offsetBy: -Self.bufferCap)
+            while cut < view.endIndex, view[cut] & 0xC0 == 0x80 {
+                cut = view.index(after: cut)
+            }
+            pendingOutput = String(decoding: view[cut...], as: UTF8.self)
         }
     }
 

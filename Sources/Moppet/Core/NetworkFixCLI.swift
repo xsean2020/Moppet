@@ -11,7 +11,9 @@ import Darwin
 /// - **A measurement decides, not the exit code.** After applying, the change
 ///   is verified (re-read from the system) and measured (unpaired rounds).
 ///   No measured improvement → the pre-flight state is restored, and the
-///   report says so instead of claiming success.
+///   report says so instead of claiming success. Exception: proxy-off's
+///   verdict metric cannot see the proxy at all, so there the verified state
+///   decides and the measurement is informational only.
 /// - **Rollback comes from the pre-flight read.** DNS set to `Empty` is
 ///   restored to `Empty` (DHCP), not to a guessed resolver.
 ///
@@ -35,7 +37,7 @@ enum NetworkFixCLI {
         let desiredMTU = CLIArgs.int(args, "--mtu") ?? 1400
         let dryRun = args.contains("--dry-run")
         let confirmed = args.contains("--yes")
-        let rounds = max(2, CLIArgs.int(args, "--rounds") ?? 6)
+        let rounds = min(max(CLIArgs.int(args, "--rounds") ?? 6, 2), 12)
         let host = CLIArgs.string(args, "--host") ?? "www.apple.com"
         let wantJSON = args.contains("--json")
 
@@ -130,8 +132,14 @@ enum NetworkFixCLI {
 
         if !report.changes.isEmpty {
             lines.append("")
+            // proxy-off's verdict metric cannot see the proxy (see run()): the
+            // measurement is informational, the keep decision is the verified
+            // PAC state — say so instead of printing a gate that never fires.
+            let keepClause = action == .proxyOff
+                ? "informational — the probe cannot see proxy changes; kept on verified PAC state"
+                : "kept only if '\(action.primaryMetric)' improves"
             lines.append("measurement · \(host) · \(report.before.count)/\(report.after.count) rounds"
-                         + " (unpaired) · kept only if '\(action.primaryMetric)' improves")
+                         + " (unpaired) · " + keepClause)
             lines.append(pad("metric", 8) + pad("before", 11) + pad("after", 11)
                          + pad("Δ", 11) + pad("σ", 10) + pad("MDD", 10) + "verdict")
             lines.append(String(repeating: "─", count: 72))
@@ -205,10 +213,14 @@ enum NetworkFixCLI {
         var rows: [State.ServiceState] = []
         for service in services {
             // Per-service reads cost a process each; only the active service
-            // gets the full picture, the rest are listed for orientation.
+            // gets the full picture, the rest are listed for orientation. The
+            // same safety check run() applies: the name is interpolated into
+            // the networksetup read commands, so an unsafe name skips its
+            // per-service details instead of reaching the shell.
             var dns: [String] = []
             var pac = (url: "", enabled: false)
-            if service.device == route.device, !service.disabled {
+            if service.device == route.device, !service.disabled,
+               NetworkOptimizer.isSafeServiceName(service.name) {
                 dns = await NetworkOptimizer.readDNS(service: service.name)
                 pac = await NetworkOptimizer.readPAC(service: service.name)
             }
@@ -305,6 +317,10 @@ enum NetworkFixCLI {
                        delta: $0.delta, sigma: $0.sigma, mdd: $0.mdd,
                        verdict: $0.verdict.rawValue)
         }
+        // Same gate the CLI's writeHistory uses (see run()): only report a
+        // history row when one was actually written — an "already in the
+        // target state" early return wrote none.
+        let applyFailed = report.notes.contains { $0.hasPrefix("apply failed") }
         let output = FixJSON(
             action: action.rawValue,
             mode: applied ? "applied" : "plan",
@@ -321,7 +337,8 @@ enum NetworkFixCLI {
             primaryVerdict: report.changes.first { $0.metric == action.primaryMetric }?
                 .verdict.rawValue,
             metrics: metrics, notes: report.notes,
-            historyWritten: applied && !report.plan.isNoop)
+            historyWritten: applied && !report.plan.isNoop
+                && (report.applied || applyFailed))
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         guard let data = try? encoder.encode(output),

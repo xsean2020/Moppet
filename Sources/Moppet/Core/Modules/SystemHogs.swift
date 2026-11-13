@@ -34,14 +34,17 @@ enum SystemHogs {
 
     /// Measures a TCC-protected tree. `contentsOfDirectory` on a denied
     /// folder throws — that maps to measurable=false instead of reporting
-    /// a misleading "0 B".
+    /// a misleading "0 B". Serves the mtime-guarded SizeCache (cachedSize)
+    /// like every other sync measuring call site: the Space Hogs page
+    /// re-measures on EVERY visit and after every action, and re-walking
+    /// these multi-GB trees each time is what froze the window.
     static func measure(_ path: String) -> (bytes: Int64, measurable: Bool) {
         let fm = FileManager.default
         var isDir: ObjCBool = false
         guard fm.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else {
             return (0, false)
         }
-        let summary = ScanEngine.size(of: URL(fileURLWithPath: path))
+        let summary = ScanEngine.cachedSize(of: URL(fileURLWithPath: path))
         // An unreadable directory yields 0 bytes AND 0 files; a readable
         // empty one would be unusual but possible — treat (0,0) as blocked.
         let readable = summary.files > 0 || summary.bytes > 0

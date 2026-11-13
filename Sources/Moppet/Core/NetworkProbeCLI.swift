@@ -28,22 +28,39 @@ enum NetworkProbeCLI {
         setvbuf(stdout, nil, _IONBF, 0)
 
         let args = CommandLine.arguments
-        let samples = CLIArgs.int(args, "--samples") ?? 5
+        let samples = min(max(CLIArgs.int(args, "--samples") ?? 5, 1), 15)
         let wantJSON = args.contains("--json")
         let wantThroughput = args.contains("--throughput")
         let wantProcesses = args.contains("--processes")
         let wantAppPath = args.contains("--app-path")
         let procInterval = max(2, min(CLIArgs.int(args, "--interval") ?? 5, 30))
-        let hosts = CLIArgs.string(args, "--hosts")?
+        // `??` only covers a MISSING --hosts: an empty VALUE ("", ",", spaces)
+        // parses to a non-nil empty array and would probe nothing — the table
+        // renders empty and findings() calls that "normal". The defaults must
+        // cover the empty case too, matching the MCP twin network_diagnose
+        // (an empty filtered list falls back to the same three hosts).
+        let defaultHosts = ["speed.cloudflare.com", "www.apple.com", "www.baidu.com"]
+        var hosts = CLIArgs.string(args, "--hosts")?
             .split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-            ?? ["speed.cloudflare.com", "www.apple.com", "www.baidu.com"]
+            .filter { !$0.isEmpty } ?? defaultHosts
+        if hosts.isEmpty { hosts = defaultHosts }
 
         let compare = args.contains("--compare")
         let command = CLIArgs.string(args, "--run")
-        let rounds = CLIArgs.int(args, "--rounds") ?? 6
+        let rounds = min(max(CLIArgs.int(args, "--rounds") ?? 6, 2), 12)
         let controlIP = CLIArgs.string(args, "--control-ip")
         let record = !args.contains("--no-record")
+
+        // --json is wired to the probe report only; under --compare it would
+        // be accepted (it passes MoppetApp's knownFlags hardening) and then
+        // silently ignored, contradicting the "unknown/misspelled flag exits 2"
+        // contract. Fail loudly like --net-fix does for a bad --mtu/--dns,
+        // instead of printing a text table a --json caller cannot parse.
+        if compare, wantJSON {
+            FileHandle.standardError.write(Data(
+                "error: --json has no effect with --compare — the comparison renders as text; drop one of the two\n".utf8))
+            exit(2)
+        }
 
         let semaphore = DispatchSemaphore(value: 0)
         Task {
@@ -302,7 +319,8 @@ enum NetworkProbeCLI {
                       history: history,
                       findings: findings(rows: rows, control: control, coldDNS: coldDNS,
                                          wifi: wifi, processes: procFlows,
-                                         appPath: appRows))
+                                         appPath: appRows,
+                                         procInterval: procInterval))
     }
 
     // MARK: - Comparison (the reference frame)

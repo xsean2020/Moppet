@@ -37,7 +37,14 @@ enum LessonLibrary {
 
     // MARK: - Read
 
+    /// L2 缓存优先（injectedBlock/retrieve 是每回合热路径；write/remove 后
+    /// 经 invalidateLessons 失效重载）。
     static func entries(intent: IntentClass) -> [Lesson] {
+        BrainMemoryCache.lessons(intent: intent)
+    }
+
+    /// 磁盘直读：L2 的回填源（目录扫描 + 逐文件 frontmatter 解析）。
+    static func loadEntriesFromDisk(intent: IntentClass) -> [Lesson] {
         let dir = GrowthPaths.library.appendingPathComponent(intent.rawValue)
         guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else {
             return []
@@ -135,6 +142,8 @@ enum LessonLibrary {
 
         GrowthPaths.write(body, to: stored.file)
         guard FileManager.default.fileExists(atPath: stored.file.path) else { throw WriteError.ioFailed }
+        // L2 失效先于 rebuildIndex——INDEX 从缓存重载后才反映新状态。
+        BrainMemoryCache.invalidateLessons(intent: stored.intent)
         rebuildIndex(intent: stored.intent)
         return stored
     }
@@ -156,6 +165,7 @@ enum LessonLibrary {
     static func remove(_ lesson: Lesson) -> Bool {
         do {
             try FileManager.default.removeItem(at: lesson.directory)
+            BrainMemoryCache.invalidateLessons(intent: lesson.intent)
             rebuildIndex(intent: lesson.intent)
             return true
         } catch { return false }
@@ -182,11 +192,15 @@ enum LessonLibrary {
 
     // MARK: - Retrieval (L1, zero model calls)
 
+    /// 检索 + 命中计数（L1 晋升依据，防线 4：hits 只改排序永不改内容——
+    /// 计数落在 BrainMemoryCache，节流落盘 lesson-hits.json）。
     static func retrieve(intent: IntentClass, query: String, limit: Int = 3) -> [Lesson] {
         let byID = Dictionary(uniqueKeysWithValues: entries(intent: intent).map { ($0.id, $0) })
         let candidates = byID.values.map(\.candidate)
-        return CueMatcher.top(candidates, query: query, limit: limit)
+        let picked = CueMatcher.top(candidates, query: query, limit: limit)
             .compactMap { byID[$0.id] }
+        for lesson in picked { BrainMemoryCache.recordLessonHit(lesson.id) }
+        return picked
     }
 
     /// The developer-message block. Empty when nothing matches — an empty

@@ -85,13 +85,25 @@ enum SafetyGuard {
     /// and a scan yields hundreds of candidates, so the old implementation
     /// re-read + re-parsed the same unchanged file hundreds of times per
     /// pass. The file's mtime is the invalidation key: any edit (Settings,
-    /// the user's editor, `saveWhitelistPatterns`) changes it, and a missing
-    /// file caches as "no patterns" until one appears.
+    /// the user's editor, `saveWhitelistPatterns`) changes it, a missing
+    /// file caches as "no patterns" until one appears, and a present-but-
+    /// undecodable file caches the fail-closed sentinel below.
     ///
     /// Keyed by path as well so the smoke test can drive a temp file without
     /// polluting the real whitelist's entry.
     private static let whitelistLock = NSLock()
     private static var whitelistCache: (path: String, patterns: [String], mtime: Date?)?
+
+    /// Returned for an EXISTING whitelist file whose bytes are not readable
+    /// UTF-8 (the user's editor wrote UTF-16, or the file cannot be read).
+    /// The single-segment `*` matches every path's first ancestor —
+    /// `globMatchesPathOrAncestor` walks up to it — so an unreadable
+    /// protection file fails CLOSED (deletions denied) instead of silently
+    /// degrading to "no patterns", which would fail every whitelisted path
+    /// OPEN for as long as the mtime stood still. The sentinel is also
+    /// visible to pattern renderers (Settings editor, whitelist_list), so
+    /// the corruption is surfaced rather than swallowed.
+    private static let unreadableWhitelistSentinel = "*"
 
     /// Lines are globs matched against the *resolved* absolute path.
     /// `~` at line start expands to the home directory.
@@ -113,6 +125,15 @@ enum SafetyGuard {
                 .split(separator: "\n")
                 .map { $0.trimmingCharacters(in: .whitespaces) }
                 .filter { !$0.isEmpty && !$0.hasPrefix("#") }
+        } else if FileManager.default.fileExists(atPath: path) {
+            // The file EXISTS but its bytes are not readable UTF-8 — the old
+            // code conflated this with file-absent and cached an
+            // authoritative empty set, silently unprotecting every
+            // whitelisted path. A protection file that cannot be read must
+            // not fail open. (A missing file — fileExists false — is the
+            // legitimate "no whitelist" case and stays []. An empty file
+            // still decodes and stays [] the same way.)
+            patterns = [unreadableWhitelistSentinel]
         } else {
             patterns = []
         }
@@ -222,6 +243,26 @@ enum SafetyGuard {
         }
 
         return .ok()
+    }
+
+    /// Steps 1+2 of `checkDeletable` for paths that legitimately live OUTSIDE
+    /// the home (system leftovers removed through an admin prompt — step 4
+    /// would refuse them unconditionally): absolute, no ".." anywhere, no
+    /// control characters, and the prefix match runs against the RESOLVED
+    /// path — the form the kernel actually acts on — so "/Library/Caches/
+    /// ../../Users/…" can never pass a raw-string prefix test. The bundle id
+    /// driving these paths is whatever the app's Info.plist declares, so
+    /// every admin-execution gate must normalize before it trusts a prefix.
+    /// `prefixes` carry their trailing slash (same shape as checkDeletable's
+    /// hard-denied comparison) so a prefix root itself never matches.
+    static func isNormalizedPath(_ raw: String, within prefixes: [String]) -> Bool {
+        guard raw.hasPrefix("/") else { return false }
+        guard !raw.contains("..") else { return false }
+        guard raw.unicodeScalars.allSatisfy({ !$0.properties.isDefaultIgnorableCodePoint && $0 != "\0" }),
+              raw.rangeOfCharacter(from: .controlCharacters) == nil
+        else { return false }
+        let resolved = URL(fileURLWithPath: raw).resolvingSymlinksInPath().path
+        return prefixes.contains { resolved.hasPrefix($0) }
     }
 
     /// Whitelist-only check (the "never touch" globs), without the

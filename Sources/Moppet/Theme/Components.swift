@@ -690,8 +690,15 @@ struct EmptyStateCard: View {
 /// pet celebrates visually, but a native macOS app should also tick the
 /// trackpad on "big thing finished".
 enum UXFeedback {
+    /// Smoke seam (--smoke): a success() call counter. NSHapticFeedbackManager
+    /// is not observable, so the harness counts ticks around a view drive
+    /// instead (bug largefiles-trash-success-haptic-on-all-failed /
+    /// purgeview-purge-celebrates-zero-freed-on-total-failure). Production
+    /// code never reads or resets it.
+    static var smokeSuccessTicks = 0
     /// Light alignment tick — scan finished / clean done / uninstall done.
     static func success() {
+        smokeSuccessTicks += 1
         NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
     }
 }

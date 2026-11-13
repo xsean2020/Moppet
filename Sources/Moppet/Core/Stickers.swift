@@ -15,11 +15,19 @@ enum Stickers {
         }
     }
 
+    /// Callers (chat header avatar, smoke test) all run on the main thread,
+    /// so an unsynchronized static cache is enough — same pattern as
+    /// Permissions. Avoids re-reading the same PNG on every state change.
+    private static var cache: [PetState: NSImage] = [:]
+
     static func image(for state: PetState) -> NSImage? {
+        if let cached = cache[state] { return cached }
         guard let url = Bundle.module.url(
             forResource: name(for: state), withExtension: "png", subdirectory: "stickers"
         ) else { return nil }
-        return NSImage(contentsOf: url)
+        let image = NSImage(contentsOf: url)
+        cache[state] = image
+        return image
     }
 }
 

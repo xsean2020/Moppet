@@ -184,10 +184,15 @@ enum NetworkOptimizer {
     }
 
     /// Service names come from the system, but they still get quoted and
-    /// sanity-checked: a name containing a quote would break out of the
-    /// command string.
+    /// sanity-checked before being interpolated into a shell command: a quote
+    /// or backslash would break out of the double-quoted string, and `$` or a
+    /// backtick would be *expanded* inside it — `/bin/zsh -c "… \"$(…)\" …"`
+    /// runs command substitutions, and AppleScript `do shell script` expands
+    /// them the same way on the admin path. `$VAR` names would also silently
+    /// expand to the empty string, retargeting the command.
     static func isSafeServiceName(_ name: String) -> Bool {
         !name.isEmpty && !name.contains("\"") && !name.contains("\\") && !name.contains("\n")
+        && !name.contains("$") && !name.contains("`")
     }
 
     // MARK: - Planning (pure)
@@ -251,7 +256,10 @@ enum NetworkOptimizer {
             current = pac.enabled ? "PAC enabled (\(pac.url.isEmpty ? "no URL" : pac.url))" : "disabled"
             goal = "PAC disabled"
             if !pac.enabled {
-                warnings.append("PAC is already off")
+                // Must keep the "already" prefix: run() refuses an
+                // already-in-target-state plan by matching that prefix, so an
+                // off-prefixed warning here would still reach the real apply.
+                warnings.append("already off (PAC is disabled)")
             }
             apply = ["networksetup -setautoproxystate \(svc) off"]
             // The URL is left in place, so turning it back on is the whole
@@ -275,7 +283,14 @@ enum NetworkOptimizer {
             }
             // MTU is set on the *device*, unlike DNS/PAC which take a service.
             apply = ["networksetup -setMTU \(device) \(desiredMTU)"]
-            rollback = ["networksetup -setMTUAndMediaAutomatically \(device)"]
+            // Restore exactly what the pre-flight read found (design rule
+            // above): a user on a manual MTU gets that value back instead of
+            // being reset to "automatic", and the apply never touches media,
+            // so the rollback must not either. Only when nothing was read
+            // (readMTU failed — no evidence at all) is the automatic reset
+            // the documented fallback.
+            rollback = currentMTU.map { ["networksetup -setMTU \(device) \($0)"] }
+                ?? ["networksetup -setMTUAndMediaAutomatically \(device)"]
         }
 
         return Plan(action: action, service: service,
@@ -423,7 +438,7 @@ enum NetworkOptimizer {
             return report
         }
 
-        let ip = NetworkEngine.resolveIPv4(host)
+        let ip = await NetworkEngine.resolveIPv4Async(host)
         let control = route.gateway
         let controlIP = (control == ip) ? nil : control
 
@@ -473,8 +488,24 @@ enum NetworkOptimizer {
         // user's configuration and bought nothing — that gets rolled back too.
         // The noop changes nothing, so it has nothing to roll back: it exists
         // to prove the measurement can read "unchanged", not to fake a restore.
+        //
+        // proxy-off is the exception: its verdict metric (ttfb) comes from a
+        // bare NWConnection that never consults the system proxy/PAC
+        // (NetworkEngine.measureHandshake), so turning a PAC off cannot move
+        // it except by noise — while the rollback built from the pre-flight
+        // PAC state would re-enable the PAC the user just asked to disable.
+        // The gate for this action is the verify pass above (PAC read back
+        // disabled); the measurement stays informational and never triggers
+        // the rollback.
         let primary = report.changes.first { $0.metric == action.primaryMetric }
-        report.kept = primary?.verdict == .improved
+        if action == .proxyOff {
+            report.kept = true
+            report.notes.append("PAC verified disabled — the proxy-free probe cannot "
+                                + "measure proxy changes, so kept rests on verification, "
+                                + "not the ttfb verdict")
+        } else {
+            report.kept = primary?.verdict == .improved
+        }
         if !report.kept, plan.isNoop {
             report.notes.append("self-test: no configuration change was made; "
                                 + "the primary verdict should read unchanged")
