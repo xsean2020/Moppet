@@ -1,7 +1,7 @@
 import Foundation
 import AppKit
 import SwiftUI
-import SceneKit
+import MatePet
 
 /// Headless self-test invoked with `Moppet --smoke`.
 /// Exercises the safety layer and scan engine against the real filesystem
@@ -2196,6 +2196,79 @@ enum SmokeTest {
                    manualMtuPlan.rollbackCommands == ["networksetup -setMTU en11 9000"],
                    "\(manualMtuPlan.rollbackCommands)")
 
+            //     (g) netfix-mtufix-rollback-auto-to-manual-mode: the pendulum
+            //     twin of (f). The rollback is generated from the MTU VALUE
+            //     alone, but the pre-flight read cannot see the
+            //     automatic/manual CONFIGURATION MODE: `networksetup -getMTU`
+            //     prints only "Active MTU: 1500 (Current Setting: 1500)" —
+            //     verified, exit 0, no marker — so readMTU (NetworkOptimizer
+            //     .swift:352-357) returns the same Int for a manual 1500 and
+            //     an automatic 1500, and plan() (:292-293) builds
+            //     `setMTU <value>` for ANY non-nil read, reserving
+            //     `-setMTUAndMediaAutomatically` (the only command that
+            //     restores automatic mode, per networksetup's own help: "Set
+            //     hardwareport or device specified back to automatically
+            //     setting the MTU and Media") for a read that failed
+            //     entirely. An automatic-MTU user — the macOS default — who
+            //     runs mtu-fix and then hits a verify failure (:460-465) or
+            //     a "no measured improvement" verdict (:512-515) is silently
+            //     converted to a MANUAL MTU at the original number while the
+            //     note claims "configuration restored"; verify (:376-378)
+            //     compares only the number so it cannot notice. The pin
+            //     below runs the real, read-only dry-run (apply:false — the
+            //     pre-flight reads and plan only, no mutation, no admin) and
+            //     demands the rollback restore the configuration MODE this
+            //     machine is actually in, not just the number. Mode is read
+            //     the same way the fix idea proposes: the device's service
+            //     entry in SystemConfiguration's preferences.plist carries
+            //     an explicit MTU key only when the value was set manually
+            //     (verified on this machine: automatic en0 has no such key;
+            //     the manual→key-present side is the fix idea's claim).
+            do {
+                let route = awaitSync { await NetworkRouterInfo.current() }
+                let device = route.device ?? ""
+                let plistPath = "/Library/Preferences/SystemConfiguration/preferences.plist"
+                var modeIsManual: Bool?
+                if !device.isEmpty,
+                   let plist = NSDictionary(contentsOfFile: plistPath),
+                   let services = plist["NetworkServices"] as? [String: Any] {
+                    for (_, entry) in services {
+                        let dict = entry as? [String: Any]
+                        let iface = dict?["Interface"] as? [String: Any]
+                        if iface?["DeviceName"] as? String == device {
+                            modeIsManual = iface?["MTU"] != nil
+                            break
+                        }
+                    }
+                }
+                if let modeIsManual, !device.isEmpty {
+                    let report = awaitSync {
+                        await NetworkOptimizer.run(action: .mtuFix, target: [], rounds: 1,
+                                                   host: "", apply: false, privilege: .direct)
+                    }
+                    let expected: [String]
+                    let modeLabel: String
+                    if modeIsManual {
+                        // Manual user: the value restore is correct as-is.
+                        let value = awaitSync { await NetworkOptimizer.readMTU(device: device) }
+                        expected = value.map { ["networksetup -setMTU \(device) \($0)"] }
+                            ?? ["networksetup -setMTUAndMediaAutomatically \(device)"]
+                        modeLabel = "manual"
+                    } else {
+                        expected = ["networksetup -setMTUAndMediaAutomatically \(device)"]
+                        modeLabel = "automatic"
+                    }
+                    expect("bug_netfix-mtufix-rollback-auto-to-manual-mode: mtu-fix rollback restores the configuration MODE this machine is actually in (read-only dry run)",
+                           report.plan.rollbackCommands == expected,
+                           "machine MTU mode: \(modeLabel); expected \(expected), "
+                         + "got \(report.plan.rollbackCommands)"
+                         + (modeIsManual ? "" : " — a value set converts an automatic configuration to manual; only setMTUAndMediaAutomatically restores it"))
+                } else {
+                    expect("bug_netfix-mtufix-rollback-auto-to-manual-mode: mtu-fix rollback restores the configuration MODE this machine is actually in (read-only dry run)",
+                           true, "skipped — no default-route device or no preferences.plist entry for it")
+                }
+            }
+
             // 15. The MCP tools are registered, and the optimize tool serves a
             //     plan headless (noop + dry_run passes the destructive gate).
             expect("net fix: diagnose/optimize tools registered",
@@ -3439,110 +3512,6 @@ enum SmokeTest {
                    bugProbeSurvived("scheduler-describe-weekday-index-crash"))
         }
 
-        // bug_molepuppet-init-duplicate-blink-actions: init calls
-        // applyState(.idle) (PetView.swift:173) — whose non-sleeping branch
-        // already rebuilds blinking (PetView.swift:377-382) — and then calls
-        // startBlinking() a SECOND time (PetView.swift:174). startBlinking
-        // (PetView.swift:437-448) never removes per-eye actions first, so from
-        // launch until the first state change every eye runs TWO concurrent
-        // repeatForever(blink) loops: the blink rate roughly doubles and the
-        // interleaved scale writes can eat a blink (one loop closing while the
-        // other opens on the same node property). applyState's per-eye
-        // removeAllActions (PetView.swift:188) clears both loops, so only the
-        // pre-first-state window is affected. SCNNode.actionKeys lists unnamed
-        // actions under auto-generated UUID keys (verified headless — no
-        // renderer needed) and eyes never carry any other action, so the live
-        // loop count is directly observable.
-        do {
-            let puppet = MolePuppet()
-            let atInit = puppet.eyes.map { $0.actionKeys.count }
-            expect("bug_molepuppet-init-duplicate-blink-actions: init leaves exactly ONE blink loop per eye (applyState(.idle) already starts blinking)",
-                   atInit.allSatisfy { $0 == 1 },
-                   "per-eye running SCNAction count right after init: \(atInit)")
-            // Control pinning the introspection itself: the FIRST applyState
-            // wipes and rebuilds blinking — the count must come back to one,
-            // so a failing count above is a real double-start, not a broken
-            // probe.
-            puppet.applyState(.thinking)
-            let afterState = puppet.eyes.map { $0.actionKeys.count }
-            expect("bug_molepuppet-init-duplicate-blink-actions: control — a state change rebuilds blinking down to one loop per eye",
-                   afterState.allSatisfy { $0 == 1 },
-                   "per-eye count after applyState(.thinking): \(afterState)")
-        }
-
-        // bug_petpanel-applysizescale-stale-swiftui-layout: PetSettings.
-        // sizeScale is a UserDefaults-backed static (PetPanel.swift:28-34) and
-        // currentSize a plain computed property (PetPanel.swift:56-58) —
-        // nothing SwiftUI observes. applySizeScale (PetPanel.swift:209-229)
-        // writes the default, resizes the panel and forces an AppKit layout
-        // pass, but PetView.body reads the size OUTSIDE any observable
-        // (PetView.swift 970-971, 1091, 1109, 1116, 1170-1172): the body never
-        // re-evaluates, onChange(of: targetPanelSize) (PetView.swift:987-989)
-        // never fires, and the mole/bubble content keeps the OLD scale until
-        // the next observable bubble event — the window grows around stale
-        // content. The codebase fixed the identical shape for visibility
-        // (PetPanelVisibilityFlag, PetPanel.swift:12-20: "reading it in a View
-        // body never invalidates"). Pinned with the real PetView in a detached
-        // hosting view: after applySizeScale plus the very layout pass
-        // applySizeScale performs, the mole's SCNView must already be laid
-        // out at the new scale.
-        do {
-            let defaults = UserDefaults.standard
-            let scaleBackup = defaults.double(forKey: "pet.sizeScale")
-            let hadScale = defaults.object(forKey: "pet.sizeScale") != nil
-            let bus = PetBus.shared
-            let messageBackup = bus.message
-            let messageIDBackup = bus.messageID
-            let stateBackup = bus.state
-            let hideIntervalBackup = bus.messageHideInterval
-            defer {
-                bus.message = messageBackup
-                bus.messageID = messageIDBackup
-                bus.state = stateBackup
-                bus.messageHideInterval = hideIntervalBackup
-                if hadScale { defaults.set(scaleBackup, forKey: "pet.sizeScale") }
-                else { defaults.removeObject(forKey: "pet.sizeScale") }
-            }
-            MainActor.assumeIsolated {
-                let puppetBackup = PetSceneBridge.shared.puppet
-                defer { PetSceneBridge.shared.puppet = puppetBackup }
-                func firstSCNView(_ view: NSView) -> SCNView? {
-                    if let scene = view as? SCNView { return scene }
-                    for sub in view.subviews {
-                        if let found = firstSCNView(sub) { return found }
-                    }
-                    return nil
-                }
-                PetSettings.sizeScale = 1.0
-                let host = NSHostingView(rootView: PetView(panel: nil))
-                host.frame = NSRect(x: 0, y: 0, width: 400, height: 650)
-                host.layoutSubtreeIfNeeded()
-                RunLoop.main.run(until: Date().addingTimeInterval(0.25))
-                guard let mole = firstSCNView(host) else {
-                    expect("bug_petpanel-applysizescale-stale-swiftui-layout: mole follows the new size scale after applySizeScale + relayout",
-                           false, "probe broken: no SCNView in the detached hosting view")
-                    return
-                }
-                let baseWidth = mole.frame.width
-                let baseHeight = mole.frame.height
-                PetPanelController.shared.applySizeScale(1.25)
-                // The exact forced-relayout applySizeScale runs on the real
-                // panel's contentView — it re-lays-out the CACHED view tree,
-                // which cannot re-evaluate body.
-                host.needsLayout = true
-                host.layoutSubtreeIfNeeded()
-                RunLoop.main.run(until: Date().addingTimeInterval(0.25))
-                let newWidth = mole.frame.width
-                let newHeight = mole.frame.height
-                expect("bug_petpanel-applysizescale-stale-swiftui-layout: mole follows the new size scale after applySizeScale + relayout",
-                       baseWidth <= 240 && baseHeight <= 290
-                           && newWidth >= baseWidth + 40 && newHeight >= baseHeight + 50,
-                       "mole SCNView \(Int(baseWidth))×\(Int(baseHeight)) → "
-                           + "\(Int(newWidth))×\(Int(newHeight)) after scale 1.0 → 1.25 "
-                           + "(fresh body evaluation would give ≈292×343)")
-            }
-        }
-
         // bug_petview-bubble-hardcap-missing-task-nav-reserve: bubbleHardCap
         // (PetView.swift:1115-1121) reserves room only for the mole strip and
         // the VStack spacing, and targetPanelHeight (PetView.swift:1169-1174)
@@ -3592,7 +3561,7 @@ enum SmokeTest {
                 let parked = panel.screen?.visibleFrame ?? panel.frame
                 panel.setFrameOrigin(NSPoint(x: parked.minX + 400,
                                              y: parked.maxY - 600))
-                let view = PetView(panel: panel, bus: bus, bubbleVisible: true)
+                let view = PetView(panel: panel, engine: MatePetEngine(), bus: bus, bubbleVisible: true)
                 let longAnswer = String(repeating: "很长的回答内容需要滚动才能看完。", count: 50)
                 bus.say(longAnswer)              // long answer, no task results yet
                 let noNav = view.smokeVerticalBudget
@@ -4074,7 +4043,7 @@ enum SmokeTest {
                 let parked = panel.screen?.visibleFrame ?? panel.frame
                 panel.setFrameOrigin(NSPoint(x: parked.minX + 400,
                                              y: parked.maxY - 600))
-                let view = PetView(panel: panel, bus: bus, bubbleVisible: true)
+                let view = PetView(panel: panel, engine: MatePetEngine(), bus: bus, bubbleVisible: true)
                 bus.say("简短的回答")             // short answer → card hugs, no clamping
                 let noCards = view.smokeVerticalBudget
                 // Install both pending surfaces; they park on continuations
@@ -4374,99 +4343,6 @@ enum SmokeTest {
                 expect("bug_petbus-announcetask-settle-canceled-on-early-return: an early-returning progress announceTask must not cancel the celebration settle",
                        bus.state == .idle,
                        "state still .celebrating after 3.6s — the early-returned announceTask (early return at PetBus.swift:230) still ran default: cancelSettle() (:248), killing the celebration settle armed by showCurrentTaskAnswer (:341); nothing reschedules it, so the repeatForever celebration loops until the next state event")
-            }
-        }
-
-        // bug_petinteraction-mousedrag-no-deadzone-jitter-drift: mouseUp
-        // (PetView.swift:620-626) tolerates a <6pt gesture as a click ("a
-        // small tolerance keeps jittery clicks clickable"), but mouseDragged
-        // (:611-618) moves the panel for ANY displacement from the first drag
-        // event — no dead zone. One jittered click therefore both moves the
-        // pet AND fires onTap; repeated jittered clicks walk the pet across
-        // the desktop, and each move lands in PetSettings.savedFrame via
-        // PetPanel's didMove observer (PetPanel.swift:217-222), so the drift
-        // persists across relaunches. The drag path must honor the same dead
-        // zone the click path already grants. Driven through the real
-        // NSEvent.mouseLocation the handler reads: warp the real cursor by
-        // 1pt (below any plausible dead zone and below the 6pt click
-        // tolerance) between mouseDown and mouseDragged, then require the
-        // panel to stay put.
-        do {
-            let startCG = CGEvent(source: nil)?.location
-            if let startCG {
-                defer { _ = CGWarpMouseCursorPosition(startCG) }   // restore cursor
-                MainActor.assumeIsolated {
-                    let panel = PetPanel(
-                        contentRect: NSRect(x: 500, y: 300, width: 250, height: 400),
-                        styleMask: [.borderless, .nonactivatingPanel],
-                        backing: .buffered, defer: false)
-                    // Never ordered front — pure geometry; the handler moves
-                    // it via setFrameOrigin only.
-                    let view = PetInteractionNSView(frame: .zero)
-                    view.panel = panel
-                    func fakeEvent(_ type: NSEvent.EventType) -> NSEvent? {
-                        NSEvent.mouseEvent(with: type, location: NSPoint(x: 10, y: 10),
-                                           modifierFlags: [],
-                                           timestamp: ProcessInfo.processInfo.systemUptime,
-                                           windowNumber: 0, context: nil,
-                                           eventNumber: 0, clickCount: 1, pressure: 1.0)
-                    }
-                    guard let down = fakeEvent(.leftMouseDown),
-                          let drag = fakeEvent(.leftMouseDragged) else {
-                        expect("bug_petinteraction-mousedrag-no-deadzone-jitter-drift: a jitter drag under the 6pt click tolerance must not move the panel",
-                               false, "harness artifact: could not synthesize NSEvents — probe broken, not the bug")
-                        return
-                    }
-                    // The handler reads the GLOBAL NSEvent.mouseLocation, so
-                    // the gesture is driven by warping the real cursor 1pt
-                    // right (CG and NS x axes agree for horizontal deltas; 1pt
-                    // sits below every plausible dead zone and below the 6pt
-                    // click tolerance). A warp can quantize or a real mouse
-                    // twitch can beat it — so judge only an attempt whose
-                    // displacement the handler demonstrably saw (re-read right
-                    // after mouseDragged, no run-loop pump in between), and
-                    // re-run the gesture otherwise.
-                    var judged = false
-                    var cursorDelta: CGFloat = 0
-                    var panelMoved: CGFloat = 0
-                    for _ in 0..<5 {
-                        let baseCG = CGEvent(source: nil)?.location ?? startCG
-                        let downNS = NSEvent.mouseLocation
-                        view.mouseDown(with: down)
-                        _ = CGWarpMouseCursorPosition(
-                            CGPoint(x: baseCG.x + 1, y: baseCG.y))
-                        var displaced = false
-                        let deadline = Date().addingTimeInterval(1.0)
-                        while Date() < deadline {
-                            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
-                            let moved = hypot(NSEvent.mouseLocation.x - downNS.x,
-                                              NSEvent.mouseLocation.y - downNS.y)
-                            if moved > 0.5, moved < 6 { displaced = true; break }
-                        }
-                        guard displaced else { break }
-                        let dragOrigin = panel.frame.origin
-                        view.mouseDragged(with: drag)
-                        cursorDelta = hypot(NSEvent.mouseLocation.x - downNS.x,
-                                            NSEvent.mouseLocation.y - downNS.y)
-                        panelMoved = hypot(panel.frame.origin.x - dragOrigin.x,
-                                           panel.frame.origin.y - dragOrigin.y)
-                        if cursorDelta > 0.5, cursorDelta < 6 {
-                            judged = true
-                            break
-                        }
-                    }
-                    if judged {
-                        expect("bug_petinteraction-mousedrag-no-deadzone-jitter-drift: a jitter drag under the 6pt click tolerance must not move the panel",
-                               panelMoved < 0.5,
-                               "cursor displaced \(String(format: "%.1f", cursorDelta))pt at drag time (a click by mouseUp's own <6pt rule) but mouseDragged moved the panel \(String(format: "%.1f", panelMoved))pt — the drag path has no dead zone, so jittery clicks drift the pet and each move persists via savedFrame")
-                    } else {
-                        expect("bug_petinteraction-mousedrag-no-deadzone-jitter-drift: a jitter drag under the 6pt click tolerance must not move the panel",
-                               false, "harness artifact: the 1pt cursor warp never held through a drag read (last cursor delta \(String(format: "%.1f", cursorDelta))pt) — probe inconclusive, not the bug")
-                    }
-                }
-            } else {
-                expect("bug_petinteraction-mousedrag-no-deadzone-jitter-drift: a jitter drag under the 6pt click tolerance must not move the panel",
-                       false, "harness artifact: no window-server cursor available (CGEvent source nil) — probe broken, not the bug")
             }
         }
 
@@ -5127,6 +5003,82 @@ enum SmokeTest {
                        lostChild.isEmpty && lostParent.isEmpty,
                        "\(lostLabels.count) of 100 appended audit records vanished from history.json: \(lostLabels.prefix(8).joined(separator: ", "))"
                        + (lostLabels.isEmpty ? "" : " — the second writer's whole-file save erased records the first writer appended after its load"))
+            }
+        }
+
+        // bug_netprobe-samplestore-append-crossprocess-race: samples.jsonl's
+        // append() opens a fresh FileHandle(forWritingTo:), seekToEnd(),
+        // write(), close() per record (NetworkReference.swift:200-203) — no
+        // O_APPEND and no flock — so the in-process NSLock (:190) cannot save
+        // it: two OS processes appending concurrently (the user's
+        // `Moppet --net-probe`, whose record defaults ON at
+        // NetworkProbeCLI.swift:52, against the weekly LaunchAgent's
+        // `--net-report` with record: true at NetworkCheckup.swift:167-169)
+        // can both seek to the same stale EOF and write over each other's
+        // lines; load()'s compactMap (:219-220) then silently drops the torn
+        // lines. The sister HistoryStore got an flock'd companion lock for
+        // exactly this race class (CleanExecutor.swift:200-244,
+        // pinned above); NetworkSampleStore never did. Same shape as the
+        // HistoryStore pin: two real OS processes burst appends at the same
+        // file, and every appended sample must survive decodable.
+        do {
+            // Backup/restore the real store byte-for-byte (the file may not
+            // exist yet — restore that absence too; the store's convention
+            // is an owner-only 0600 file, kept on restore).
+            let url = NetworkReference.NetworkSampleStore.fileURL
+            let fm = FileManager.default
+            let originalData = try? Data(contentsOf: url)
+            defer {
+                if let data = originalData {
+                    try? data.write(to: url, options: .atomic)
+                    try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+                } else {
+                    try? fm.removeItem(at: url)
+                }
+            }
+            // Seed one sample so every append below takes the handle path
+            // (open → seekToEnd → write), the primary race under test, rather
+            // than the first-write .atomic fallback.
+            NetworkReference.NetworkSampleStore.append(.init(
+                at: Date(), interface: "bug-netrace", ssid: nil, hour: 9,
+                host: "bug-netrace-seed", dns: 1, tcp: 1, tls: 1, ttfb: 1))
+            // Second writer = the weekly --net-report process, as a real child.
+            let proc = Process()
+            proc.executableURL = Bundle.main.executableURL
+                ?? URL(fileURLWithPath: CommandLine.arguments[0])
+            proc.arguments = ["--smoke"]
+            var env = ProcessInfo.processInfo.environment
+            env["MOPPET_SMOKE_BUGPROBE"] = "netprobe-samplestore-append-crossprocess-race"
+            proc.environment = env
+            let spawned = (try? proc.run()) != nil
+            expect("bug_netprobe-samplestore-append-crossprocess-race: control — probe child spawned",
+                   spawned, "the second writer could not start; survival counts below would be meaningless")
+            if spawned {
+                // The parent spreads 1500 appends over ~3.5s so its writes
+                // still cover the child's process startup plus its tight
+                // 3000-append burst; distinct hosts make every line a
+                // different length, so a stale-offset write tears the JSON
+                // instead of blending in.
+                for i in 0..<1500 {
+                    NetworkReference.NetworkSampleStore.append(.init(
+                        at: Date(), interface: "bug-netrace", ssid: nil, hour: 9,
+                        host: "bug-netrace-parent-\(i)", dns: Double(i),
+                        tcp: Double(i), tls: Double(i), ttfb: Double(i)))
+                    Thread.sleep(forTimeInterval: 0.002)
+                }
+                proc.waitUntilExit()
+                expect("bug_netprobe-samplestore-append-crossprocess-race: control — probe child finished its burst cleanly",
+                       proc.terminationReason == .exit && proc.terminationStatus == 0,
+                       "child exit reason \(proc.terminationReason.rawValue) status \(proc.terminationStatus) — a crashed child would lose its own records for an unrelated reason")
+                let stored = NetworkReference.NetworkSampleStore.load(limit: 10_000)
+                let hosts = Set(stored.map(\.host))
+                let lostParent = (0..<1500).filter { !hosts.contains("bug-netrace-parent-\($0)") }
+                let lostChild = (0..<3000).filter { !hosts.contains("bug-netrace-child-\($0)") }
+                let lost = lostParent.map { "parent#\($0)" } + lostChild.map { "child#\($0)" }
+                expect("bug_netprobe-samplestore-append-crossprocess-race: samples appended by two concurrent OS processes must all survive (no lost or torn lines)",
+                       lost.isEmpty,
+                       "\(lost.count) of 4500 appended samples vanished or failed to decode from samples.jsonl: \(lost.prefix(8).joined(separator: ", "))"
+                     + (lost.isEmpty ? "" : " — a stale seekToEnd offset wrote over lines the other process had already landed"))
             }
         }
 
@@ -6100,6 +6052,23 @@ enum SmokeTest {
                     requestedBytes: 1, freedBytes: 1, itemCount: 1, items: [
                         CleanRecordItem(path: "/tmp/bug-crossproc-child-\(i)", bytes: 1,
                                         mode: .permanent, success: true, error: nil)]))
+            }
+            exit(0)
+
+        // bug_netprobe-samplestore-append-crossprocess-race — probe child:
+        // acts as the SECOND OS process appending to samples.jsonl (the
+        // weekly --net-report LaunchAgent task, NetworkCheckup.swift:167-169,
+        // racing the user's own --net-probe whose record defaults ON,
+        // NetworkProbeCLI.swift:52). Bursts 3000 back-to-back appends while
+        // the parent spreads its own 1500 over the child's startup and burst;
+        // exits 0 either way — the parent judges the bug by which samples
+        // survive on disk.
+        case "netprobe-samplestore-append-crossprocess-race":
+            for i in 0..<3000 {
+                NetworkReference.NetworkSampleStore.append(.init(
+                    at: Date(), interface: "bug-netrace", ssid: nil, hour: 9,
+                    host: "bug-netrace-child-\(i)", dns: Double(i),
+                    tcp: Double(i), tls: Double(i), ttfb: Double(i)))
             }
             exit(0)
 

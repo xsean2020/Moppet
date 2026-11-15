@@ -104,6 +104,8 @@ struct ChatView: View {
     /// 任务条折叠（显示优化）：多任务并行时收起普通行，只留「等你处理」
     /// 的行——需要动手的任务不折叠，其余一眼计数。
     @State private var taskStripExpanded = true
+    /// 任务收件箱横幅的展开态（默认收起：一行摘要，不占正文空间）。
+    @State private var inboxExpanded = false
     /// Expanded reasoning summaries.
     @State private var expandedReasoning: Set<Int> = []
     /// 「任务」chip 已移除：super-agent 的入口只有一条——
@@ -178,6 +180,15 @@ struct ChatView: View {
             aiSettings = AISettings.load()
             providerProfiles = AIProviderRegistry.load()
             UserInputCenter.chatSurfaceVisible = true
+            // 任务收件箱启动提醒（一次性）：上次退出/切换遗留的未完成问题
+            // 在横幅之外再给宠物说一句，避免用户只盯对话不看横幅。
+            let pendingAttention = TaskLedger.shared.unacknowledgedCount
+            if pendingAttention > 0 {
+                PetBus.shared.say(
+                    String(format: L("Last time %lld question(s) never finished — see the banner in chat."),
+                           pendingAttention),
+                    state: .sad)
+            }
             // While the chat window lives, it can also reopen both windows
             // for the router (pet panel / menu bar).
             WindowRouter.shared.openMainHandler = { openWindow(id: "main") }
@@ -345,6 +356,17 @@ struct ChatView: View {
                     .foregroundStyle(Airi.neutral500)
             }
             Spacer(minLength: 0)
+            let attention = TaskLedger.shared.attentionCount(for: info.id)
+            if attention > 0, !selectMode {
+                Text("\(attention)")
+                    .font(.system(size: 9, weight: .semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1)
+                    .background(Capsule().fill(Airi.danger))
+                    .help(L("Unfinished questions in this chat"))
+            }
             if !selectMode {
                 Button {
                     sessionToDelete = info
@@ -421,7 +443,7 @@ struct ChatView: View {
         VStack(alignment: .leading, spacing: Airi.space3) {
             Label(L("Switch chat?"), systemImage: "arrow.triangle.swap")
                 .font(.system(size: 14, weight: .medium))
-            Text(L("Running tasks and queued messages will be cancelled when you switch sessions."))
+            Text(L("Parallel tasks keep running and deliver their results to their original chat. Queued draft follow-ups are dropped (and logged in the task inbox)."))
                 .font(Airi.captionFont)
                 .foregroundStyle(Airi.neutral500)
             HStack {
@@ -780,8 +802,13 @@ struct ChatView: View {
 
     @ViewBuilder
     private var brainTranscript: some View {
+        // 任务收件箱横幅（常驻，不随 notice 清理）：任何「未完成但没确认」
+        // 的提问都在这里出现——切换/退出/丢弃都查得到，并可就地重新提交。
+        if !TaskLedger.shared.unacknowledged().isEmpty {
+            taskInboxBanner
+        }
         if brain.items.isEmpty && brain.streamingText.isEmpty && notices.isEmpty
-            && !store.scheduler.hasActive {
+            && !store.scheduler.hasActive && TaskLedger.shared.unacknowledgedCount == 0 {
             emptyHint(String(format: L("Chat with %@ — the desktop pet with a Codex-grade agent brain: shell, resumable exec, file patches, images, plans, cleaning tools, MCP. Type / for commands."),
                              PetIdentity.name))
         }
@@ -921,6 +948,100 @@ struct ChatView: View {
                 .strokeBorder(Airi.neutral200,
                               style: StrokeStyle(lineWidth: 1, dash: message.claimed ? [] : [4, 3]))
         )
+    }
+
+    /// 任务收件箱横幅：持久账本里「未完成且未确认」的提问。回答用户的
+    /// 「不知道处理没有」——每条都写明离场原因与时间，可就地重新提交。
+    @ViewBuilder
+    private var taskInboxBanner: some View {
+        let attention = TaskLedger.shared.unacknowledged()
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "tray.full.fill")
+                    .font(Airi.caption2Font)
+                    .foregroundStyle(Airi.danger)
+                Text(String(format: L("%lld question(s) never finished"), attention.count))
+                    .font(Airi.footnoteFont.weight(.medium))
+                    .foregroundStyle(Airi.neutral800)
+                Spacer(minLength: 0)
+                Button {
+                    withAnimation(.easeInOut(duration: 0.15)) { inboxExpanded.toggle() }
+                } label: {
+                    Image(systemName: inboxExpanded ? "chevron.up" : "chevron.down")
+                        .font(Airi.caption2Font)
+                        .foregroundStyle(Airi.neutral500)
+                }
+                .buttonStyle(.plain)
+                .help(inboxExpanded ? L("Collapse") : L("Expand"))
+                Button(L("Got it")) {
+                    TaskLedger.shared.acknowledge(ids: attention.map(\.id))
+                }
+                .buttonStyle(.plain)
+                .font(Airi.caption2Font)
+                .foregroundStyle(Airi.primary)
+            }
+            if inboxExpanded {
+                ForEach(attention.prefix(12)) { record in
+                    HStack(spacing: 6) {
+                        Text(record.title.isEmpty ? L("(image message)") : record.title)
+                            .font(Airi.caption2Font)
+                            .foregroundStyle(Airi.neutral800)
+                            .lineLimit(1)
+                        Text(inboxReasonLabel(record))
+                            .font(Airi.caption2Font)
+                            .foregroundStyle(Airi.neutral500)
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                        Text(L10n.relativeDate(record.endedAt ?? record.submittedAt))
+                            .font(Airi.caption2Font)
+                            .foregroundStyle(Airi.neutral400)
+                        Button(L("Retry")) {
+                            if store.scheduler.retry(taskID: record.id) != nil {
+                                TaskLedger.shared.acknowledge(ids: [record.id])
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .font(Airi.caption2Font)
+                        .foregroundStyle(Airi.primary)
+                    }
+                }
+                if attention.count > 12 {
+                    Text("… +\(attention.count - 12)")
+                        .font(Airi.caption2Font)
+                        .foregroundStyle(Airi.neutral400)
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: Airi.radiusCard, style: .continuous)
+                .fill(Airi.danger.opacity(0.06))
+                .strokeBorder(Airi.danger.opacity(0.35), lineWidth: 1)
+        )
+    }
+
+    /// 账本 reason → 人话（未识别的原样显示，后端补新 reason 不会静默）。
+    private func inboxReasonLabel(_ record: TaskRecord) -> String {
+        let key: String
+        switch record.outcome {
+        case "interrupted": key = "Interrupted (app quit / relaunch)"
+        case "dropped":
+            switch record.reason {
+            case "session-switch": key = "Dropped (session switched)"
+            case "user-recalled": key = "Recalled by you"
+            default: key = "Dropped (app quit)"
+            }
+        case "cancelled":
+            switch record.reason {
+            case "session-deleted": key = "Cancelled (chat deleted)"
+            case "dependency-cancelled": key = "Cancelled (prerequisite stopped)"
+            case "app-close": key = "Cancelled (app quit)"
+            default: key = "Cancelled by you"
+            }
+        default: key = record.reason ?? record.outcome ?? "?"
+        }
+        return L(key)
     }
 
     private func emptyHint(_ text: String) -> some View {

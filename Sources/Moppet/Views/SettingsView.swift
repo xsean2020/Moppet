@@ -865,21 +865,10 @@ struct SettingsView: View {
                     .task {
                         launchAtLogin = await Task.detached { LaunchAtLogin.isEnabled }.value
                     }
-                HStack(spacing: Airi.space3) {
-                    Text(L("Size"))
-                        .font(Airi.cardTitleFont)
-                        .foregroundStyle(Airi.neutral950)
-                    Picker("", selection: Binding(
-                        get: { PetSettings.sizeScale },
-                        set: { PetPanelController.shared.applySizeScale($0) }
-                    )) {
-                        Text(L("Small")).tag(CGFloat(0.8))
-                        Text(L("Medium")).tag(CGFloat(1.0))
-                        Text(L("Large")).tag(CGFloat(1.25))
-                    }
-                    .pickerStyle(.segmented)
-                    .frame(width: 240)
-                }
+                PetSizeSlider(
+                    get: { PetPanelSizeFlag.shared.sizeScale },
+                    set: { PetPanelController.shared.applySizeScale($0) }
+                )
                 ToggleRow(title: L("Follow window screen"),
                           subtitle: L("Move the pet to the display where the main or chat window lives — turn off to keep a hand-placed pet where you put it."),
                           isOn: Binding(
@@ -1111,6 +1100,79 @@ struct FlowProtectedCategories: View {
                     )
             }
         }
+    }
+}
+
+/// Drag-to-resize slider for the desktop pet (replaces the Small/Medium/Large
+/// segmented picker): rounded track with an accent fill and a round knob —
+/// click anywhere or drag to pick any scale in 50%–400% of the canonical
+/// 250×400 panel. The value label lives inside this control and the value is
+/// read through `get` so dragging re-renders only the slider, not the whole
+/// settings page (the observable mirror is what makes the read invalidate).
+private struct PetSizeSlider: View {
+    let get: () -> CGFloat
+    let set: (CGFloat) -> Void
+
+    private let range: ClosedRange<CGFloat> = 0.5...4.0
+
+    @State private var dragValue: CGFloat?
+    @State private var hovering = false
+
+    private var value: CGFloat { dragValue ?? get() }
+
+    private var fraction: CGFloat {
+        let span = range.upperBound - range.lowerBound
+        return min(1, max(0, (value - range.lowerBound) / span))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Airi.space2) {
+            HStack {
+                Text(L("Size"))
+                    .font(Airi.cardTitleFont)
+                    .foregroundStyle(Airi.neutral950)
+                Spacer()
+                Text(String(format: "%.0f%%", value * 100))
+                    .font(Airi.captionFont)
+                    .foregroundStyle(dragValue == nil ? Airi.neutral500 : Airi.primary)
+                    .monospacedDigit()
+            }
+            GeometryReader { geo in
+                let width = geo.size.width
+                let trackHeight: CGFloat = 5
+                let knobSize: CGFloat = dragValue != nil ? 20 : (hovering ? 18 : 16)
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Airi.neutral200)
+                        .frame(height: trackHeight)
+                    Capsule()
+                        .fill(Airi.primary)
+                        .frame(width: width * fraction, height: trackHeight)
+                    Circle()
+                        .fill(Airi.pageBackground)
+                        .overlay(Circle().strokeBorder(Airi.primary, lineWidth: 2))
+                        .frame(width: knobSize, height: knobSize)
+                        .shadow(color: .black.opacity(0.18), radius: 2, y: 1)
+                        .offset(x: width * fraction - knobSize / 2)
+                }
+                .frame(width: width, height: geo.size.height)
+                .contentShape(Rectangle())
+                .onHover { hovering = $0 }
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { g in
+                            let span = range.upperBound - range.lowerBound
+                            let v = range.lowerBound + min(1, max(0, g.location.x / width)) * span
+                            dragValue = v
+                            set(v)
+                        }
+                        .onEnded { _ in dragValue = nil }
+                )
+            }
+            .frame(height: 24)
+        }
+        .animation(.easeOut(duration: 0.12), value: hovering)
+        .animation(.easeOut(duration: 0.12), value: dragValue != nil)
     }
 }
 

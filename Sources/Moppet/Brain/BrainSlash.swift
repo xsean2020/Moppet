@@ -29,6 +29,14 @@ enum BrainSlash {
             return brain.mcpStatusText
         case "/tasks":
             guard let tasks else { return nil }   // 无调度器的入口（quick bar）：UI-only
+            if argument.trimmingCharacters(in: .whitespaces).lowercased() == "ack" {
+                let count = await MainActor.run {
+                    let count = TaskLedger.shared.unacknowledgedCount
+                    TaskLedger.shared.acknowledgeAll()
+                    return count
+                }
+                return String(format: L("acknowledged %lld unfinished items"), count)
+            }
             return await Self.tasksReport(tasks)
         case "/compact":
             guard !brain.isRunning else { return "brain is running — try again after the turn" }
@@ -62,11 +70,26 @@ enum BrainSlash {
         }
     }
 
-    /// /tasks — 并行任务状态一览（§8）：任务卡同源的派生 stage，加上人车道
-    /// 队列深度；纯读，不驱动任何状态迁移。
+    /// /tasks — 任务收件箱（§8 + 任务账本）：三段式——未完成（需处理，来自
+    /// 持久账本，含取消/中断/丢弃与原因）、进行中（live 车道）、最近结束。
+    /// 纯读，不驱动任何状态迁移。
     @MainActor
     static func tasksReport(_ tasks: BrainTaskScheduler) -> String {
         var lines: [String] = []
+        // 第一段：需要用户处理的历史遗留（持久账本，跨重启）。
+        let attention = TaskLedger.shared.unacknowledged()
+        if !attention.isEmpty {
+            lines.append(String(format: L("Unfinished (%lld) — needs your decision:"), attention.count))
+            for record in attention.prefix(10) {
+                var line = "· [\(record.outcome ?? "?")] \(record.title)"
+                if let reason = record.reason { line += " — \(reason)" }
+                lines.append(line)
+            }
+            if attention.count > 10 {
+                lines.append("· … +" + String(attention.count - 10))
+            }
+            lines.append(L("tip: /tasks ack clears the reminders; retry from the chat banner"))
+        }
         if !tasks.pendingPerson.isEmpty {
             lines.append(String(format: L("person lane: %lld queued"), tasks.pendingPerson.count))
         }
@@ -89,6 +112,7 @@ enum BrainSlash {
 
     private static func stageLabel(_ stage: BrainTask.Stage) -> String {
         switch stage {
+        case .analyzing: "analyzing"
         case .queued: "queued"
         case .running: "running"
         case .awaitingUser: "waiting-for-you"

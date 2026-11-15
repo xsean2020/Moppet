@@ -156,6 +156,13 @@ enum NetworkProbeCLI {
         var synRetries: Int
     }
 
+    /// Throughput measurement window, in seconds. collect() passes this
+    /// explicitly as NetworkEngine.measureDownload's `seconds:` (not its
+    /// default — if that default ever changes, this path must not follow
+    /// silently) and render() prints it in the "not measurable" diagnosis,
+    /// so the printed number can no longer drift from the measured one.
+    private static let throughputWindowSeconds: Int = 8
+
     /// Shared with the `network_diagnose` MCP tool — one collection pass,
     /// no printing, fully Codable.
     static func collect(hosts: [String], samples: Int,
@@ -256,7 +263,8 @@ enum NetworkProbeCLI {
         var throughputResult: Report.ThroughputResult?
         if throughput,
            let result = await NetworkEngine.measureDownload(
-               host: "speed.cloudflare.com", path: "/__down?bytes=2000000") {
+               host: "speed.cloudflare.com", path: "/__down?bytes=2000000",
+               seconds: Double(throughputWindowSeconds)) {
             throughputResult = Report.ThroughputResult(
                 mbps: result.mbps, bytes: result.bytes, seconds: result.seconds,
                 streams: result.streams, endpoint: result.endpoint)
@@ -586,7 +594,7 @@ enum NetworkProbeCLI {
         }
         if let dns = report.coldDNS {
             lines.append("cold DNS (NXDOMAIN, uncached)  : p50 \(ms(dns))"
-                         + "   p95 \(ms(StatsRow(n: dns.n, median: dns.p95, mad: dns.mad, p95: dns.p95)))"
+                         + "   p95 \(fmt(dns.p95))"
                          + "   mad \(fmt(dns.mad))")
         }
         if let history = report.history {
@@ -606,7 +614,7 @@ enum NetworkProbeCLI {
             // data arrived inside the window at all — the handshakes alone
             // outlasted it, which is itself a finding about this link.
             lines.append("throughput                     : not measurable this run —"
-                         + " no data arrived inside the \(8)s window"
+                         + " no data arrived inside the \(throughputWindowSeconds)s window"
                          + " (handshakes alone exceeded it; see the tls column)")
         }
 

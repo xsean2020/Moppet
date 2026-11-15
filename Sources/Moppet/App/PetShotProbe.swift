@@ -16,12 +16,28 @@ enum PetShotProbe {
                     width: CGFloat = 460,
                     height: CGFloat = 540,
                     state: String? = nil,
-                    chibi: Bool = false) {
+                    chibi: Bool = false,
+                    procedural: Bool = false,
+                    walkCycle: Bool = false,
+                    chibiToggle: Bool = false,
+                    noCollide: Bool = false,
+                    allGrav: Bool = false,
+                    noArmCollide: Bool = false,
+                    capr: Double? = nil,
+                    dedupe: Bool = false,
+                    reseed: Bool = false) {
         let engine = MatePetEngine()
         var pngData: Data?
         var finished = false
+        var extraShots: [Data] = []
         engine.onSnapshot = { data in
-            pngData = data
+            if let data {
+                if pngData == nil {
+                    pngData = data
+                } else {
+                    extraShots.append(data)
+                }
+            }
             finished = true
         }
         var modelReady = false
@@ -71,7 +87,11 @@ enum PetShotProbe {
         }
         window.orderFrontRegardless()
         NSApp.activate(ignoringOtherApps: true)
-        engine.startIfNeeded(probeMode: true, probeState: state, probeChibi: chibi)
+        engine.startIfNeeded(probeMode: true, probeState: state, probeChibi: chibi,
+                             probeProcedural: procedural, probeWalkCycle: walkCycle,
+                             probeChibiToggle: chibiToggle, probeNoCollide: noCollide,
+                             probeAllGrav: allGrav, probeNoArmCollide: noArmCollide,
+                             probeCapr: capr, probeDedupe: dedupe, probeReseed: reseed)
 
         let deadline = Date().addingTimeInterval(30)
         while !modelReady && failure == nil && Date() < deadline {
@@ -99,6 +119,9 @@ enum PetShotProbe {
         while !finished && Date() < snapshotDeadline {
             RunLoop.main.run(until: Date().addingTimeInterval(0.02))
         }
+        // 页面在 900ms 后补拍第二帧（wave/dance 的中点姿势）——首帧后就退
+        // 会错过它，这里多留 1.5s 收集 extraShots。
+        RunLoop.main.run(until: Date().addingTimeInterval(1.5))
 
         defer {
             engine.stop()
@@ -115,6 +138,11 @@ enum PetShotProbe {
             FileHandle.standardError.write(
                 Data("probe-pet-shot: write failed — \(error.localizedDescription)\n".utf8))
             exit(1)
+        }
+        for (index, extra) in extraShots.enumerated() {
+            let path = outputPath + ".\(index + 2).png"
+            try? extra.write(to: URL(fileURLWithPath: path))
+            print("probe-pet-shot: extra → \(path)")
         }
         print("probe-pet-shot: \(Int(width))x\(Int(height)) → \(outputPath)")
         exit(0)

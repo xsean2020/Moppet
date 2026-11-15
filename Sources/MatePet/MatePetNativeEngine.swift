@@ -44,6 +44,13 @@ public final class MatePetNativeEngine: NSObject, MatePetRendering {
     }
     private var boneRest: [HumanoidBone: BoneRest] = [:]
     private var offsets: [HumanoidBone: SIMD3<Float>] = [:]
+    /// 模型左右手性：Zome 是 VRM0（左臂在 -X），程序化姿态常量按「左臂
+    /// +X」的约定调——垂臂角在 -X 臂上会把手臂甩向天。镜像 (x, -y, -z)
+    /// 换算（Y/Z 反号、拧转保持），与 MatePet 页面 applyPoseToBones 同款。
+    private var poseMirror = false
+    /// chibi 形变后需要一次弹簧复位（ VRMKit 的 SpringBoneRig.reset 同款
+    /// 语义：teleport 后不给头发/裙子甩飞的一帧）。
+    private var springResetPending = false
 
     private var headNode: Entity?
     private var leftLegNode: Entity?
@@ -158,11 +165,10 @@ public final class MatePetNativeEngine: NSObject, MatePetRendering {
 
     private func loadModel() async {
         do {
-            guard let root = Bundle.module.resourceURL else {
+            guard let url = MatePetResources.url("Zome", withExtension: "vrm") else {
                 throw NSError(domain: "MatePet", code: 1,
-                              userInfo: [NSLocalizedDescriptionKey: "resource bundle missing"])
+                              userInfo: [NSLocalizedDescriptionKey: "Zome.vrm is missing from the resource bundle"])
             }
-            let url = root.appendingPathComponent("Resources/Zome.vrm")
             let loader = try VRMEntityLoader(withURL: url)
             let entity = try await loader.loadEntity()
 
@@ -192,6 +198,13 @@ public final class MatePetNativeEngine: NSObject, MatePetRendering {
             headNode = entity.humanoid.node(for: .head)
             leftLegNode = entity.humanoid.node(for: .leftUpperLeg)
             rightLegNode = entity.humanoid.node(for: .rightUpperLeg)
+            let mirrorProbe = entity.humanoid.node(for: .leftUpperArm)
+            poseMirror = (mirrorProbe?.position.x ?? 0) < 0
+            // Zome 烘焙的弹簧 gravityPower=0（无重力）——腿部碰撞胶囊扫过裙摆
+            // 后关节不会回落（stiffness 只沿骨轴推）→ 裙布永久外翻。VRMKit 的
+            // 每关节 gravity 不可变，但 nConfiguration.externalForce 是全局
+            // 重力标度的外力：等效恢复 (0,-1,0) 重力（gravityDir 模型里已写好）。
+            entity.springBoneConfiguration.externalForce = SIMD3<Float>(0, -1, 0)
 
             // Chibi grows the head joint alone; RealityKit's visualBounds()
             // reports the static bind pose, so it never sees that growth. Keep
@@ -379,7 +392,11 @@ public final class MatePetNativeEngine: NSObject, MatePetRendering {
         if next == 0 {
             playStateClip()
         } else {
-            _ = playClip(next < 0 ? "walk_left" : "walk_right", loops: true)
+            // 不播 walk_left/right VRMA——它们的 hips 旋转烘焙了 ±76-104°
+            // 的「转向行走方向」（Unity 转换器产物），定点行走的面板宠物会
+            // 被转成 3/4 背面。停掉当前剪辑走程序化 applyWalk：面向恒定，
+            // 腿臂摆动 + 脚步由帧驱动（页面侧则压平 hips 旋转轨道）。
+            stopClip()
         }
     }
 
@@ -399,6 +416,59 @@ public final class MatePetNativeEngine: NSObject, MatePetRendering {
 
     public func audioUnlock() {
         audio.unlock()
+    }
+
+    /// 真实命中检测（native 近似）：以模型包围球与点击射线求交——相机
+    /// 基向量 + NDC 构造射线，命中点高度对半分出 head/body。 RealityKit
+    /// 在 macOS 上没有公开的实体拾取 API，包围球足够消除面板边角误触。
+    public func hitTest(ndcX: Double, ndcY: Double, aspect: Double,
+                        completion: @escaping (_ hit: Bool, _ region: MatePetHitRegion?) -> Void) {
+        guard let model, let cameraNode else {
+            completion(false, nil)
+            return
+        }
+        // 相机基从引擎自己的平滑目标构造（VRMKit 的 Entity 遮蔽了
+        // RealityKit 的 worldTransform；renderRoot 无变换 → 局部=世界）。
+        let origin = cameraNode.position
+        let target = cameraGoalLook
+        var forward = simd_normalize(target - origin)
+        let worldUp = SIMD3<Float>(0, 1, 0)
+        var right = simd_normalize(simd_cross(forward, worldUp))
+        var up = simd_cross(right, forward)
+        if right.x.isNaN || up.x.isNaN {
+            // 相机近乎垂直仰俯的退化兜底：换一个上向量。
+            forward = SIMD3<Float>(0, 0, 1)
+            right = SIMD3<Float>(1, 0, 0)
+            up = SIMD3<Float>(0, 1, 0)
+        }
+        let fovDegrees = cameraNode.camera.fieldOfViewInDegrees
+        let tanHalf = Float(tan(fovDegrees * .pi / 360))
+        let aspectF = Float(max(0.1, aspect))
+        let ndcOffset = SIMD3<Float>(Float(ndcX) * tanHalf * aspectF,
+                                     Float(ndcY) * tanHalf, 0)
+        let dir = simd_normalize(forward + right * ndcOffset.x + up * ndcOffset.y)
+
+        let bounds = model.visualBounds(relativeTo: nil)
+        let extents = bounds.max - bounds.min
+        let center = bounds.min + extents * 0.5
+        let radius = 0.5 * simd_length(extents) * 1.05
+
+        let toCenter = center - origin
+        let along = simd_dot(toCenter, dir)
+        guard along > 0 else {
+            completion(false, nil)
+            return
+        }
+        let closest = origin + dir * along
+        let perp = simd_distance(closest, center)
+        guard perp < radius else {
+            completion(false, nil)
+            return
+        }
+        // 命中区域：最近点高度在包围盒中点偏上 = 头，否则身体。
+        let waist = bounds.min.y + extents.y * 0.5 * 1.1
+        let region: MatePetHitRegion = closest.y > waist ? .head : .body
+        completion(true, region)
     }
 
     public func syncPreferences() {
@@ -518,9 +588,10 @@ public final class MatePetNativeEngine: NSObject, MatePetRendering {
     private func applyPose() {
         for (bone, rest) in boneRest {
             let offset = offsets[bone] ?? .zero
-            let q = simd_quatf(angle: offset.z, axis: SIMD3<Float>(0, 0, 1))
-                * simd_quatf(angle: offset.y, axis: SIMD3<Float>(0, 1, 0))
-                * simd_quatf(angle: offset.x, axis: SIMD3<Float>(1, 0, 0))
+            let applied = poseMirror ? SIMD3<Float>(offset.x, -offset.y, -offset.z) : offset
+            let q = simd_quatf(angle: applied.z, axis: SIMD3<Float>(0, 0, 1))
+                * simd_quatf(angle: applied.y, axis: SIMD3<Float>(0, 1, 0))
+                * simd_quatf(angle: applied.x, axis: SIMD3<Float>(1, 0, 0))
             rest.node.transform.rotation = rest.base * q
         }
     }
@@ -556,11 +627,10 @@ public final class MatePetNativeEngine: NSObject, MatePetRendering {
 
     private func loadAnimation(_ name: String) throws -> VRMAnimation {
         if let cached = animationCache[name] { return cached }
-        guard let root = Bundle.module.resourceURL else {
+        guard let url = MatePetResources.url(name, withExtension: "vrma", subdirectory: "Animations") else {
             throw NSError(domain: "MatePet", code: 2,
-                          userInfo: [NSLocalizedDescriptionKey: "resource bundle missing"])
+                          userInfo: [NSLocalizedDescriptionKey: "\(name).vrma is missing from the resource bundle"])
         }
-        let url = root.appendingPathComponent("Resources/Animations/\(name).vrma")
         let animation = try VRMAnimation(withURL: url)
         animationCache[name] = animation
         return animation
@@ -895,20 +965,28 @@ public final class MatePetNativeEngine: NSObject, MatePetRendering {
     private func applyChibi(_ delta: TimeInterval) {
         guard let model else { return }
         chibi += (chibiTarget - chibi) * 0.18
-        // Mate-Engine's ChibiToggle.cs scales the armature root by 0.3, the
-        // head by 2.7 and both upper legs by 0.6 (all relative). Scaling the
-        // model root keeps Body / LongSleeve / Clothes under one transform, so
-        // the hands stay inside the sleeve cuffs; the old 0.45 / 1.3 / 1.15
-        // mix shrank the body but barely moved the head, which read as a
-        // detached head with floating sleeves.
-        model.transform.scale = baseScale * (1 - 0.7 * chibi)
+        // Mate-Engine's ChibiToggle 缩 root ×0.3 + 头 ×2.7 + 腿 ×0.6——但
+        // VRMKit 的弹簧碰撞半径不是缩放感知的（SpringBoneCollider.world(in:)
+        // 只变换 head/tail 位置，radius 原样），根缩放 ×0.3 后 0.07 的大腿
+        // 胶囊相对 chibi 裙骨间距成了巨石，裙子被顶到腰上收成一团（three-vrm
+        // 同病；页面侧靠 JS 直接改 shape.radius 修了，Swift 侧 struct let
+        // 不可变）。因此原生 chibi 只放大头：裙/袖/发碰撞体全在未缩放骨骼
+        // 上，物理与常身一致。
         headNode?.transform.scale = SIMD3<Float>(repeating: 1 + 1.7 * chibi)
-        leftLegNode?.transform.scale = SIMD3<Float>(repeating: 1 - 0.4 * chibi)
-        rightLegNode?.transform.scale = SIMD3<Float>(repeating: 1 - 0.4 * chibi)
 
         // Refit while the mix moves, and once more when it settles: the damped
         // mix never lands exactly on the target, so a pure 0.015 threshold
         // left the camera framing the 0.86 snapshot instead of 1.0.
+        // 形变中每帧冻结弹簧（resetSpringBones 把关节相对骨骼归位），落定
+        // 后终次复位——阻尼缩放会连续拖拽 verlet 尾迹，裙子会甩上天。
+        let springMorphing = abs(chibiTarget - chibi) > 0.01
+        if springMorphing {
+            model.resetSpringBones()
+            springResetPending = true
+        } else if springResetPending {
+            springResetPending = false
+            model.resetSpringBones()
+        }
         let settled = abs(chibiTarget - chibi) < 0.01
         if abs(chibi - lastChibiFit) > 0.015 || (settled && abs(chibi - lastChibiFit) > 0.001) {
             lastChibiFit = chibi
@@ -930,12 +1008,11 @@ public final class MatePetNativeEngine: NSObject, MatePetRendering {
         let measuredH = bounds.max.y - bounds.min.y
         let measuredW = bounds.max.x - bounds.min.x
         // visualBounds() ignores joint scale, so blend in the analytic chibi
-        // silhouette: armature ×0.3, head ×2.7, upper legs ×0.6.
-        let armature = 1 - 0.7 * chibi
+        // silhouette: 头 ×2.7（原生的 chibi 只放大头，见 applyChibi）。
         let headScale = 1 + 1.7 * chibi
-        let headTop = (headRestY + headRadius * headScale) * armature
+        let headTop = headRestY + headRadius * headScale
         let height = max(0.30, max(measuredH.isFinite ? measuredH : baseHeight, headTop))
-        let width = max(0.24, max(measuredW.isFinite ? measuredW : baseWidth, baseWidth * armature))
+        let width = max(0.24, max(measuredW.isFinite ? measuredW : baseWidth, baseWidth))
         let bottom = bounds.min.y
         let center = SIMD3<Float>(0, bottom + height * 0.5, 0)
         // Fit BOTH axes: the VRM's T-pose/hair bounds are wide, and dance

@@ -785,4 +785,27 @@ private let zh: [String: String] = [
     "Some contents could not be deleted": "部分内容无法删除",
     // EvolutionHeartbeat（P3 定时自我进化）
     "Evolution sweep: distilled 1 new lesson": "进化巡检完成：沉淀 1 条新经验",
+    // 任务收件箱（不静默丢任务）
+    "Analyzing": "分析中",
+    "%lld question(s) never finished": "%lld 个问题未完成",
+    "Got it": "知道了",
+    "Unfinished questions in this chat": "这个对话里有未完成的问题",
+    "Last time %lld question(s) never finished — see the banner in chat.":
+        "上次有 %lld 个问题没完成，打开对话查看横幅。",
+    "Parallel tasks keep running and deliver their results to their original chat. Queued draft follow-ups are dropped (and logged in the task inbox).":
+        "并行任务会继续运行并把结果投回原对话；排队的草稿追问会被丢弃（并记入任务收件箱）。",
+    "(image message)": "（图片消息）",
+    "Interrupted (app quit / relaunch)": "被中断（应用退出/重启）",
+    "Dropped (session switched)": "已丢弃（切换了对话）",
+    "Dropped (app quit)": "已丢弃（应用退出）",
+    "Recalled by you": "你撤回的",
+    "Cancelled (chat deleted)": "已取消（对话被删除）",
+    "Cancelled (prerequisite stopped)": "已取消（前置任务被停止）",
+    "Cancelled (app quit)": "已取消（应用退出）",
+    "Cancelled by you": "你取消的",
+    "Unfinished (%lld) — needs your decision:": "未完成（%lld）—— 需要你处理：",
+    "tip: /tasks ack clears the reminders; retry from the chat banner":
+        "提示：/tasks ack 清除提醒；可在对话横幅里一键重新提交。",
+    "acknowledged %lld unfinished items": "已确认 %lld 个未完成项",
+    "Not sent — dropped before delivery.": "未发送——投递前被丢弃。",
 ]

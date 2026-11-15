@@ -23,6 +23,12 @@ public final class MatePetEngine: NSObject, MatePetRendering {
     private var server: MatePetAssetServer?
     private var didStart = false
     private var pendingCommands: [String] = []
+    /// 在途 hitTest 回调（mouseUp 门控用）：页面 Raycaster 结果回传后触达。
+    private var pendingHitTests: [Int: (Bool, MatePetHitRegion?) -> Void] = [:]
+    private var hitTestId = 0
+    /// 模型轮廓命中网格（页面 800ms 回传一份）：交互层 hitTest 用它把头像
+    /// 矩形里的透明像素穿透给下层 App。
+    private(set) var hitMask: MatePetHitMask?
     private static let maxPendingCommands = 120
 
     public override init() {
@@ -63,16 +69,24 @@ public final class MatePetEngine: NSObject, MatePetRendering {
     /// every `makeNSView`; only the first call does work.
     public func startIfNeeded(probeMode: Bool = false,
                               probeState: String? = nil,
-                              probeChibi: Bool = false) {
+                              probeChibi: Bool = false,
+                              probeProcedural: Bool = false,
+                              probeWalkCycle: Bool = false,
+                              probeChibiToggle: Bool = false,
+                              probeNoCollide: Bool = false,
+                              probeAllGrav: Bool = false,
+                              probeNoArmCollide: Bool = false,
+                              probeCapr: Double? = nil,
+                              probeDedupe: Bool = false,
+                              probeReseed: Bool = false) {
         guard !didStart else { return }
         didStart = true
         debug("startIfNeeded")
 
-        guard let bundleRoot = Bundle.module.resourceURL else {
+        guard let resources = MatePetResources.webRoot else {
             emit(.loadError("MatePet resource bundle is missing"))
             return
         }
-        let resources = bundleRoot.appendingPathComponent("Resources", isDirectory: true)
         guard FileManager.default.fileExists(atPath: resources.appendingPathComponent("mate-pet.html").path) else {
             emit(.loadError("mate-pet.html is missing from the resource bundle"))
             return
@@ -84,8 +98,25 @@ public final class MatePetEngine: NSObject, MatePetRendering {
         server.start { [weak self] port in
             guard let self else { return }
             var query = probeMode ? ["probe=1"] : []
+            // 转圈调试：--spin [rad/s]（缺省 0.6），映射为 ?spin= 供页面读取。
+            let args = ProcessInfo.processInfo.arguments
+            if let i = args.firstIndex(of: "--spin") {
+                let raw = args.count > i + 1 ? Double(args[i + 1]) : nil
+                query.append("spin=\(raw ?? 0.6)")
+            } else if let eq = args.first(where: { $0.hasPrefix("--spin=") }) {
+                query.append("spin=\(eq.dropFirst("--spin=".count))")
+            }
             if let probeState, !probeState.isEmpty { query.append("state=\(probeState)") }
             if probeChibi || MatePetSettings.chibi { query.append("chibi=1") }
+            if probeProcedural { query.append("procedural=1") }
+            if probeWalkCycle { query.append("walkCycle=1") }
+            if probeChibiToggle { query.append("chibiToggle=1") }
+            if probeNoCollide { query.append("nocollide=1") }
+            if probeAllGrav { query.append("allgrav=1") }
+            if probeNoArmCollide { query.append("noarmcollide=1") }
+            if let probeCapr { query.append("capr=\(probeCapr)") }
+            if probeDedupe { query.append("dedupe=1") }
+            if probeReseed { query.append("reseed=1") }
             if MatePetSettings.muted { query.append("muted=1") }
             let suffix = query.isEmpty ? "" : "?" + query.joined(separator: "&")
             guard let url = URL(string: "http://127.0.0.1:\(port)/mate-pet.html\(suffix)") else {
@@ -184,6 +215,27 @@ public final class MatePetEngine: NSObject, MatePetRendering {
         send("capture")
     }
 
+    /// 真实命中检测：交给页面 Raycaster（对模型网格精确求交），结果经
+    /// bridge 回传后触发 completion。页面未就绪 = 未命中。
+    public func hitTest(ndcX: Double, ndcY: Double, aspect: Double,
+                        completion: @escaping (_ hit: Bool, _ region: MatePetHitRegion?) -> Void) {
+        guard isPageReady else {
+            completion(false, nil)
+            return
+        }
+        hitTestId += 1
+        let id = hitTestId
+        pendingHitTests[id] = completion
+        send("hitTest", value: ["id": id, "ndcX": ndcX, "ndcY": ndcY])
+    }
+
+    public var hasPixelHitMask: Bool { hitMask != nil }
+
+    public func isModelPixel(x: Double, yFromTop: Double) -> Bool {
+        guard let hitMask else { return true }
+        return hitMask.hit(x: x, yFromTop: yFromTop)
+    }
+
     public func syncPreferences() {
         send("setMuted", value: MatePetSettings.muted)
         // Silent so a saved Chibi preference does not chirp on every launch.
@@ -264,6 +316,19 @@ public final class MatePetEngine: NSObject, MatePetRendering {
             debug("snapshot chars=\(base64.count)")
             let data = Data(base64Encoded: base64)
             onSnapshot?(data)
+        case "hitTest":
+            guard let id = dict["id"] as? Int,
+                  let completion = pendingHitTests.removeValue(forKey: id) else { return }
+            let hit = (dict["hit"] as? Bool) ?? false
+            let region = (dict["region"] as? String).flatMap(MatePetHitRegion.init(rawValue:))
+            completion(hit, hit ? region : nil)
+        case "hitMask":
+            guard let cols = dict["cols"] as? Int,
+                  let rows = dict["rows"] as? Int,
+                  let bitString = dict["bits"] as? String,
+                  let mask = MatePetHitMask(cols: cols, rows: rows,
+                                            bits: bitString.map { $0 == "1" }) else { return }
+            hitMask = mask
         default:
             break
         }

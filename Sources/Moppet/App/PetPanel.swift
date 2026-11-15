@@ -96,14 +96,28 @@ final class PetPanelController {
 
     private var panel: NSPanel?
 
-    /// Native RealityKit on macOS 15+, WKWebView + three-vrm on macOS 14.
-    /// `MOPPET_PET_WEBVIEW=1` forces the compatibility renderer (useful when
-    /// diagnosing a native/RealityKit regression without rebuilding).
+    /// Native RealityKit on macOS 15+, WKWebView + three-vrm otherwise.
+    ///
+    /// x86_64 defaults to the WKWebView renderer: on this Mac (Radeon Pro
+    /// 5500M, GFX10) macOS 26's Metal compiler service segfaults inside
+    /// `AMDGFX10MTLCompilerPlugin::compileShaders` while building RealityKit's
+    /// own SurfaceShaderTransparent / fsSurfacePbr pipelines, so
+    /// `makeRenderPipelineState` fails and the native scene never draws the
+    /// model — the panel just flashes empty. three-vrm in a WKWebView uses a
+    /// different shader path and renders Zome correctly. This is an Apple
+    /// driver crash, not an Intel/Metal limitation (the web renderer itself
+    /// runs on Metal via ANGLE).
+    ///
+    /// Overrides: `MOPPET_PET_WEBVIEW=1` forces the web renderer,
+    /// `MOPPET_PET_NATIVE=1` forces RealityKit (Apple Silicon default, or
+    /// once the Metal compiler crash is fixed).
     private lazy var engine: any MatePetRendering = {
+        let env = ProcessInfo.processInfo.environment
+        let forceWeb = env["MOPPET_PET_WEBVIEW"] == "1"
+        let forceNative = env["MOPPET_PET_NATIVE"] == "1"
+        let wantsNative = forceNative || (!forceWeb && Self.nativeRendererSupported)
         let engine: any MatePetRendering
-        if ProcessInfo.processInfo.environment["MOPPET_PET_WEBVIEW"] == "1" {
-            engine = MatePetEngine()
-        } else if #available(macOS 15.0, *) {
+        if wantsNative, #available(macOS 15.0, *) {
             engine = MatePetNativeEngine()
         } else {
             engine = MatePetEngine()
@@ -113,6 +127,17 @@ final class PetPanelController {
         }
         return engine
     }()
+
+    /// This machine's AMD Metal compiler (AMDGFX10MTLCompilerPlugin) crashes
+    /// on RealityKit's built-in pipelines under macOS 26 (see `engine`), so
+    /// x86_64 takes the web path by default; Apple Silicon uses native.
+    private static var nativeRendererSupported: Bool {
+        #if arch(arm64)
+        return true
+        #else
+        return false
+        #endif
+    }
 
     private func handle(_ event: MatePetEvent) {
         switch event {
@@ -541,9 +566,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let width = launchArgs.count > index + 2 ? (CGFloat(Double(launchArgs[index + 2]) ?? 460)) : 460
             let height = launchArgs.count > index + 3 ? (CGFloat(Double(launchArgs[index + 3]) ?? 540)) : 540
             let state = launchArgs.count > index + 4 ? launchArgs[index + 4] : nil
-            let chibi = launchArgs.count > index + 5 && launchArgs[index + 5] == "chibi"
+            // 旗标位置无关：剩下任意位置的 chibi/procedural/…/nocollide/allgrav 都认。
+            let flags = Set(launchArgs.dropFirst(index + 1).prefix(8))
+            let chibi = flags.contains("chibi")
+            let procedural = flags.contains("procedural")
+            let walkCycle = flags.contains("walkCycle")
+            let chibiToggle = flags.contains("chibiToggle")
+            let noCollide = flags.contains("nocollide")
+            let allGrav = flags.contains("allgrav")
+            let noArmCollide = flags.contains("noarmcollide")
+            let capr = launchArgs.first(where: { $0.hasPrefix("capr=") })
+                .flatMap { Double($0.dropFirst("capr=".count)) }
+            let dedupe = flags.contains("dedupe")
+            let reseed = flags.contains("reseed")
             PetShotProbe.run(outputPath: output, width: width, height: height,
-                             state: state, chibi: chibi)
+                             state: state, chibi: chibi, procedural: procedural,
+                             walkCycle: walkCycle, chibiToggle: chibiToggle,
+                             noCollide: noCollide, allGrav: allGrav,
+                             noArmCollide: noArmCollide, capr: capr, dedupe: dedupe,
+                             reseed: reseed)
         }
         // Bare SPM binaries (no .app bundle) launched from a terminal never
         // get activated by the system: windows render and clicks pass

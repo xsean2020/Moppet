@@ -71,9 +71,26 @@ public final class MatePetInteractionNSView: NSView {
 
     private var lastPokeTime: TimeInterval = 0
     private var headPokeCount = 0
+    /// mouseDown 命中检测结果（down 与 up 同点位）：命中才进入拖拽姿态与
+    /// 点击语义；未命中仅保留面板移动。
+    private var mouseDownOnModel = false
+    private var mouseDownRegion: MatePetHitRegion?
 
     public override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     public override var mouseDownCanMoveWindow: Bool { false }
+
+    /// 头像矩形内的点击归属：有轮廓网格（web 渲染器，页面 800ms 回传
+    /// canvas alpha 低采样）时只有模型不透明像素归属宠物，透明像素返回
+    /// nil——PetPanelHostingView 把整条点击链放行，事件落到下层 App，面板
+    /// 不再吞掉它盖住的按钮。无网格（native 渲染器 / 页面预热期）保持旧
+    /// 的整块可点行为。
+    public override func hitTest(_ point: NSPoint) -> NSView? {
+        let local = convert(point, from: superview)
+        guard bounds.contains(local) else { return nil }
+        guard let engine, engine.hasPixelHitMask else { return self }  // 未接线/无网格 → 旧行为
+        return engine.isModelPixel(x: Double(local.x / bounds.width),
+                                   yFromTop: Double(1 - local.y / bounds.height)) ? self : nil
+    }
 
     public override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
@@ -129,7 +146,24 @@ public final class MatePetInteractionNSView: NSView {
         pendingSingleClick?.cancel()
         onInteraction?()
         engine?.audioUnlock()
-        engine?.dragBegan()
+        // 命中检测先行：只有射线打到模型本体才进入拖拽姿态（dragBegan 的
+        // 抬臂姿势在未命中点击下就是「触发交互」的误触源）。面板移动不受
+        // 此门控——mouseDragged 的 setFrameOrigin 走自己的通路。
+        mouseDownOnModel = false
+        mouseDownRegion = nil
+        let point = convert(event.locationInWindow, from: nil)
+        let w = max(1, bounds.width)
+        let h = max(1, bounds.height)
+        let ndcX = Double(point.x / w) * 2 - 1
+        let ndcY = (1 - Double(point.y / h)) * 2 - 1
+        let aspect = Double(w / h)
+        guard let engine else { return }
+        engine.hitTest(ndcX: ndcX, ndcY: ndcY, aspect: aspect) { [weak self] hit, region in
+            guard let self else { return }
+            self.mouseDownOnModel = hit
+            self.mouseDownRegion = hit ? region : nil
+            if hit { self.engine?.dragBegan() }
+        }
     }
 
     public override func mouseDragged(with event: NSEvent) {
@@ -138,6 +172,9 @@ public final class MatePetInteractionNSView: NSView {
         let dx = now.x - mouseDownPoint.x
         let dy = now.y - mouseDownPoint.y
         panel.setFrameOrigin(NSPoint(x: dragOrigin.x + dx, y: dragOrigin.y + dy))
+        // 面板移动不受命中门控（拖空白角落也能搬宠物）；喂给页面的
+        // 拖拽姿态/摆尾弹簧才门控。
+        guard mouseDownOnModel else { return }
 
         // Velocity in points/second, using NSEvent's monotonic timestamp.
         let dt = event.timestamp - lastDragSampleTime
@@ -166,17 +203,22 @@ public final class MatePetInteractionNSView: NSView {
                           NSEvent.mouseLocation.y - mouseDownPoint.y)
         clampPanelOnScreen()
 
+        let downOnModel = mouseDownOnModel
+        let downRegion = mouseDownRegion
+        mouseDownOnModel = false
+        mouseDownRegion = nil
         if moved >= 6 {
-            engine?.dragEnded(vx: velocity.x, vy: velocity.y)
+            if downOnModel { engine?.dragEnded(vx: velocity.x, vy: velocity.y) }
             return
         }
 
         // Tap: drop the drag hold first so the poke pose is not competing
         // with the drag pose, then dispatch the host's click semantics.
-        engine?.dragEnded(vx: 0, vy: 0)
+        if downOnModel { engine?.dragEnded(vx: 0, vy: 0) }
 
-        let point = convert(event.locationInWindow, from: nil)
-        let region: MatePetHitRegion = point.y > bounds.height * 0.52 ? .head : .body
+        // 命中态在 mouseDown 的 hitTest 里判定并存下（down 与 up 同点位）；
+        // 未命中模型的抬起：无 poke/无 onTap/无拖拽收尾——纯面板移动。
+        guard downOnModel, let region = downRegion else { return }
         let now = event.timestamp
         if region == .head && now - lastPokeTime < 1.6 {
             headPokeCount += 1

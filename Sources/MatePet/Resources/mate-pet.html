@@ -150,7 +150,7 @@ window.addEventListener('unhandledrejection', (event) => {
 <script type="module">
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
-import { VRMLoaderPlugin, VRMUtils } from './vendor/three-vrm.module.js';
+import { VRMLoaderPlugin, VRMUtils, VRMSpringBoneCollider, VRMSpringBoneColliderShapeCapsule } from './vendor/three-vrm.module.js';
 import { VRMAnimationLoaderPlugin, createVRMAnimationClip } from './vendor/three-vrm-animation.module.js';
 
 // ---------------------------------------------------------------------------
@@ -175,6 +175,13 @@ const bridge = {
     console.error('[MatePet]', error);
   },
 };
+
+  // 袖筒权重重绑（修 Blender 导出的绑皮错误）：LongSleeve 的袖筒顶点大量
+  // 权重错挂在 Hand/WristAccess/Sleeve 骨上（T-pose 恰好重合看不出问题），
+  // 手臂垂下/摆动时肩部袖布跟着手平移 → 肩部脱开穿帮、布料横飘。按顶点到
+  // 「肩→肘→腕」折线的参数 t 把 t<0.85 的错挂权重转移给对应的上臂/前臂骨，
+  // 腕口附近（t≥0.85）保留手骨权重（荷叶袖口跟手）。
+
 
 
 // ---------------------------------------------------------------------------
@@ -406,26 +413,30 @@ const renderer = new THREE.WebGLRenderer({
 renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
 renderer.setSize(window.innerWidth, window.innerHeight, false);
 renderer.outputColorSpace = THREE.SRGBColorSpace;
-renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 1.02;
+// 对齐 Blender EEVEE 的 Standard 视图变换：不做电影级 tone mapping——ACES
+// 会把亮部压灰、降饱和，白婚纱叠在明亮壁纸上显出「灰白发雾」。NoToneMapping
+// 下白布纯白、粉裙饱和，与 Blender 预览一致。
+renderer.toneMapping = THREE.NoToneMapping;
+renderer.toneMappingExposure = 0.97;
 renderer.setClearColor(0x000000, 0);
 
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(30, window.innerWidth / Math.max(1, window.innerHeight), 0.05, 40);
 camera.position.set(0, 0.85, 3.6);
 
-scene.add(new THREE.AmbientLight(0xffffff, 0.42));
-scene.add(new THREE.HemisphereLight(0xffffff, 0x7b8aa0, 1.15));
+scene.add(new THREE.AmbientLight(0xffffff, 0.38));
+// 地面色提亮（原 0x7b8aa0 偏灰蓝，会把下摆暗部压脏），接近 Blender 的均匀暗部。
+scene.add(new THREE.HemisphereLight(0xffffff, 0xcdd6e0, 1.0));
 
-const keyLight = new THREE.DirectionalLight(0xfff5ec, 2.0);
+const keyLight = new THREE.DirectionalLight(0xfff5ec, 1.55);
 keyLight.position.set(1.6, 2.4, 2.2);
 scene.add(keyLight);
 
-const fillLight = new THREE.DirectionalLight(0xdfeaff, 0.65);
+const fillLight = new THREE.DirectionalLight(0xdfeaff, 0.5);
 fillLight.position.set(-2.2, 1.2, 1.4);
 scene.add(fillLight);
 
-const rimLight = new THREE.DirectionalLight(0xffd7e4, 1.35);
+const rimLight = new THREE.DirectionalLight(0xffd7e4, 1.2);
 rimLight.position.set(-0.6, 1.8, -2.4);
 scene.add(rimLight);
 
@@ -476,10 +487,17 @@ class PetRig {
   constructor(vrm) {
     this.vrm = vrm;
     this.root = avatarRoot;
+    // 转圈调试：rad/s，0 = 关。由 --spin 启动参数或 setSpin 命令驱动。
+    this.spinSpeed = 0;
     this.bones = {};
     this.raw = {};
     this.base = {};
     this.offset = {};
+    // 模型左右手性：Zome 是 VRM0（左臂在 -X），而下面的 baseOffset/state
+    // 姿态常量是按「左臂在 +X」的约定调的——同样的垂臂角在 -X 臂上会把
+    // 手臂甩向天。检测一次，applyPoseToBones 统一做 (x, -y, -z) 镜像换算。
+    const mirrorProbe = vrm.humanoid.getRawBoneNode('leftUpperArm');
+    this.poseMirror = !!(mirrorProbe && (mirrorProbe.position.x || 0) < 0);
     this.baseOffset = {
       leftShoulder: [0, 0, -0.035],
       rightShoulder: [0, 0, 0.035],
@@ -578,7 +596,103 @@ class PetRig {
     this.chibi = 0;
     this.chibiTarget = 0;
     this.lastChibiFit = -1;
+    this.springResetPending = false;
+    // Zome 烘焙的弹簧 gravityPower=0——只有**垂直垂坠链**需要重力：行走时
+    // 腿部碰撞胶囊扫过裙摆把关节顶上去后没有力拉回 → 裙布永久外翻；头发同理。
+    // 其余组保持设计的零重力：
+    // - Sleeve：绕手腕的环（新模型 4 骨 ring）——重力会把袖口环拽下垂，
+    //   整条筒袖被拉变形外扩（「袖子不正常」的真因）；
+    // - Access/MiniAccess：花饰/缎带/漂浮护符——零重力是设计。
+    if (vrm.springBoneManager) {
+      vrm.springBoneManager.joints.forEach((joint) => {
+        if (joint.settings && joint.settings.gravityDir) {
+          const boneName = (joint.bone && joint.bone.name) || '';
+          joint.settings.gravityPower = /^(Hair|Skirt)/.test(boneName) ? 1 : 0;
+        }
+      });
+    }
+    // Wing 骨（羽翼）：挂在 Spine 上、非弹簧非动画=刚性保持 T-pose 的水平
+    // 展开——手臂垂下后羽翼读作「外翻的袖子」。运行时向下折叠 ~60°，
+    // 像披风一样垂在背后（模型 authored 羽翼本就略下垂 26°，折叠后贴背）。
+    this.wingBones = [];
+    ['Wing_A1_l', 'Wing_A2_l', 'Wing_A3_l', 'Wing_A1_r', 'Wing_A2_r', 'Wing_A3_r'].forEach((nm) => {
+      const b = vrm.humanoid.getRawBoneNode(nm) || vrm.scene.getObjectByName(nm);
+      if (b) this.wingBones.push({ bone: b, base: b.quaternion.clone() });
+    });
+    // 发根骨捕获（Hair 弹簧骨中父不是 Hair 的=链根）：chibi 头骨 ×2.7 会把
+    // 头发链长也 ×2.7 → 小身子上头发拖地。applyChibi 里反向缩放发根，
+    // 让头发回到 chibi 身体比例。
+    this.hairRootBones = [];
+    // Wing 骨在模型的 Skirt_Wing 弹簧组里——弹簧模拟每帧覆盖写入会顶掉
+    // 羽翼折叠。把它们从弹簧管理器摘除（原本就是零重力刚性组，摘除无副作用），
+    // 让 applyWingFold 完全接管。
+    if (vrm.springBoneManager) {
+      vrm.springBoneManager.joints.forEach((joint) => {
+        const bn = (joint.bone && joint.bone.name) || '';
+        if (bn.indexOf('Hair') === 0 && (joint.bone.parent || '').name
+            ? (joint.bone.parent.name || '').indexOf('Hair') !== 0 : false) {
+          this.hairRootBones.push(joint.bone);
+        }
+      });
+      if (this.hairRootBones.length === 0) {
+        // 兜底：按节点名找（某些导出器弹簧骨父链不带 Hair 前缀时）
+        ['HairBack_A1', 'HairBangs_A1', 'HairSide_A1_l', 'HairSide_A1_r', 'HairTactile_A1'].forEach((nm) => {
+          const b = v.humanoid.getRawBoneNode(nm) || v.scene.getObjectByName(nm);
+          if (b && this.hairRootBones.indexOf(b) < 0) this.hairRootBones.push(b);
+        });
+      }
+    }
+    // Wing 骨在模型的 Skirt_Wing 弹簧组里——弹簧模拟每帧覆盖写入会顶掉
+    // 羽翼折叠。把它们从弹簧管理器摘除（原本就是零重力刚性组，摘除无副作用），
+    // 让 applyWingFold 完全接管。
+    if (vrm.springBoneManager) {
+      const wingJoints = [];
+      vrm.springBoneManager.joints.forEach((joint) => {
+        const bn = (joint.bone && joint.bone.name) || '';
+        if (bn.indexOf('Wing') === 0) wingJoints.push(joint);
+      });
+      wingJoints.forEach((joint) => vrm.springBoneManager.deleteJoint(joint));
+    }
+    // 弹簧基准参数捕获：stiffness 是**世界单位**力——chibi 根缩放 ×0.32 后
+    // 相对骨长变强 3 倍，裙环骨（水平轴）会把荷叶边持续推平成圆饼、
+    // hitRadius 同理相对变大。applyChibi 按同一系数缩放。
+    this.springSettings = [];
+    if (vrm.springBoneManager) {
+      vrm.springBoneManager.joints.forEach((joint) => {
+        if (joint.settings && joint.bone) {
+          joint.settings.__matePetBaseStiffness = joint.settings.stiffness;
+          joint.settings.__matePetBaseHitRadius = joint.settings.hitRadius;
+          // 基准重力（织物组=1，饰品组保持设计零重力）：重力是加速度不随
+          // 模型缩放，chibi 下骨长 ×0.32 不缩重力则相对骨长强 3 倍 →
+          // 头发/裙摆被拉成垂直直幕（蓬松曲线消失）。applyChibi 逐骨缩放。
+          const bn = (joint.bone && joint.bone.name) || '';
+          joint.settings.__matePetBaseGravity = /^(Hair|Skirt)/.test(bn) ? 1 : 0;
+          this.springSettings.push({ settings: joint.settings, bone: joint.bone });
+        }
+      });
+    }
+    // chibi 裙弹簧冻结状态（见 applyChibi 的 freezeSkirtSprings）。
+    this.skirtFrozen = false;
+    this.frozenSkirtJoints = [];
+    // 碰撞体基准半径捕获（见 applyChibi 的 colliderScale）。
+    this.colliderShapes = [];
+    if (vrm.springBoneManager) {
+      vrm.springBoneManager.joints.forEach((joint) => {
+        (joint.colliderGroups || []).forEach((entry) => {
+          if (entry.shape && entry.shape.radius != null && entry.collider) {
+            entry.shape.__matePetBaseRadius = entry.shape.radius;
+            this.colliderShapes.push({ shape: entry.shape, collider: entry.collider });
+          }
+        });
+      });
+    }
     this.groundOffset = 0;
+    // Bind-pose silhouette (captured once in measureGround at chibi = 0):
+    // head joint rest height + model top + width. NaN until captured —
+    // fitCamera falls back to the legacy fixed stage until then.
+    this.bindHeadRestY = NaN;
+    this.bindHeadTopY = NaN;
+    this.bindWidth = NaN;
 
     this.walkDir = 0;
     this.lastStepIndex = -1;
@@ -630,12 +744,36 @@ class PetRig {
   applyPoseToBones() {
     const q = new THREE.Quaternion();
     const euler = new THREE.Euler();
+    const mirror = this.poseMirror;
     for (const name of Object.keys(this.bones)) {
       const bone = this.bones[name];
       const offset = this.offset[name];
-      euler.copy(offset);
+      if (mirror) {
+        // VRM0（左臂 -X）镜像：绕 Y/Z 的分量反号，绕 X（拧转）保持。
+        euler.set(offset.x, -offset.y, -offset.z, 'XYZ');
+      } else {
+        euler.copy(offset);
+      }
       q.setFromEuler(euler);
       bone.quaternion.copy(this.base[name]).multiply(q);
+    }
+  }
+
+  // ---- 羽翼折叠 -----------------------------------------------------------
+
+  applyWingFold() {
+    if (!this.wingBones.length) return;
+    const q = new THREE.Quaternion();
+    const e = new THREE.Euler();
+    this.wingFold = damp(this.wingFold === undefined ? 0 : this.wingFold, 1, 5, 1 / 60);
+    for (const w of this.wingBones) {
+      const side = w.bone.name.endsWith('_l') ? 1 : -1;
+      e.set(0, 0, side * 1.6 * this.wingFold, 'XYZ');
+      q.setFromEuler(e);
+      w.bone.quaternion.copy(w.base).multiply(q);
+      // glTF 节点 matrixAutoUpdate=false：写 quaternion 后必须手动
+      // 重compose .matrix，否则 matrixWorld 永远停在加载时的值。
+      w.bone.updateMatrix();
     }
   }
 
@@ -1025,10 +1163,12 @@ class PetRig {
         this.modeUntil = now + 1500;
         break;
       case 'wave':
+        // 改用 VRMA clip（mixer 直接驱动 raw 骨）——程序姿势的 normalized
+        // 传导在袖面 LowerArm 段上不生效（探针实证），VRMA 路径已验证跟随。
         this.stopClip();
-        this.mode = 'wave';
+        this.playClip('wave', true);
         this.modeStart = now;
-        this.modeUntil = now + 1800;
+        this.modeUntil = now + 1830;
         break;
       case 'chibiOn':
         this.setChibi(true);
@@ -1136,8 +1276,12 @@ class PetRig {
     if (this.mode === 'wave') {
       const p = clamp(elapsed / total, 0, 1);
       const wave = Math.sin(p * Math.PI * 6) * 0.22;
-      this.addRot('rightUpperArm', -0.35, 0.3, 1.75);
-      this.addRot('rightLowerArm', 0, 0.1, -0.95 + wave);
+      // 幅度约束：upperArm >~1.2 rad 的上举会让袖筒 46% 的 U/L 混合带顶点
+      // 在 LBS 下塌陷于肘部（袖筒被骨架两段拉扯）。0.75 rad（≈43°）在蒙皮
+      // 可承受范围内，挥手观感保留；hand 同向跟随避免袖口脱节。
+      this.addRot('rightUpperArm', -0.2, 0.15, 0.75);
+      this.addRot('rightLowerArm', 0, 0.08, -0.6 + wave);
+      this.addRot('rightHand', 0, 0.08, -0.6 + wave);
       this.addRot('head', -0.03, 0.08, 0.08);
       this.setExpr(this.expr.happy, 0.7);
       return true;
@@ -1186,12 +1330,48 @@ class PetRig {
     if (this.raw.head) {
       const headScale = 1 + 1.7 * this.chibi;
       this.raw.head.scale.setScalar(headScale);
+      // 发根反向缩放抵消头部放大：头发链长 = 根 × 头 × hairLocal，
+      // hairLocal = 1/headScale 时头发与 chibi 身体等比（不再拖地）。
+      // 逐骨 getWorldScale 的 stiffness/hitRadius 补偿会自动跟随 ✓。
+      if (this.hairRootBones.length) {
+        const hairLocal = 1 / headScale;
+        for (const b of this.hairRootBones) {
+          b.scale.setScalar(hairLocal);
+          b.updateMatrix();
+        }
+      }
     }
-    // Upper legs shrink to 0.6 like ChibiToggle.cs. Scaling them up (the old
-    // 2.0) stretched the legs out of the skirt and left the sleeves reading as
-    // detached from the hands.
-    if (this.raw.leftUpperLeg) this.raw.leftUpperLeg.scale.setScalar(1 - 0.4 * this.chibi);
-    if (this.raw.rightUpperLeg) this.raw.rightUpperLeg.scale.setScalar(1 - 0.4 * this.chibi);
+    // 腿骨不再 ×0.6：腿缩放会把大腿碰撞胶囊压向髋关节（裙根区域），上层
+    // 裙骨被胶囊顶住外扩 = 裙子撑成伞。腿随根缩放（×0.32）即自然 chibi 比例，
+    // 碰撞胶囊停在 authored 位置，裙摆自然垂搭在腿上。
+
+    // 世界单位参数按**各骨的实际世界缩放**补偿（getWorldScale 含根缩放 +
+    // 头 ×2.7 / 腿 ×0.6 / 手臂 ×1.0 的完整链路——统一系数会把袖环弹簧削弱
+    // 40%，手臂一动布料揉皱）：碰撞半径 + 刚度 + 命中半径。
+    const wsv = new THREE.Vector3();
+    for (const shape of this.colliderShapes) {
+      shape.collider.getWorldScale(wsv);
+      shape.shape.radius = shape.shape.__matePetBaseRadius * wsv.x;
+    }
+    for (const entry of this.springSettings) {
+      entry.bone.getWorldScale(wsv);
+      entry.settings.stiffness = entry.settings.__matePetBaseStiffness * wsv.x;
+      entry.settings.hitRadius = entry.settings.__matePetBaseHitRadius * wsv.x;
+      entry.settings.gravityPower = entry.settings.__matePetBaseGravity * wsv.x;
+    }
+
+    // 形变进行中每帧冻结弹簧（reset 把关节相对骨骼归位）：阻尼缩放每帧
+    // 都在给 verlet 尾迹注入速度，裙摆/头发链会被甩上天；落定后再复位一次，
+    // 弹簧从新尺度的静止状态干净起跑（three-vrm reset 的设计用途就是
+    // "teleport without a frame of flung hair"）。
+    const morphing = Math.abs(this.chibi - this.chibiTarget) > 0.01;
+    if (morphing) {
+      if (this.vrm.springBoneManager) this.vrm.springBoneManager.reset();
+      this.springResetPending = true;
+    } else if (this.springResetPending) {
+      this.springResetPending = false;
+      if (this.vrm.springBoneManager) this.vrm.springBoneManager.reset();
+    }
 
     if (Math.abs(this.chibi - this.lastChibiFit) > 0.015) {
       this.lastChibiFit = this.chibi;
@@ -1212,25 +1392,49 @@ class PetRig {
     if (Number.isFinite(box.max.y)) {
       this.measuredHeight = Math.max(0.25, box.max.y - box.min.y);
       this.measuredWidth = Math.max(0.2, box.max.x - box.min.x);
+      // Bind-pose silhouette capture (chibi = 0, root pinned at y = 0):
+      // the head joint's rest height and the whole-model top. fitCamera
+      // derives the chibi head top analytically from these — Box3 cannot
+      // see the head bone's ×(1 + 1.7·chibi) scaling.
+      if (this.chibi < 0.01 && !Number.isFinite(this.bindHeadRestY) && this.raw.head) {
+        const hy = this.raw.head.getWorldPosition(new THREE.Vector3()).y;
+        if (Number.isFinite(hy)) {
+          this.bindHeadRestY = hy;
+          this.bindHeadTopY = box.max.y;
+          this.bindWidth = this.measuredWidth;
+        }
+      }
     }
     this.root.position.y = savedY;
   }
 
   fitCamera(chibiMix = 0) {
-    // Fixed stage framing with a Chibi-aware dolly. Skinned bboxes report the
-    // bind pose (bone scaling is invisible to Box3), so measure nothing: the
-    // chibi silhouette is ~0.7m tall at root ×0.32, and blending the stage by
-    // 0.30 keeps the pet filling the panel in both modes without clipping.
-    const stage = 1 - 0.30 * chibiMix;
-    const height = 1.55 * stage;
-    const width = 1.35 * stage;
+    // Fit the CURRENT analytic silhouette — mirrors the native engine's
+    // refitCamera. The old fixed stage (1.55 × (1 − 0.30·chibi)) framed a
+    // 1.085m stage around a ~0.55m chibi silhouette: ~45% of the viewport
+    // above the head was clear pixels, and the speech bubble parked on that
+    // void — "bubble nowhere near the pet". Box3 sees the root scale but
+    // not the head bone's ×(1 + 1.7·chibi), so the chibi head top is
+    // derived from the bind numbers captured in measureGround.
+    const scale = 1 - 0.68 * chibiMix;
+    const headScale = 1 + 1.7 * chibiMix;
+    let height = 1.55;
+    let width = 1.35;
+    if (Number.isFinite(this.bindHeadRestY) && Number.isFinite(this.bindHeadTopY)) {
+      const headLen = Math.max(0.04, this.bindHeadTopY - this.bindHeadRestY);
+      // Head joint rides the root scale; the head-top offset above it
+      // scales with BOTH the root and the head bone's own enlargement.
+      const headTop = scale * (this.bindHeadRestY + headScale * headLen);
+      height = Math.max(0.25, Math.max(scale * this.bindHeadTopY, headTop));
+      width = Math.max(0.24, (Number.isFinite(this.bindWidth) ? this.bindWidth : 1.35) * scale);
+    }
     const vFov = camera.fov * DEG;
     const hFov = 2 * Math.atan(Math.tan(vFov / 2) * camera.aspect);
     const distanceV = (height * 0.5) / Math.tan(vFov / 2);
     const distanceH = (width * 0.5) / Math.tan(hFov / 2);
     const distance = Math.max(distanceV, distanceH) * 1.22;
-    // Chibi keeps a little floor margin: its baked clips dip the hips, and the
-    // fixed stage must not push the feet through the bottom edge.
+    // Chibi keeps a little floor margin: its baked clips dip the hips — the
+    // fitted stage must not push the feet through the bottom edge.
     const lookY = height * (0.50 - 0.03 * chibiMix);
     this.cameraGoal.set(0, lookY + height * 0.02, distance);
     this.cameraLook.set(0, lookY, 0);
@@ -1286,6 +1490,7 @@ class PetRig {
       this.applyPoseToBones();
     }
     this.mixer.update(dt);
+    this.applyWingFold();
 
     if (this.clipPlaying && this.state === 'idle' && !this.mode
         && !this.dragActive && this.walkDir === 0
@@ -1300,11 +1505,18 @@ class PetRig {
 
     // Root motion: ground offset + jump. The drag lean is applied to the hips
     // and spine above; the root itself stays upright so the contact shadow
-    // does not stretch with the body.
-    this.root.position.y = this.groundOffset + this.jump + this.modeY;
+    // does not stretch with the body. The jump scales with the model: a
+    // world-unit 0.095m hop on a ~0.55m chibi body reads as a huge bounce
+    // AND clips the fitted stage at the apex (every bone motion shrinks with
+    // chibi — the root offset must shrink with it). modeY stays in world
+    // units: hide/appear must carry the whole pet out of the window.
+    const jumpY = this.jump * (1 - 0.68 * this.chibi);
+    this.root.position.y = this.groundOffset + jumpY + this.modeY;
+    // 转圈调试：绕自身竖轴匀速旋转（观察 360° 贴图/物理用）。
+    if (this.spinSpeed) this.root.rotation.y += this.spinSpeed * dt;
 
     // Shadow reacts to height: farther from the ground = smaller and softer.
-    const lift = clamp(this.jump / 0.10, 0, 1);
+    const lift = clamp(jumpY / 0.10, 0, 1);
     shadow.scale.setScalar(1 - lift * 0.25);
     shadow.material.opacity = 0.95 - lift * 0.35;
 
@@ -1318,6 +1530,12 @@ class PetRig {
     camera.lookAt(this.cameraLook);
 
     this.commitExpressions(dt);
+    // 转圈观察模式下冻结弹簧物理：持续旋转的离心力会把头发/裙摆甩散穿过
+    // 翅膀和衣服——spin 是贴图/几何观察工具，每帧 reset 让 Hair/Skirt 静止
+    // 在 rest 位（骨骼动画仍正常驱动），观察最干净。
+    if (this.spinSpeed && this.vrm.springBoneManager) {
+      this.vrm.springBoneManager.reset();
+    }
     this.vrm.update(dt);
 
     if (this.mode && now >= this.modeUntil) this.endMode();
@@ -1328,16 +1546,105 @@ class PetRig {
   async loadBakedClips(vrm, gltfLoader) {
     await Promise.all(BAKED_CLIP_NAMES.map(async (name) => {
       try {
-        const gltf = await gltfLoader.loadAsync('./Animations/' + name + '.vrma');
+        let gltf;
+        try {
+          gltf = await gltfLoader.loadAsync('./Animations/' + name + '.vrma');
+        } catch (loadErr) {
+          if (name === 'wave') window.__waveClipError = 'load: ' + String(loadErr && loadErr.message || loadErr);
+          throw loadErr;
+        }
         const animation = gltf.userData.vrmAnimations && gltf.userData.vrmAnimations[0];
+        if (name === 'wave') {
+          window.__waveClipDebug = {
+            hasGltf: !!gltf,
+            hasAnim: !!animation,
+            trackCount: animation && animation.humanoidTracks && animation.humanoidTracks.rotation
+              ? Array.from(animation.humanoidTracks.rotation.keys()).length : 0,
+            hasRightUpperArm: !!(animation && animation.humanoidTracks && animation.humanoidTracks.rotation.get('rightUpperArm')),
+          };
+        }
         if (!animation) return;
+        if (name === 'idle_01' && animation.humanoidTracks && animation.humanoidTracks.rotation) {
+          const rawArm = animation.humanoidTracks.rotation.get('leftUpperArm');
+          window.__diagIdleRaw = rawArm
+            ? 'q0=' + [rawArm.values[0], rawArm.values[1], rawArm.values[2], rawArm.values[3]].map(function (x) { return +x.toFixed(3); }).join(',')
+              + ' n=' + rawArm.values.length / 4
+            : 'no arm entry';
+        }
+        if (name === 'walk_right' && animation.humanoidTracks && animation.humanoidTracks.rotation) {
+          const rawHips = animation.humanoidTracks.rotation.get('hips');
+          window.__diagWalkRaw = rawHips
+            ? 'raw q0=' + [rawHips.values[0], rawHips.values[1], rawHips.values[2], rawHips.values[3]].map(function (v) { return +v.toFixed(3); }).join(',')
+              + ' n=' + rawHips.values.length / 4 + ' t0=' + rawHips.times[0]
+            : 'no hips rotation entry';
+        }
         this.bakedClips[name] = createVRMAnimationClip(animation, vrm);
+        // 眼骨轨道摘除：Unity 转换器把眼球动画烘进了 VRMA（53 骨全量含
+        // LeftEye/RightEye）——而眼白/瞳孔是画在脸部贴图上的固定区域，眼骨
+        // 一转画好的眼睛整块错位（单眼白屏+睫毛条纹错到鼻侧）。眼球的
+        // 转动应由 blendshape（Blink/表情）与 look-at 驱动，不跟随烘焙剪辑。
+        const eyeTrackRe = /Normalized_?(LeftEye|RightEye)\./;
+        this.bakedClips[name].tracks = this.bakedClips[name].tracks.filter(function (t) {
+          return !eyeTrackRe.test(t.name);
+        });
+        if (name === 'idle_01') {
+          // 诊断：剪辑里混入了哪些弹簧骨轨道（Unity 烘焙全量骨骼的污染源取证）
+          const springNames = new Set();
+          if (vrm.springBoneManager) {
+            vrm.springBoneManager.joints.forEach(function (j) {
+              if (j.bone && j.bone.name) springNames.add(j.bone.name);
+            });
+          }
+          const found = {};
+          this.bakedClips[name].tracks.forEach(function (t) {
+            const bone = t.name.split('.')[0].replace(/^Normalized_/, '');
+            if (springNames.has(bone)) found[bone] = (found[bone] || 0) + 1;
+          });
+          const groups = {};
+          Object.keys(found).forEach(function (b) {
+            const g = b.replace(/[0-9].*$/, '').replace(/_[lr]$/, '');
+            groups[g] = (groups[g] || 0) + found[b];
+          });
+          window.__diagSpringTracks = Object.keys(found).length + ' spring-bone tracks in idle_01, by group: '
+            + JSON.stringify(groups) + ' sample: ' + Object.keys(found).slice(0, 8).join(',');
+        }
+        // walk 剪辑的 hips 旋转烘焙了「转向行走方向」的巨大偏航（左 -104°/
+        // 右 +76°，Unity 转换器产物）——桌宠是定点行走 + 主机移动面板，身体
+        // 必须始终面向镜头：压平 hips 旋转轨道（保留位移起伏与腿臂摆动），
+        // 否则行走时模型转成 3/4 背面，裙摆看着像翻过来。
+        if (name.indexOf('walk_') === 0) {
+          // hips 旋转压平（VRMA 里烘焙了 180° 转体）+ 位移 x/z 压平（防前后漂移，
+          // 保留 y 起伏）；腿臂摆动轨道不受影响。
+          this.bakedClips[name].tracks.forEach(function (t) {
+            if (t.name === 'Normalized_Hips.quaternion') {
+              const flat = new Float32Array(t.values.length);
+              for (let i = 0; i < flat.length; i += 4) { flat[i + 3] = 1; }
+              t.values = flat;
+            } else if (t.name === 'Normalized_Hips.position') {
+              const v = t.values;
+              for (let i = 0; i < v.length; i += 3) { v[i] = 0; v[i + 2] = 0; }
+            }
+          });
+        }
       } catch (error) {
         console.warn('[MatePet] VRMA load failed:', name, error);
       }
     }));
     this.clipsReady = true;
     bridge.log('baked clips ready: ' + Object.keys(this.bakedClips).length);
+    // 弹簧静止状态重播种：VRM 弹簧的力基准（initialLocalMatrix/静止朝向）
+    // 是加载时 T-pose 捕获的——袖布/羽翼链的静止目标因此近水平，满刚度下
+    // 布料被钉在水平外翻位（重力、碰撞体调整都救不回来）。等烘焙剪辑把
+    // 姿势摆成自然垂放后，在当前姿势重新捕获静止状态（setInitState 是
+    // three-vrm 提供的「从姿势状态初始化弹簧」入口），袖布/羽翼从此以
+    // 自然垂放为基准、摆动跟随手臂。
+    setTimeout(function () {
+      try {
+        if (vrm.springBoneManager) vrm.springBoneManager.setInitState();
+      } catch (error) {
+        bridge.error(error);
+      }
+    }, 1500);
     if (this.state === 'idle' && !this.mode && !this.dragActive && this.walkDir === 0) {
       this.playStateClip();
     }
@@ -1487,6 +1794,43 @@ function captureCanvas() {
   }
 }
 
+// 模型轮廓命中网格：把渲染 canvas 低采样成 alpha 网格回传原生层，交互层
+// 据此把头像矩形里的透明像素点击穿透给下层 App（修「面板盖住的按钮点不
+// 到」）。地影先隐藏再采样——影子不该算可点区域。返回 {cols, rows, bits}。
+function computeHitMask() {
+  try {
+    if (!renderer || !canvas || !scene || !camera) return null;
+    const cols = 36;
+    const rows = Math.max(4, Math.round(cols * canvas.clientHeight / Math.max(1, canvas.clientWidth)));
+    const c = window.__hitMaskCanvas || (window.__hitMaskCanvas = document.createElement('canvas'));
+    if (c.width !== cols || c.height !== rows) { c.width = cols; c.height = rows; }
+    const ctx = c.getContext('2d', { willReadFrequently: true });
+    const wasShadow = shadow.visible;
+    shadow.visible = false;
+    renderer.render(scene, camera);
+    ctx.clearRect(0, 0, cols, rows);
+    ctx.drawImage(canvas, 0, 0, cols, rows);
+    shadow.visible = wasShadow;
+    const data = ctx.getImageData(0, 0, cols, rows).data;
+    let bits = '';
+    for (let i = 3; i < data.length; i += 4) bits += data[i] > 16 ? '1' : '0';
+    bridge.post('hitMask', { cols, rows, bits });
+    return { cols, rows, bits };
+  } catch (error) {
+    bridge.error(error);
+    return null;
+  }
+}
+
+function maskAscii(mask) {
+  if (!mask) return 'none';
+  const lines = [];
+  for (let r = 0; r < mask.rows; r++) {
+    lines.push(mask.bits.substr(r * mask.cols, mask.cols).replace(/1/g, '#').replace(/0/g, '.'));
+  }
+  return lines.join('\n');
+}
+
 function finishLoading() {
   const veil = document.getElementById('veil');
   if (veil) {
@@ -1494,15 +1838,326 @@ function finishLoading() {
     setTimeout(() => veil.remove(), 700);
   }
   bridge.post('modelReady');
+  // 首份轮廓网格尽快回传（渲染循环的 800ms 节流随后接管）。
+  setTimeout(computeHitMask, 400);
+  window.__matePetDumpDiag = function () {
+    try {
+      const v = rig.vrm;
+      const h = v.humanoid;
+      const rawHand = h.getRawBoneNode('leftHand');
+      const rawArm = h.getRawBoneNode('leftUpperArm');
+      const normArm = h.getNormalizedBoneNode('leftUpperArm');
+      const normHips = h.getNormalizedBoneNode('hips');
+      const skirt = [];
+      ['Skirt_A1', 'Skirt_B1_l', 'Skirt_C1_l', 'Skirt_D1_l', 'Skirt_B1_r'].forEach(function (nm) {
+        const b = v.scene.getObjectByName(nm);
+        if (b) skirt.push(nm + '=' + b.getWorldPosition(new THREE.Vector3()).toArray().map(function (x) { return +x.toFixed(3); }).join(','));
+      });
+      const dump = {
+        clip: rig.currentClip + (rig.clipPlaying ? ' (playing)' : ' (proc)'),
+        hair: (function () {
+          const b = v.scene.getObjectByName('HairBack_A1');
+          const head = v.humanoid.getRawBoneNode('head');
+          return 'roots=' + (rig.hairRootBones ? rig.hairRootBones.length : -1)
+            + ' A1scale=' + (b ? b.scale.x.toFixed(3) : 'none')
+            + ' headScale=' + (head ? head.scale.x.toFixed(3) : 'none')
+            + ' A1world=' + (b ? b.getWorldPosition(new THREE.Vector3()).toArray().map(function (x) { return +x.toFixed(3); }).join(',') : 'none')
+            + ' chibi=' + rig.chibi.toFixed(2);
+        })(),
+        wing: (function () {
+          const w = rig.wingBones && rig.wingBones[0];
+          if (w) {
+            const chain = [];
+            let p = w.bone;
+            while (p) { chain.push(p.name || p.type); p = p.parent; }
+            w.parentChain = chain.join(' <- ');
+          }
+          let skinned = null;
+          v.scene.traverse(function (o) {
+            if (o.isSkinnedMesh && o.name.indexOf('Wing') >= 0 && !skinned) skinned = o;
+          });
+          const skBone = skinned && skinned.skeleton ? skinned.skeleton.getBoneByName('Wing_A1_l') : null;
+          return 'chain=' + (w ? w.parentChain : 'none')
+            + ' n=' + (rig.wingBones ? rig.wingBones.length : 0)
+            + ' foundQ=' + (w ? w.bone.quaternion.toArray().map(function (x) { return +x.toFixed(3); }).join(',') : 'none')
+            + ' uuidSame=' + (w && skBone ? (w.bone.uuid === skBone.uuid) : 'n/a')
+            + ' skinnedQ=' + (skBone ? skBone.quaternion.toArray().map(function (x) { return +x.toFixed(3); }).join(',') : 'none')
+            + ' skinnedWorld=' + (skBone ? skBone.getWorldPosition(new THREE.Vector3()).toArray().map(function (x) { return +x.toFixed(3); }).join(',') : 'none');
+        })(),
+        hipsWorldQ: normHips ? normHips.getWorldQuaternion(new THREE.Quaternion()).toArray().map(function (x) { return +x.toFixed(3); }).join(',') : null,
+        handWorld: rawHand ? rawHand.getWorldPosition(new THREE.Vector3()).toArray().map(function (x) { return +x.toFixed(3); }).join(',') : null,
+        shoulderWorld: rawArm ? rawArm.getWorldPosition(new THREE.Vector3()).toArray().map(function (x) { return +x.toFixed(3); }).join(',') : null,
+        normArmQ: normArm ? normArm.quaternion.toArray().map(function (x) { return +x.toFixed(3); }).join(',') : null,
+        idleArmRaw: (function () {
+          const q = window.__diagIdleRaw;
+          return q || 'pending';
+        })(),
+        skirt: skirt,
+        skirtFrontDrape: (function () {
+          const out = [];
+          ['Skirt_A1', 'Skirt_A2', 'Skirt_A3', 'Skirt_A4'].forEach(function (nm) {
+            const b = v.scene.getObjectByName(nm);
+            if (b) out.push(nm + '=' + b.getWorldPosition(new THREE.Vector3()).toArray().map(function (x) { return +x.toFixed(3); }).join(','));
+          });
+          return out;
+        })(),
+        wingTips: (function () {
+          let skinned = null;
+          v.scene.traverse(function (o) {
+            if (o.isSkinnedMesh && o.name.indexOf('Wing') >= 0 && !skinned) skinned = o;
+          });
+          const out = [];
+          ['Wing_A2_l', 'Wing_A3_l'].forEach(function (nm) {
+            const a = v.scene.getObjectByName(nm);
+            const b = skinned && skinned.skeleton ? skinned.skeleton.getBoneByName(nm) : null;
+            const fmt = function (o) {
+              return o ? o.getWorldPosition(new THREE.Vector3()).toArray().map(function (x) { return +x.toFixed(3); }).join(',')
+                + '|uuid=' + o.uuid.slice(0, 6) : 'null';
+            };
+            out.push(nm + ' parent=' + ((a && a.parent && a.parent.name) || 'null')
+              + ' byName=' + fmt(a) + ' bySkel=' + fmt(b));
+          });
+          return out;
+        })(),
+      };
+      if (window.__diagSpringTracks) dump.springTracks = window.__diagSpringTracks;
+      dump.chainTips = (function () {
+        // 每条弹簧链的末端骨世界坐标（按名字前缀分组，只取非 Hair 链）：
+        // idle vs procedural 对比即可定位外翻的链。
+        if (!v.springBoneManager) return null;
+        const joints = [];
+        v.springBoneManager.joints.forEach(function (j) {
+          if (j.bone && j.bone.name) joints.push(j.bone);
+        });
+        const jointSet = new Set(joints);
+        const byPrefix = {};
+        joints.forEach(function (b) {
+          const parentIsJoint = b.parent && jointSet.has(b.parent);
+          if (parentIsJoint) return;             // 链中间骨
+          const m = /^(Skirt|Wing|Sleeve|Bust)/.exec(b.name);
+          if (!m) return;                        // 只要衣料链（Hair 另有诊断）
+          let tip = b;
+          let next = null;
+          const children = [];
+          b.children.forEach(function (c) { if (jointSet.has(c)) children.push(c); });
+          while (children.length) {
+            tip = children[0];
+            children.length = 0;
+            tip.children.forEach(function (c) { if (jointSet.has(c)) children.push(c); });
+          }
+          const wp = tip.getWorldPosition(new THREE.Vector3());
+          const key = m[1];
+          if (!byPrefix[key]) byPrefix[key] = [];
+          if (byPrefix[key].length < 6) {
+            byPrefix[key].push(tip.name.replace(/^Normalized_/, '') + '='
+              + wp.toArray().map(function (x) { return +x.toFixed(3); }).join(','));
+          }
+        });
+        return byPrefix;
+      })();
+      dump.waveClip = window.__waveClipDebug || null;
+      dump.waveError = window.__waveClipError || null;
+      // 三套骨四元数对比：normalized / raw / 袖面 skeleton——定位传导断点
+      dump.boneCheck = (function () {
+        const q3 = function (b) { return b ? b.quaternion.toArray().map(function (x) { return +x.toFixed(3); }) : null; };
+        let sl = null;
+        v.scene.traverse(function (o) { if (!sl && o.isSkinnedMesh && (o.name || '').indexOf('LongSleeve') >= 0) sl = o; });
+        const out = {};
+        if (sl && sl.skeleton) {
+          const lr = sl.skeleton.bones.find(function (b) { return (b.name || '').indexOf('LowerArm_r') >= 0; });
+          out.skelLowerArmQ = q3(lr);
+          out.skelLowerArmWorld = lr ? lr.getWorldPosition(new THREE.Vector3()).toArray().map(function (x) { return +x.toFixed(3); }) : null;
+          // CPU 手动蒙皮验证：取袖面 3 个顶点（沿袖轴上/中/下），按 skeleton
+          // boneMatrices 算最终世界位置——对比 raw LowerArm_r 的实际位置，
+          // 若 CPU 结果在前臂上而 GPU 渲染垂坠，则是渲染层问题。
+          const gi = sl.geometry.attributes.skinIndex.array;
+          const wt = sl.geometry.attributes.skinWeight.array;
+          const pos = sl.geometry.attributes.position.array;
+          const vcount = sl.geometry.attributes.position.count;
+          const boneM = sl.skeleton.boneMatrices;
+          const cpuSkin = [];
+          const testIdx = [Math.floor(vcount*0.3), Math.floor(vcount*0.55), Math.floor(vcount*0.8)];
+          for (const vi of testIdx) {
+            const j0 = gi[vi*4], j1 = gi[vi*4+1];
+            const w0 = wt[vi*4], w1 = wt[vi*4+1];
+            const bn0 = sl.skeleton.bones[j0] ? (sl.skeleton.bones[j0].name || ('j' + j0)) : '?';
+            const bn1 = sl.skeleton.bones[j1] ? (sl.skeleton.bones[j1].name || ('j' + j1)) : '?';
+            const vx = pos[vi*3], vy = pos[vi*3+1], vz = pos[vi*3+2];
+            const apply = function (bi) {
+              const o = bi * 16;
+              return [boneM[o]*vx + boneM[o+4]*vy + boneM[o+8]*vz + boneM[o+12],
+                      boneM[o+1]*vx + boneM[o+5]*vy + boneM[o+9]*vz + boneM[o+13],
+                      boneM[o+2]*vx + boneM[o+6]*vy + boneM[o+10]*vz + boneM[o+14]];
+            };
+            const r0 = apply(j0), r1 = apply(j1);
+            const fin = [r0[0]*w0 + r1[0]*w1, r0[1]*w0 + r1[1]*w1, r0[2]*w0 + r1[2]*w1];
+            const wpv = new THREE.Vector3(fin[0], fin[1], fin[2]).applyMatrix4(sl.matrixWorld);
+            cpuSkin.push({ vi: vi, bones: [bn0, bn1], weights: [+w0.toFixed(2), +w1.toFixed(2)],
+                           bind: [+vx.toFixed(3), +vy.toFixed(3), +vz.toFixed(3)],
+                           skinnedWorld: wpv.toArray().map(function (x) { return +x.toFixed(3); }) });
+          }
+          out.cpuSkin = cpuSkin;
+        }
+        const nArm = v.humanoid.getNormalizedBoneNode('rightLowerArm');
+        const rArm = v.humanoid.getRawBoneNode('rightLowerArm');
+        out.normLowerArmQ = q3(nArm);
+        out.rawLowerArmQ = q3(rArm);
+        out.rawLowerArmWorld = rArm ? rArm.getWorldPosition(new THREE.Vector3()).toArray().map(function (x) { return +x.toFixed(3); }) : null;
+        out.skelIsNormalizedBones = sl && sl.skeleton && nArm ? sl.skeleton.bones.indexOf(nArm) >= 0 : null;
+        return out;
+      })();
+      // 诊断：袖面/皮肤的 SkinnedMesh 状态（袖面不跟手的排查）
+      dump.skinCheck = (function () {
+        const out = {};
+        v.scene.traverse(function (o) {
+          if (o.isMesh && !out[o.name || 'unnamed']) {
+            out[o.name || 'unnamed'] = {
+              type: o.type,
+              isSkinned: !!o.isSkinnedMesh,
+              skeletonBones: o.skeleton ? o.skeleton.bones.length : 0,
+              hasBindMatrixInverse: !!(o.bindMatrixInverse),
+              parent: o.parent ? o.parent.name || o.parent.type : null,
+            };
+          }
+        });
+        return out;
+      })();
+      dump.colliders = (function () {
+        const byOwner = {};
+        if (v.springBoneManager) {
+          v.springBoneManager.joints.forEach(function (j) {
+            (j.colliderGroups || []).forEach(function (grp) {
+              ((grp && grp.colliders) || []).forEach(function (col) {
+                const owner = (col.parent && col.parent.name) || col.name || 'unknown';
+                const r = col.shape && col.shape.radius != null ? col.shape.radius : 0;
+                const tail = col.shape && col.shape.tail ? col.shape.tail.length().toFixed(3) : '0';
+                if (!byOwner[owner]) byOwner[owner] = { n: 0, r: [] };
+                byOwner[owner].n++;
+                if (byOwner[owner].r.length < 4) byOwner[owner].r.push(+r.toFixed(4) + '/' + tail);
+              });
+            });
+          });
+        }
+        return byOwner;
+      })();
+      bridge.log('DIAG ' + JSON.stringify(dump));
+    } catch (e) {
+      bridge.log('DIAG failed: ' + (e && e.message));
+    }
+  };
   const probeParams = new URLSearchParams(location.search);
   if (probeParams.has('probe')) {
+    // 实验开关（机制取证用）：nocollide=1 关掉全部弹簧碰撞，allgrav=1 给
+    // 所有弹簧布料上重力。用于判别外翻的力源是碰撞体还是零重力。
+    if (probeParams.get('nocollide') === '1' && rig.vrm.springBoneManager) {
+      rig.vrm.springBoneManager.joints.forEach(function (j) {
+        if (j.settings) j.settings.hitRadius = 0;
+        if (j.colliderGroups) j.colliderGroups.length = 0;
+      });
+      bridge.log('probe: spring collision disabled');
+    }
+    if (probeParams.get('allgrav') === '1' && rig.vrm.springBoneManager) {
+      rig.vrm.springBoneManager.joints.forEach(function (j) {
+        if (j.settings) j.settings.gravityPower = 1;
+      });
+      bridge.log('probe: all spring gravity=1');
+    }
+    if (probeParams.get('noarmcollide') === '1' && rig.vrm.springBoneManager) {
+      let cleared = 0;
+      rig.vrm.springBoneManager.joints.forEach(function (j) {
+        if (!j.colliderGroups) return;
+        const before = j.colliderGroups.length;
+        j.colliderGroups = j.colliderGroups.filter(function (grp) {
+          const cols = (grp && grp.colliders) || [];
+          return !cols.some(function (col) {
+            const owner = (col.parent && col.parent.name) || col.name || '';
+            return /Arm|Hand|Shoulder/i.test(owner);
+          });
+        });
+        cleared += before - j.colliderGroups.length;
+      });
+      bridge.log('probe: arm colliders cleared=' + cleared);
+    }
+    const capr = parseFloat(probeParams.get('capr') || '0');
+    if (capr > 0 && rig.vrm.springBoneManager) {
+      const hipsNode = rig.vrm.humanoid.getNormalizedBoneNode('hips');
+      const hy = hipsNode ? hipsNode.getWorldPosition(new THREE.Vector3()).y : 0.8;
+      const cap = capr * hy;
+      let clamped = 0;
+      rig.vrm.springBoneManager.joints.forEach(function (j) {
+        (j.colliderGroups || []).forEach(function (grp) {
+          ((grp && grp.colliders) || []).forEach(function (col) {
+            if (col.shape && col.shape.radius != null) {
+              if (col.shape.__matePetBaseRadius != null && col.shape.__matePetBaseRadius > cap) {
+                col.shape.__matePetBaseRadius = cap;
+              }
+              if (col.shape.radius > cap) { col.shape.radius = cap; clamped++; }
+            }
+          });
+        });
+      });
+      bridge.log('probe: collider radius capped to ' + cap.toFixed(3) + ' hipsY=' + hy.toFixed(3) + ' clamped=' + clamped);
+    }
+    if (probeParams.get('dedupe') === '1' && rig.vrm.springBoneManager) {
+      // 实验开关：每根骨只保留前 2 个碰撞体（VRM 惯例密度），其余从所有
+      // 引用处剔除——判别外翻力源是碰撞体密度还是单个体积。
+      const perOwner = {};
+      const removed = new Set();
+      rig.vrm.springBoneManager.joints.forEach(function (j) {
+        (j.colliderGroups || []).forEach(function (grp) {
+          ((grp && grp.colliders) || []).forEach(function (col) {
+            const owner = (col.parent && col.parent.name) || 'unknown';
+            if ((perOwner[owner] || 0) >= 2) removed.add(col);
+            else perOwner[owner] = (perOwner[owner] || 0) + 1;
+          });
+        });
+      });
+      let clearedRefs = 0;
+      rig.vrm.springBoneManager.joints.forEach(function (j) {
+        if (!j.colliderGroups) return;
+        j.colliderGroups = j.colliderGroups.filter(function (grp) {
+          const all = (grp && grp.colliders) || [];
+          const kept = all.filter(function (col) { return !removed.has(col); });
+          clearedRefs += all.length - kept.length;
+          if (!kept.length) return false;
+          grp.colliders = kept;
+          return true;
+        });
+      });
+      bridge.log('probe: colliders deduped removedObjs=' + removed.size + ' clearedRefs=' + clearedRefs
+        + ' perOwner=' + JSON.stringify(perOwner));
+    }
     // Character probe: wait for the baked clips (or 5s) so the shot shows the
     // real Mate animation, then render synchronously. A second frame is
     // attempted after 900ms in case WebKit throttles the first paint.
+    // reseed=1：先在当前（剪辑摆出的自然）姿势下重新播种弹簧静止状态，
+    // 再沉降 1.2s 截图——验证「T-pose 静止目标钉住袖布」的修复。
+    const maybeReseedAndFinish = () => {
+      if (probeParams.get('reseed') === '1' && rig.vrm.springBoneManager && !window.__probeReseeded) {
+        rig.vrm.springBoneManager.setInitState();
+        window.__probeReseeded = true;
+        bridge.log('probe: spring init state re-captured, settling 1.2s');
+        setTimeout(maybeReseedAndFinish, 1200);
+        return;
+      }
+      finishProbe();
+    };
     const finishProbe = () => {
       const s = probeParams.get('state');
-      if (s === 'dance') rig.play('dance');
+      if (s === 'dance') {
+        rig.play('dance');
+        // 探针环境 setTimeout 不可靠：同步模拟 900ms 拿 dance 中段姿势
+        let simNow = performance.now();
+        for (let i = 0; i < 55; i++) { simNow += 16.6; rig.update(1/60, simNow); }
+      }
+      else if (s === 'walk') rig.setWalking(1);
+      else if (s === 'wave' || s === 'stretch' || s === 'hide' || s === 'appear' || s === 'wake') {
+        rig.play(s);          // mode 类动作入口是 play()，不是 setState()
+      }
       else if (s) rig.setState(s);
+      // 四方向验收：yaw=deg 一次性摆出朝向（非持续 spin），配合 state 观察
+      const yaw = parseFloat(probeParams.get('yaw') || '0');
+      if (yaw) rig.root.rotation.y = yaw * Math.PI / 180;
       if (probeParams.get('chibi') === '1') {
         rig.chibi = 1;
         rig.chibiTarget = 1;
@@ -1512,17 +2167,69 @@ function finishLoading() {
         camera.position.copy(rig.cameraGoal);
       }
       rig.update(1 / 60, performance.now());
+      window.__matePetDumpDiag();
       renderer.render(scene, camera);
+      const mask = computeHitMask();
+      bridge.log('hitMask ' + (mask ? mask.cols + 'x' + mask.rows : 'none') + ':\n' + maskAscii(mask));
       captureCanvas();
       setTimeout(captureCanvas, 900);
     };
-    if (rig.clipLoadPromise) {
+    if (new URLSearchParams(location.search).get('walkCycle') === '1') {
+      // 复现行走→停止全链：走 3s（中段再截一帧）→ 停 → 沉降 → 截。
       Promise.race([
         rig.clipLoadPromise,
         new Promise((resolve) => setTimeout(resolve, 5000)),
-      ]).then(finishProbe);
+      ]).then(() => {
+        rig.setWalking(1);
+        let simNow = performance.now();
+        for (let i = 0; i < 360; i++) { simNow += 16.6; rig.update(1 / 60, simNow); }
+        rig.update(1 / 60, simNow);
+        window.__matePetDumpDiag();
+        renderer.render(scene, camera);
+        captureCanvas();          // 行走 6s 中段帧
+        rig.setWalking(0);
+        for (let i = 0; i < 240; i++) { simNow += 16.6; rig.update(1 / 60, simNow); }
+        window.__matePetDumpDiag();
+        finishProbe();            // 停止 + 4s 沉降帧
+      });
+    } else if (new URLSearchParams(location.search).get('chibiToggle') === '1') {
+      // 复现用户路径：正常启动弹簧活跃 → 运行中切 chibi → 沉降后截。
+      Promise.race([
+        rig.clipLoadPromise,
+        new Promise((resolve) => setTimeout(resolve, 5000)),
+      ]).then(() => {
+        setTimeout(() => {
+          window.__matePetNoLegScale = true;   // EXPERIMENT
+          rig.setChibi(true, true);
+          let simNow = performance.now();
+          for (let i = 0; i < 90; i++) { simNow += 16.6; rig.update(1 / 60, simNow); }
+          finishProbe();
+        }, 1500);
+      });
+    } else if (new URLSearchParams(location.search).get('procedural') === '1') {
+      // 程序化姿态验收：等剪辑就绪后强制停掉，走 applyPoseToBones 路径。
+      Promise.race([
+        rig.clipLoadPromise,
+        new Promise((resolve) => setTimeout(resolve, 5000)),
+      ]).then(() => {
+        rig.mixer.stopAllAction();
+        rig.clipPlaying = false;
+        rig.currentClip = null;
+        // 弹簧骨/阻尼需要 1s+ 才能从瞬切中沉降——先离线跑 90 帧再截，
+        // 否则截到的是丝带甩动的中间态（真实启动没有这个瞬切）。
+        let simNow = performance.now();
+        for (let i = 0; i < 90; i++) { simNow += 16.6; rig.update(1 / 60, simNow); }
+        finishProbe();
+      });
+    } else if (rig.clipLoadPromise) {
+      // 等 2s：live 重播种（clips ready +1.5s）+ 沉降都要发生在截图前，
+      // 探针截图才等于用户真实所见。
+      Promise.race([
+        rig.clipLoadPromise,
+        new Promise((resolve) => setTimeout(resolve, 5000)),
+      ]).then(() => setTimeout(maybeReseedAndFinish, 2000));
     } else {
-      finishProbe();
+      maybeReseedAndFinish();
     }
   }
 }
@@ -1548,7 +2255,7 @@ const BAKED_CLIP_NAMES = [
   'idle_01', 'idle_02', 'idle_03', 'idle_04',
   'happy', 'laugh', 'drag', 'shy',
   'dance_01', 'dance_02', 'dance_03', 'dance_04',
-  'sleep', 'walk_left', 'walk_right', 'hide', 'pose_01', 'intro',
+  'sleep', 'walk_left', 'walk_right', 'hide', 'pose_01', 'intro', 'wave',
 ];
 
 loader.load(
@@ -1562,11 +2269,38 @@ loader.load(
         if (node.isMesh || node.isSkinnedMesh) node.frustumCulled = false;
       });
       avatarRoot.add(vrm.scene);
+      // 裙撑（防穿裆）：前中裙面板下方没有碰撞体，弹簧恢复重力后面板会
+      // 坠入两腿之间（正面透视漏点）。在髋骨下挂一根隐形垂直胶囊把裙摆
+      // 架在腿外——PetRig 构造器会把它捕获进 chibi 逐骨缩放列表。
+      if (!window.__matePetNoStopper) {   // EXPERIMENT: 裙撑禁用对照
+        try {
+          const hipsBone = vrm.humanoid.getRawBoneNode('hips');
+          // 细裙撑：只堵中央缝（大腿胶囊在满尺寸下本就重叠封闭中央，
+          // 粗裙撑 0.055 会把裙布整个架起来=「撑起来的力」+口袋布被挤出）。
+          const stopperShape = new VRMSpringBoneColliderShapeCapsule({
+            offset: new THREE.Vector3(0, 0, 0),
+            tail: new THREE.Vector3(0, -0.28, 0),
+            radius: 0.022,
+          });
+          const stopper = new VRMSpringBoneCollider(stopperShape);
+          stopper.name = 'SkirtStopper';
+          hipsBone.add(stopper);
+          vrm.springBoneManager.joints.forEach(function (joint) {
+            const bn = (joint.bone && joint.bone.name) || '';
+            if (bn.indexOf('Skirt') === 0) joint.colliderGroups.push({ colliders: [stopper] });
+          });
+        } catch (e) {
+          bridge.error(e);
+        }
+      }
       rig = new PetRig(vrm);
       rig.clipLoadPromise = rig.loadBakedClips(vrm, animationLoader);
       const params = new URLSearchParams(location.search);
       if (params.get('chibi') === '1' || window.__matePetWantedChibi === true) rig.setChibi(true, true);
       if (params.get('muted') === '1') audio.setMuted(true);
+      // 转圈调试：?spin=<rad/s>（--spin 启动参数映射而来），或运行时 setSpin 命令。
+      if (params.get('spin')) rig.spinSpeed = Math.abs(parseFloat(params.get('spin'))) || 0.6;
+      else if (window.__matePetWantedSpin) rig.spinSpeed = window.__matePetWantedSpin;
       const probeState = params.get('state');
       if (probeState === 'dance') rig.play('dance');
       else if (probeState) rig.setState(probeState);
@@ -1594,6 +2328,8 @@ loader.load(
 // Render loop
 // ---------------------------------------------------------------------------
 
+let lastMaskAt = 0;
+
 function animate() {
   requestAnimationFrame(animate);
   if (paused) { clock.getDelta(); return; }
@@ -1602,6 +2338,8 @@ function animate() {
   if (rig) rig.update(dt, now);
   shadow.visible = !!rig;
   renderer.render(scene, camera);
+  // 800ms 节流刷新轮廓网格：摆动/呼吸/姿态漂移 ≤1 格，命中层有一格 padding 兜底。
+  if (now - lastMaskAt > 800) { lastMaskAt = now; computeHitMask(); }
   lastFrame = now;
 }
 
@@ -1636,6 +2374,13 @@ window.matePet = {
     }
     if (cmd === 'setMuted') {
       audio.setMuted(!!value);
+      return;
+    }
+    if (cmd === 'setSpin') {
+      // 转圈调试：rad/s（0 关闭）。rig 未就绪时先记到全局，构造后补挂。
+      const v = Number(value);
+      if (rig) rig.spinSpeed = v;
+      else window.__matePetWantedSpin = v;
       return;
     }
     if (cmd === 'audioUnlock') {
@@ -1681,6 +2426,34 @@ window.matePet = {
         paused = !!value;
         if (!paused) clock.getDelta();
         break;
+      case 'hitTest': {
+        // 真实命中检测：把点击点转 NDC，Raycaster 对模型全部网格求交——
+        // 面板透明边角的点击不再触发 poke（宿主 mouseUp 据此门控）。
+        try {
+          if (!rig || !rig.vrm) { bridge.post('hitTest', { id: value.id, hit: false, region: null }); return; }
+          const ndc = new THREE.Vector2(
+            Math.max(-1, Math.min(1, Number(value.ndcX) || 0)),
+            Math.max(-1, Math.min(1, Number(value.ndcY) || 0)));
+          const ray = new THREE.Raycaster();
+          ray.setFromCamera(ndc, camera);
+          const hits = ray.intersectObject(rig.vrm.scene, true).filter(function (h) {
+            const o = h.object;
+            if (!o.visible) return false;                                   // 隐藏对象不计
+            if (/Shadow/i.test(o.name || '')) return false;                 // HairShadow 阴影面片是大幅面，会吃掉边角点击
+            const mat = o.material;
+            if (mat && mat.opacity === 0) return false;                     // 全透明材质不计
+            return true;
+          });
+          if (!hits.length) { bridge.post('hitTest', { id: value.id, hit: false, region: null }); return; }
+          const hips = rig.vrm.humanoid.getRawBoneNode('hips');
+          const waistY = hips ? hips.getWorldPosition(new THREE.Vector3()).y * 0.9 : 0.6;
+          const region = hits[0].point.y > waistY ? 'head' : 'body';
+          bridge.post('hitTest', { id: value.id, hit: true, region });
+        } catch (e) {
+          bridge.post('hitTest', { id: value.id, hit: false, region: null });
+        }
+        break;
+      }
       case 'capture':
         captureCanvas();
         break;

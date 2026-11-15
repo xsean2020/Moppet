@@ -67,6 +67,10 @@ struct BrainTaskCard: View {
     @ViewBuilder
     private var statusIcon: some View {
         switch stage {
+        case .analyzing:
+            // 三态裁决中（≤10s）：放大镜而非沙漏——不是排队，是在理解问题。
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(Airi.primary)
         case .queued:
             Image(systemName: "hourglass")
                 .foregroundStyle(Airi.neutral400)
@@ -88,6 +92,7 @@ struct BrainTaskCard: View {
 
     private var stageLabel: String {
         switch stage {
+        case .analyzing: L("Analyzing")
         case .queued: L("Queued")
         case .running: L("Running")
         case .awaitingUser: L("Waiting for you")
@@ -99,6 +104,7 @@ struct BrainTaskCard: View {
 
     private var stageColor: Color {
         switch stage {
+        case .analyzing: Airi.primary
         case .queued: Airi.neutral500
         case .running: Airi.primary
         case .awaitingUser: Airi.primary

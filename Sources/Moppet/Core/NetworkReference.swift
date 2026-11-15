@@ -189,6 +189,61 @@ enum NetworkReference {
 
         private static let lock = NSLock()
 
+        /// Companion lockfile for the cross-process advisory lock. The `lock`
+        /// above only serializes threads inside ONE process, but samples.jsonl
+        /// is appended to by separate OS processes — a user's `--net-probe`
+        /// (record defaults ON) and the weekly `--net-report` LaunchAgent —
+        /// and seekToEnd+write without O_APPEND lands at a stale offset when
+        /// the other process extended the file in between, silently
+        /// overwriting or tearing its line. A BSD flock serializes each
+        /// append across all of them (the HistoryStore precedent,
+        /// CleanExecutor.swift). Companion file, not samples.jsonl itself,
+        /// because the first-write path replaces the file atomically: a lock
+        /// taken on the old inode would not cover the new one.
+        private static var crossProcessLockPath: String {
+            fileURL.deletingLastPathComponent()
+                .appendingPathComponent("samples.jsonl.lock").path
+        }
+
+        /// Budget for retrying transient lock acquisition (open EMFILE/ENFILE,
+        /// flock ENOLCK) before degrading to an unlocked write — an unlocked
+        /// write beats a dropped sample, and the failure mode falls back to
+        /// the pre-flock behavior. Unlock/close are sequenced AFTER `body()`
+        /// in plain order, mirroring HistoryStore's fix.
+        private static let crossProcessLockRetryBudget: TimeInterval = 2
+
+        /// Runs `body` while holding an exclusive flock on the companion lock
+        /// file — the critical section every process's append must serialize
+        /// through, so seekToEnd always observes the true EOF.
+        private static func withCrossProcessLock(_ body: () -> Void) {
+            try? FileManager.default.createDirectory(
+                at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            // O_CLOEXEC: a child spawned while this process holds the lock
+            // must not inherit the locked fd — an inherited fd shares the
+            // same flock, so the child's own append would sail through
+            // without waiting.
+            let deadline = Date().addingTimeInterval(crossProcessLockRetryBudget)
+            var fd: Int32 = -1
+            while true {
+                fd = open(crossProcessLockPath, O_RDWR | O_CREAT | O_CLOEXEC, 0o644)
+                if fd >= 0 { break }
+                if errno == EINTR { continue }
+                if Date() >= deadline { break }
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            guard fd >= 0 else { body(); return }
+            var locked = false
+            while true {
+                if flock(fd, LOCK_EX) == 0 { locked = true; break }
+                if errno == EINTR { continue }
+                if Date() >= deadline { break }
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            body()
+            if locked { flock(fd, LOCK_UN) }
+            close(fd)
+        }
+
         static func append(_ sample: StoredSample) {
             lock.lock(); defer { lock.unlock() }
             let encoder = JSONEncoder()
@@ -196,17 +251,23 @@ enum NetworkReference {
             guard let data = try? encoder.encode(sample),
                   var line = String(data: data, encoding: .utf8) else { return }
             line += "\n"
-            let url = fileURL
-            if let handle = try? FileHandle(forWritingTo: url) {
-                defer { try? handle.close() }
-                _ = try? handle.seekToEnd()
-                try? handle.write(contentsOf: Data(line.utf8))
-            } else {
-                try? Data(line.utf8).write(to: url, options: .atomic)
-                // Measurements are not secrets, but they do reveal when the
-                // machine is online — keep them owner-only like the rest.
-                try? FileManager.default.setAttributes([.posixPermissions: 0o600],
-                                                       ofItemAtPath: url.path)
+            // NSLock guards threads in this process; the flock guards against
+            // the OTHER processes appending to the same file — without it,
+            // this writer's seekToEnd could observe a stale EOF and land on
+            // lines the other process had already written.
+            withCrossProcessLock {
+                let url = fileURL
+                if let handle = try? FileHandle(forWritingTo: url) {
+                    defer { try? handle.close() }
+                    _ = try? handle.seekToEnd()
+                    try? handle.write(contentsOf: Data(line.utf8))
+                } else {
+                    try? Data(line.utf8).write(to: url, options: .atomic)
+                    // Measurements are not secrets, but they do reveal when the
+                    // machine is online — keep them owner-only like the rest.
+                    try? FileManager.default.setAttributes([.posixPermissions: 0o600],
+                                                           ofItemAtPath: url.path)
+                }
             }
         }
 

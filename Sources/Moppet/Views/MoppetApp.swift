@@ -30,7 +30,7 @@ struct MoppetApp: App {
                                        "--processes", "--interval", "--app-path",
                                        "--weekday", "--hour",
                                        "--route-perf", "--win-debug", "--scheduled-clean",
-                                       "--probe-pet-shot", "--probe-window"]
+                                       "--probe-pet-shot", "--probe-window", "--spin"]
         let args = CommandLine.arguments
         // A bare "--" is the conventional separator (`swift run Moppet -- --smoke`)
         // and must not count as an unknown flag.
@@ -169,10 +169,18 @@ struct MoppetApp: App {
                     let frame = panel.frame
                     let base = PetSettings.currentSize
                     let visible = (panel.screen ?? NSScreen.main)?.visibleFrame
-                    // Growth is relative to the user's pet scale (base can be
-                    // 200×320 at 0.8): the panel must widen and rise, and
-                    // stay under the screen's top edge.
-                    let grew = frame.width > base.width + 40 && frame.height > base.height + 20
+                    // Growth is relative to the user's pet scale. HEIGHT must
+                    // grow at every scale, but by how much depends on the
+                    // scale: the bubble branch = bubbleCard + 10 over the
+                    // mole's 130pt reserve, so a ~137pt card only adds ~17pt
+                    // at scale 2.55 — assert real growth (+10), not a fixed
+                    // +20 that assumes the default scale. WIDTH only can grow
+                    // while the bubble's capped text width exceeds the base —
+                    // at a large scale (base 637pt at 2.55) the cap is smaller
+                    // than the base, so the width can never exceed it: assert
+                    // it merely didn't shrink.
+                    let grew = frame.height > base.height + 10
+                        && frame.width >= base.width - 0.5
                     let inside = visible.map { frame.maxY <= $0.maxY + 0.5 } ?? true
                     guard grew || attempts >= 40 else {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { check(attempts + 1) }

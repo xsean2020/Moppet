@@ -2389,6 +2389,264 @@ enum BrainSmokeTest {
         }
         trace("memory-tiers section done")
 
+        // 8z) 任务账本（不静默丢任务）：全迁移点记账、启动对账、切换不杀
+        //     任务、删会话只取消自己、解析 watchdog、人车道丢弃记账、
+        //     账本兜底 retry、/tasks 三段式。
+        trace("task-ledger section start")
+        let ledgerRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("moppet-ledger-\(UUID().uuidString)", isDirectory: true)
+        GrowthPaths.rootOverride = ledgerRoot
+
+        /// 慢模型：resolver 的 5s 竞速下会在窗口内完成，用来制造
+        /// 「任务在跑」的确定窗口（脚本模型瞬时完成，排队/取消断言会抖）。
+        final class SlowModel: BrainModel, @unchecked Sendable {
+            private let delayNanoseconds: UInt64
+            private let body: String
+            init(delayNanoseconds: UInt64, body: String) {
+                self.delayNanoseconds = delayNanoseconds
+                self.body = body
+            }
+            func streamTurn(system: String, developer: String,
+                            history: [BrainResponseItem],
+                            specs: [BrainTools.Spec]) async throws -> AsyncThrowingStream<BrainStreamEvent, Error> {
+                let delay = delayNanoseconds
+                let text = body
+                return AsyncThrowingStream { continuation in
+                    Task {
+                        try? await Task.sleep(nanoseconds: delay)
+                        continuation.yield(.textDelta(text))
+                        continuation.yield(.completed(finalMessage: text,
+                                                      usage: BrainUsage(inputTokens: 1, outputTokens: 1)))
+                        continuation.finish()
+                    }
+                }
+            }
+        }
+
+        awaitMainValue { @MainActor in
+            func waitUntil(_ seconds: TimeInterval, _ condition: () -> Bool) async {
+                let deadline = Date().addingTimeInterval(seconds)
+                while !condition() && Date() < deadline {
+                    try? await Task.sleep(nanoseconds: 20_000_000)
+                }
+            }
+            @MainActor func freshLedger(_ name: String) {
+                GrowthPaths.rootOverride = ledgerRoot.appendingPathComponent(name, isDirectory: true)
+                TaskLedger.shared.resetForTesting()
+            }
+            func turn(_ text: String) -> [BrainStreamEvent] {
+                [.textDelta(text), .completed(finalMessage: text,
+                                              usage: BrainUsage(inputTokens: 1, outputTokens: 1))]
+            }
+
+            // ── 账本：全链路迁移 + 终态 + 幂等 ──────────────────────
+            freshLedger("l1")
+            let chainModel = ScriptedModel(scripted: [turn("完成"), turn("完成2")])
+            let chainAgent = BrainAgent(model: chainModel)
+            let chainScheduler = BrainTaskScheduler()
+            chainScheduler.mainAgent = chainAgent
+            chainScheduler.resolverEnabled = false
+            chainScheduler.maxConcurrent = 1
+            let firstID = chainScheduler.submitTask("第一个问题", images: [])
+            await waitUntil(5) { chainScheduler.recentEnded.contains { $0.id == firstID } }
+            let firstRecord = TaskLedger.shared.record(id: firstID)
+            expect("ledger: submit-to-ended chain recorded with outcome",
+                   firstRecord?.stage == "ended" && firstRecord?.outcome == "completed"
+                       && firstRecord?.lane == "task" && firstRecord?.sessionID == chainAgent.sessionID,
+                   "\(String(describing: firstRecord?.stage))/\(String(describing: firstRecord?.outcome))")
+            expect("ledger: no attention for a completed task",
+                   TaskLedger.shared.unacknowledgedCount == 0,
+                   "\(TaskLedger.shared.unacknowledgedCount)")
+
+            // 取消带 reason（用户停止）
+            let cancelID = chainScheduler.submitTask("会被取消的问题", images: [])
+            chainScheduler.cancelTask(id: cancelID)
+            await waitUntil(3) { chainScheduler.recentEnded.contains { $0.id == cancelID } }
+            let cancelRecord = TaskLedger.shared.record(id: cancelID)
+            expect("ledger: cancelled task records reason",
+                   cancelRecord?.outcome == "cancelled" && cancelRecord?.reason == "user-stop"
+                       && cancelRecord?.needsAttention == true,
+                   "\(String(describing: cancelRecord?.outcome))/\(String(describing: cancelRecord?.reason))")
+
+            // 「知道了」：acknowledge 后不再需要关注，并持久化
+            let attentionBefore = TaskLedger.shared.unacknowledgedCount
+            TaskLedger.shared.acknowledgeAll()
+            TaskLedger.shared.reload()
+            expect("ledger: acknowledge clears attention and persists",
+                   attentionBefore == 1 && TaskLedger.shared.unacknowledgedCount == 0
+                       && TaskLedger.shared.record(id: cancelID)?.acknowledged == true,
+                   "\(attentionBefore)/\(TaskLedger.shared.unacknowledgedCount)")
+
+            // ── 启动对账：非终态 → interrupted，终态不动 ────────────
+            TaskLedger.shared.submit(id: "task-orphan", sessionID: "s1", lane: "task",
+                                     title: "重启前没跑完", prompt: "重启前没跑完", hasImages: false,
+                                     stage: "running")
+            TaskLedger.shared.submit(id: "task-stale", sessionID: "s1", lane: "task",
+                                     title: "排队中重启", prompt: "排队中重启", hasImages: false,
+                                     stage: "analyzing")
+            let healed = TaskLedger.shared.reconcileOnLaunch()
+            expect("ledger: relaunch reconcile marks live records interrupted",
+                   healed == 2
+                       && TaskLedger.shared.record(id: "task-orphan")?.outcome == "interrupted"
+                       && TaskLedger.shared.record(id: "task-stale")?.reason == "relaunch"
+                       && TaskLedger.shared.record(id: "task-orphan")?.needsAttention == true,
+                   "healed=\(healed)")
+            expect("ledger: reconcile leaves ended records untouched",
+                   TaskLedger.shared.record(id: firstID)?.outcome == "completed")
+
+            // ── 切换会话：任务不死；人消息丢弃但记账 ────────────────
+            freshLedger("l2")
+            let slowAgent = BrainAgent(model: SlowModel(delayNanoseconds: 400_000_000, body: "慢任务完成"))
+            let slowScheduler = BrainTaskScheduler()
+            slowScheduler.mainAgent = slowAgent
+            slowScheduler.resolverEnabled = false
+            slowScheduler.maxConcurrent = 2
+            let slowID = slowScheduler.submitTask("切换时仍在跑的任务", images: [])
+            await waitUntil(2) { slowScheduler.recentEnded.contains { $0.id == slowID } }
+            // 构造「切换发生在任务运行中」：重新提交一个慢任务并立刻切换。
+            let slowID2 = slowScheduler.submitTask("第二个慢任务", images: [])
+            slowScheduler.resumeTasksAcrossSessions()
+            await waitUntil(3) { slowScheduler.recentEnded.contains { $0.id == slowID2 } }
+            expect("ledger: session switch keeps tasks alive (not cancelled)",
+                   slowScheduler.recentEnded.first { $0.id == slowID2 }?.outcome == .completed
+                       && TaskLedger.shared.record(id: slowID2)?.outcome == "completed",
+                   "\(String(describing: slowScheduler.recentEnded.first { $0.id == slowID2 }?.outcome))")
+
+            // 人车道：忙时排队 → 切换 → 丢弃并记账（不静默）
+            let holdAgent = BrainAgent(model: SlowModel(delayNanoseconds: 500_000_000, body: "主回合"))
+            let holdScheduler = BrainTaskScheduler()
+            holdScheduler.mainAgent = holdAgent
+            let holdTurn = Task { @MainActor in
+                _ = await holdAgent.trySubmit("主回合占位", images: [])
+            }
+            await waitUntil(2) { holdAgent.isRunning }
+            holdScheduler.submitPerson("切换时会丢的追问", images: [])
+            let queuedPerson = holdScheduler.pendingPerson.count
+            holdScheduler.resumeTasksAcrossSessions()
+            let dropped = TaskLedger.shared.records().first {
+                $0.lane == "person" && $0.outcome == "dropped"
+            }
+            expect("ledger: session switch drops person message with a record",
+                   queuedPerson == 1 && holdScheduler.pendingPerson.isEmpty
+                       && dropped?.reason == "session-switch",
+                   "queued=\(queuedPerson) dropped=\(String(describing: dropped?.reason))")
+            _ = await holdTurn.value
+
+            // ── 删会话：只取消投递目标是它的任务 ────────────────────
+            freshLedger("l3")
+            let sessionA = BrainAgent(model: SlowModel(delayNanoseconds: 400_000_000, body: "A"))
+            let sessionB = BrainAgent(model: ScriptedModel(scripted: [turn("B 完成")]))
+            let twoScheduler = BrainTaskScheduler()
+            twoScheduler.mainAgent = sessionA
+            twoScheduler.resolverEnabled = false
+            twoScheduler.maxConcurrent = 1
+            let aTask = twoScheduler.submitTask("会话A的任务", images: [])
+            twoScheduler.mainAgent = sessionB
+            let bTask = twoScheduler.submitTask("会话B的任务", images: [])
+            twoScheduler.cancelTasks(targetingSession: sessionA.sessionID, reason: "session-deleted")
+            await waitUntil(4) { twoScheduler.recentEnded.contains { $0.id == bTask } }
+            let bOutcome = twoScheduler.recentEnded.first { $0.id == bTask }?.outcome
+            let aRecord = TaskLedger.shared.record(id: aTask)
+            expect("ledger: deleting a chat cancels only its own tasks",
+                   aRecord?.outcome == "cancelled" && aRecord?.reason == "session-deleted"
+                       && bOutcome == .completed,
+                   "A=\(String(describing: aRecord?.outcome))/B=\(String(describing: bOutcome))")
+
+            // ── 解析 watchdog：卡住的解析不会让任务永久 Queued ───────
+            freshLedger("l4")
+            BrainQuestionLog.record(text: "a 公司营收如何", source: "chat")
+            let savedWatchdog = BrainTaskScheduler.watchdogSeconds
+            BrainTaskScheduler.watchdogSeconds = 0.2
+            defer { BrainTaskScheduler.watchdogSeconds = savedWatchdog }
+            // 首次调用（resolver）拖 3s（超过 watchdog），任务回合瞬时完成。
+            final class DelayedFirstModel: BrainModel, @unchecked Sendable {
+                private var calls = 0
+                private let lock = NSLock()
+                func streamTurn(system: String, developer: String,
+                                history: [BrainResponseItem],
+                                specs: [BrainTools.Spec]) async throws -> AsyncThrowingStream<BrainStreamEvent, Error> {
+                    lock.lock(); calls += 1; let index = calls; lock.unlock()
+                    let delay: UInt64 = index == 1 ? 3_000_000_000 : 0
+                    return AsyncThrowingStream { continuation in
+                        Task {
+                            try? await Task.sleep(nanoseconds: delay)
+                            let text = index == 1 ? "{\"relation\":\"independent\"}" : "任务完成"
+                            continuation.yield(.textDelta(text))
+                            continuation.yield(.completed(finalMessage: text,
+                                                          usage: BrainUsage(inputTokens: 1, outputTokens: 1)))
+                            continuation.finish()
+                        }
+                    }
+                }
+            }
+            let watchdogAgent = BrainAgent(model: DelayedFirstModel())
+            let watchdogScheduler = BrainTaskScheduler()
+            watchdogScheduler.mainAgent = watchdogAgent
+            watchdogScheduler.maxConcurrent = 2
+            let watchdogID = watchdogScheduler.submitTask("他什么时候上市的", images: [])
+            let analyzingStage = watchdogScheduler.tasks.first { $0.id == watchdogID }
+                .map { watchdogScheduler.stage(of: $0) }
+            await waitUntil(4) { watchdogScheduler.recentEnded.contains { $0.id == watchdogID } }
+            expect("ledger: resolving task shows analyzing, not queued",
+                   analyzingStage == .analyzing, "\(String(describing: analyzingStage))")
+            expect("ledger: watchdog unsticks a hung resolver",
+                   watchdogScheduler.recentEnded.first { $0.id == watchdogID }?.outcome == .completed,
+                   "\(String(describing: watchdogScheduler.recentEnded.first { $0.id == watchdogID }?.outcome))")
+
+            // ── 账本兜底 retry（recentEnded 滚出后仍可重来）──────────
+            freshLedger("l5")
+            TaskLedger.shared.submit(id: "task-evicted", sessionID: "s1", lane: "task",
+                                     title: "已被滚出内存的任务", prompt: "已被滚出内存的任务",
+                                     hasImages: false, stage: "ended")
+            TaskLedger.shared.update(id: "task-evicted", stage: "ended", outcome: "interrupted",
+                                     reason: "relaunch")
+            let retryAgent = BrainAgent(model: ScriptedModel(scripted: [turn("重试完成")]))
+            let retryScheduler = BrainTaskScheduler()
+            retryScheduler.mainAgent = retryAgent
+            retryScheduler.resolverEnabled = false
+            let retried = retryScheduler.retry(taskID: "task-evicted")
+            await waitUntil(4) {
+                guard let retried else { return true }
+                return retryScheduler.recentEnded.contains { $0.id == retried }
+            }
+            expect("ledger: retry falls back to the ledger after recentEnded eviction",
+                   retried != nil
+                       && retried.map { id in
+                           retryScheduler.recentEnded.first { $0.id == id }?.prompt == "已被滚出内存的任务"
+                       } == true,
+                   "\(String(describing: retried))")
+
+            // ── /tasks 三段式报告 ───────────────────────────────────
+            let report = BrainSlash.tasksReport(retryScheduler)
+            expect("ledger: /tasks report surfaces unfinished section",
+                   report.contains("未完成（") || report.contains("Unfinished ("),
+                   String(report.prefix(160)))
+
+            // ── 账本容量：未确认优先保留 ────────────────────────────
+            freshLedger("l6")
+            for index in 0..<(TaskLedger.cap + 6) {
+                TaskLedger.shared.submit(id: "cap-\(index)", sessionID: "s1", lane: "task",
+                                         title: "cap \(index)", prompt: "cap \(index)",
+                                         hasImages: false, stage: "ended")
+                if index % 2 == 0 {
+                    TaskLedger.shared.update(id: "cap-\(index)", stage: "ended",
+                                             outcome: "interrupted", reason: "relaunch")
+                } else {
+                    TaskLedger.shared.update(id: "cap-\(index)", stage: "ended",
+                                             outcome: "completed")
+                    TaskLedger.shared.acknowledge(ids: ["cap-\(index)"])
+                }
+            }
+            let kept = TaskLedger.shared.records()
+            let keptAttention = kept.filter { $0.needsAttention }.count
+            let expectedAttention = (0..<(TaskLedger.cap + 6)).filter { $0 % 2 == 0 }.count
+            expect("ledger: capacity keeps every unfinished record",
+                   kept.count == TaskLedger.cap && keptAttention == min(expectedAttention, TaskLedger.cap),
+                   "kept=\(kept.count) attention=\(keptAttention)")
+        }
+        trace("task-ledger section done")
+
+
         // MARK: pet task-result queue (one at a time, next/prev)
         PetBus.shared.say("reset", state: .idle)
         PetBus.shared.enqueueTaskAnswer(taskID: "pet-q1", title: "One",

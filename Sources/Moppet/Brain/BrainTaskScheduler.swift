@@ -10,7 +10,7 @@ struct BrainTask: Identifiable, Equatable {
     enum RunState: String, Codable { case queued, running, ended }
     enum Outcome: String, Codable { case none, completed, failed, cancelled }
     /// 展示态：纯派生，不落存储。
-    enum Stage: String { case queued, running, awaitingUser, completed, failed, cancelled }
+    enum Stage: String { case analyzing, queued, running, awaitingUser, completed, failed, cancelled }
 
     let id: String            // "task-" + UUID 前缀
     /// prompt 首行 ≤48 chars（enrich 改写时会随 prompt 一起更新）。
@@ -44,14 +44,17 @@ struct BrainTask: Identifiable, Equatable {
     var contextNote: String?
 
     /// stage.ts:9-21 直译。hasPendingAsk 由调度器从 Approval/UserInput 中心
-    /// **查询**派生（§5.7），不依赖事件到达顺序。
+    /// **查询**派生（§5.7），不依赖事件到达顺序。resolving（三态裁决中）
+    /// 是独立的展示态——否则最长 10s 的分析窗口会显示成「排队中」，
+    /// 用户以为任务卡住了。
     func stage(hasPendingAsk: Bool) -> Stage {
         if runState == .ended {
             return outcome == .completed ? .completed
                  : outcome == .failed ? .failed : .cancelled
         }
         if runState == .running, hasPendingAsk { return .awaitingUser }
-        return runState == .running ? .running : .queued
+        if runState == .running { return .running }
+        return resolving ? .analyzing : .queued
     }
     var canRetry: Bool { runState == .ended && outcome != .completed }
 }
@@ -92,6 +95,8 @@ final class BrainTaskScheduler {
         let id = UUID()
         let text: String
         let images: [String]
+        /// 任务账本里的对应记录 id（被丢弃/送达时更新它的终态）。
+        var ledgerID: String?
         /// flush 已为本消息发起 trySubmit（占位竞速中，占位成功即已开跑）：
         /// 行渲染为「发送中」、✕ 不可撤回；占位失败时复位回「待发送」。
         /// 同步标记（早于 Task 内的 trySubmit），杜绝 turn 结束的
@@ -114,6 +119,11 @@ final class BrainTaskScheduler {
     @ObservationIgnored private var taskTargets: [String: BrainAgent] = [:]
     @ObservationIgnored private var pumping = false
     @ObservationIgnored private var pumpAgain = false
+    /// 三态解析的在途句柄：取消任务/会话删除时一并取消（省 token）。
+    @ObservationIgnored private var resolverTasks: [String: Task<Void, Never>] = [:]
+    /// 取消原因暂存：运行中任务的终态由异步 finishTask 写出，reason 必须
+    /// 经这里传到那个唯一结账点（否则会被默认 user-stop 覆盖）。
+    @ObservationIgnored private var cancelReasons: [String: String] = [:]
     /// store 每次 swap 后重绑。
     @ObservationIgnored weak var mainAgent: BrainAgent?
 
@@ -154,6 +164,12 @@ final class BrainTaskScheduler {
         task.resolving = needsResolve
         tasks.append(task)
         taskTargets[task.id] = mainAgent
+        // 任务账本（不静默丢）：提交即在账。即便紧接着进程崩溃，启动对账
+        // 也会把它标 interrupted 并提醒；后续每个迁移点继续更新。
+        TaskLedger.shared.submit(
+            id: task.id, sessionID: mainAgent?.sessionID ?? "-", lane: "task",
+            title: task.title, prompt: trimmed, hasImages: !images.isEmpty,
+            stage: needsResolve ? "analyzing" : "queued", submittedAt: task.createdAt)
         mainAgent?.ingestUserMessage(text: text, images: images)
         onTaskEvent?(.taskQueued(taskID: task.id, title: task.title))
         pump()
@@ -217,9 +233,13 @@ final class BrainTaskScheduler {
     /// 零模型调用。默认开——读侧注入随任务车道常开（BrainTaskMemory 同口径）。
     var resolverEnabled = true
 
+    /// watchdog 上限（秒）：解析正常最坏 2×5s；超过仍未落定说明 provider
+    /// 流不配合取消（withTaskGroup 会等全部子任务），必须从调度器侧兜底，
+    /// 否则任务永久卡在 analyzing（pump 永远跳过它）。测试可注入小数。
+    static var watchdogSeconds: Double = 12
+
     /// 异步解析（submitTask 在启发式零命中且热窗口非空时发起）：一次小模型
-    /// 调用判断与近期问题的关系，MainActor 收尾。解析期间任务 resolving，
-    /// 最坏 2×5s 后必然落定（成功/失败/超时都落定）。
+    /// 调用判断与近期问题的关系，MainActor 收尾。
     private func spawnResolve(taskID: String, prompt: String) {
         let window = BrainQuestionLog.window()
         var status: [String: String] = [:]
@@ -231,13 +251,24 @@ final class BrainTaskScheduler {
             applyDecision(taskID: taskID, decision: nil)
             return
         }
-        Task { [weak self] in
+        let handle = Task { [weak self] in
             let decision = await BrainTaskResolver.resolve(
                 model: model, window: window, taskStatus: status, newPrompt: prompt,
                 fullTextProvider: { id in
                     BrainQuestionLog.load().first { $0.id == id }?.text
                 })
             self?.applyDecision(taskID: taskID, decision: decision)
+        }
+        // 句柄留存：取消任务时一并取消（省 token，也不让解析结果落到已死任务）。
+        resolverTasks[taskID] = handle
+        // watchdog：到点仍未落定 → 按「解析失败」落定（启发式基线，任务照跑）。
+        Task { [weak self] in
+            let seconds = Self.watchdogSeconds
+            try? await Task.sleep(nanoseconds: UInt64(max(0.01, seconds) * 1_000_000_000))
+            guard let self else { return }
+            if self.tasks.first(where: { $0.id == taskID })?.resolving == true {
+                self.applyDecision(taskID: taskID, decision: nil)
+            }
         }
     }
 
@@ -249,6 +280,8 @@ final class BrainTaskScheduler {
               tasks[index].runState == .queued, tasks[index].resolving else { return }
         defer {
             tasks[index].resolving = false
+            resolverTasks[taskID] = nil
+            TaskLedger.shared.update(id: taskID, stage: "queued")
             pump()
         }
         guard let decision else { return }   // 解析失败 → 启发式基线（现状行为）
@@ -318,7 +351,8 @@ final class BrainTaskScheduler {
             $0.runState == .queued && $0.dependencies.contains(where: { cancelledDeps.contains($0) })
         }
         for task in orphaned {
-            finishTask(task.id, child: nil, target: taskTargets[task.id])
+            finishTask(task.id, child: nil, target: taskTargets[task.id],
+                       reason: "dependency-cancelled")
         }
         while true {
             let running = tasks.filter { $0.runState == .running }.count
@@ -340,6 +374,7 @@ final class BrainTaskScheduler {
               tasks[index].runState == .queued else { return }
         tasks[index].runState = .running
         tasks[index].startedAt = Date()
+        TaskLedger.shared.update(id: task.id, stage: "running")
         let target = taskTargets[task.id] ?? mainAgent
         let child = target?.makeTaskChild(taskID: task.id)
             ?? BrainAgent.makeDefaultChild(taskID: task.id)
@@ -436,8 +471,10 @@ final class BrainTaskScheduler {
     /// 唯一结账点，幂等，child 可空（rev.3 #17）：排队任务取消走
     /// child: nil 路径（无并发写者，幂等 guard 覆盖其余竞态）。
     /// resumed：瞬时错误后经「继续」续跑过（进任务记忆）。
+    /// reason：取消原因（user-stop/session-deleted/app-close/dependency-cancelled），
+    /// 进任务账本——用户必须能查到「为什么没做」。
     private func finishTask(_ id: String, child: BrainAgent?, target: BrainAgent?,
-                            resumed: Bool = false) {
+                            resumed: Bool = false, reason: String? = nil) {
         guard var task = tasks.first(where: { $0.id == id }), task.runState != .ended else { return }
         // 分类：child==nil（排队中直接取消）→ .cancelled；
         //       child.lastError == "cancelled" → .cancelled；非 nil → .failed；否则 .completed
@@ -458,6 +495,15 @@ final class BrainTaskScheduler {
         if recentEnded.count > 10 { recentEnded.removeFirst() }
         children[id] = nil                       // 释放子 agent（deinit stopAll）与账本
         taskTargets[id] = nil                    // 释放目标快照
+        resolverTasks[id]?.cancel()              // 解析在途也不必再跑了
+        resolverTasks[id] = nil
+        // 任务账本：终态一律记账（含 cancelled），reason 说明离场原因。
+        // 运行中取消的 reason 经 cancelReasons 暂存传到这里（唯一结账点）。
+        let cancelReason = cancelReasons.removeValue(forKey: id) ?? reason ?? "user-stop"
+        TaskLedger.shared.update(
+            id: task.id, stage: "ended", outcome: task.outcome.rawValue,
+            reason: task.outcome == .cancelled ? cancelReason : nil,
+            summary: summary, error: task.lastError)
         target?.ingestTaskResult(taskID: task.id, title: task.title,
                                  status: task.outcome.rawValue, summary: summary,
                                  usage: task.usage)
@@ -552,48 +598,72 @@ final class BrainTaskScheduler {
     /// 都到不了它——不 deny 则任务卡与审批卡滞留、僵尸审批仍可被批准执行
     /// 破坏性动作），continuation 返回后 runLoop 在下一检查点展开、经唯一
     /// finishTask 结账；排队中——直接 child:nil 结账。不存在第二条结账路径。
-    func cancelTask(id: String) {
+    func cancelTask(id: String, reason: String = "user-stop") {
         guard let index = tasks.firstIndex(where: { $0.id == id }) else { return }
+        cancelReasons[id] = reason
         if tasks[index].runState == .queued {
-            finishTask(id, child: nil, target: taskTargets[id])
+            finishTask(id, child: nil, target: taskTargets[id], reason: reason)
             return
         }
         ApprovalCenter.shared.dismissForSource(id)
         UserInputCenter.shared.dismissForSource(id)
+        resolverTasks[id]?.cancel()
         children[id]?.runTask?.cancel()
         children[id]?.agent.cancel()
     }
 
     /// 「重试」按钮（§4 #7 等价 dsh Retry）：重发同 prompt。
+    /// 先查内存 recentEnded（cap 10）；滚出的任务从任务账本兜底取回原文——
+    /// 第 11 个任务起「重试」不再静默消失（图片不存账本，需用户重附）。
     @discardableResult
     func retry(taskID: String) -> String? {
-        guard let ended = recentEnded.first(where: { $0.id == taskID }), ended.canRetry else {
-            return nil
+        if let ended = recentEnded.first(where: { $0.id == taskID }), ended.canRetry {
+            return submitTask(ended.prompt, images: ended.images)
         }
-        return submitTask(ended.prompt, images: ended.images)
+        if let record = TaskLedger.shared.record(id: taskID),
+           !record.promptClip.isEmpty,
+           record.outcome != "completed" {
+            return submitTask(record.promptClip, images: [])
+        }
+        return nil
     }
 
     /// Stop 按钮语义（§5.2/rev.3 #6）：cancelAll + pendingPerson.removeAll——
     /// 用户表达"全部停止"，排队人消息一并放弃（否则 brain.cancel() 的
     /// .turnSettled 会立即续发，违背意图）。cancelAll 本身不清队列，
-    /// 两种语义分离。
-    func stopEverything() {
-        cancelAll()
+    /// 两种语义分离。丢弃的人消息逐条记账（dropped + reason），不再静默。
+    func stopEverything(reason: String = "user-stop") {
+        cancelAll(reason: reason)
+        let dropped = pendingPerson
         pendingPerson.removeAll()
+        for message in dropped {
+            recordPersonDropped(message, reason: reason)
+        }
     }
 
     /// 只取消排队+运行中任务，不触碰对话车道（§4 #9）。运行中任务与
     /// cancelTask 同样先 deny 在途审批/提问（切会话/关窗路径的僵尸清理——
     /// 否则滞留审批跨会话渲染、slot 被占）。
-    private func cancelAll() {
+    private func cancelAll(reason: String) {
         for task in tasks.filter({ $0.runState == .queued }) {
-            finishTask(task.id, child: nil, target: taskTargets[task.id])
+            finishTask(task.id, child: nil, target: taskTargets[task.id], reason: reason)
         }
         for task in tasks.filter({ $0.runState == .running }) {
+            cancelReasons[task.id] = reason
             ApprovalCenter.shared.dismissForSource(task.id)
             UserInputCenter.shared.dismissForSource(task.id)
+            resolverTasks[task.id]?.cancel()
             children[task.id]?.runTask?.cancel()
             children[task.id]?.agent.cancel()
+        }
+    }
+
+    /// 只取消「投递目标是给定会话」的任务——会话被删除时调用：目标文件
+    /// 即将消失，结果无处投递，必须结账；其他会话的任务继续跑（切换不杀任务）。
+    func cancelTasks(targetingSession sessionID: String, reason: String) {
+        let doomed = tasks.filter { taskTargets[$0.id]?.sessionID == sessionID }
+        for task in doomed {
+            cancelTask(id: task.id, reason: reason)
         }
     }
 
@@ -612,17 +682,26 @@ final class BrainTaskScheduler {
         }
     }
 
-    /// 会话切换/新建前调用（§5.10）：stopEverything，运行中任务的账本由其
-    /// 异步结账自清（目标快照保留到结账完成——被取消任务的结果投回旧会话，
-    /// 不写进新会话；原 agent 实例被快照持有至结账完成）。
-    func resetForSessionChange() {
-        stopEverything()
+    /// 会话切换/新建前调用（§5.10）：**任务不死**。运行中/排队的任务继续
+    /// 跑——taskTargets 快照保证结果投回原会话；人车道的追问属于当前对话，
+    /// 丢弃但逐条记账（dropped + session-switch），不再静默。
+    func resumeTasksAcrossSessions() {
+        let dropped = pendingPerson
+        pendingPerson.removeAll()
+        for message in dropped {
+            recordPersonDropped(message, reason: "session-switch")
+        }
     }
 
-    /// 窗口关闭（onDisappear）调用：stopEverything；brain.cancel 由 store 编排
-    /// （§5.10 shutdownForClose）。
+    /// 旧入口保留为语义别名（外部仍可能引用）；真实行为见 resumeTasksAcrossSessions。
+    func resetForSessionChange() {
+        resumeTasksAcrossSessions()
+    }
+
+    /// 窗口关闭（onDisappear）调用：stopEverything（reason=app-close——重启后
+    /// 账本对账会把它们标 interrupted，用户能查到）；brain.cancel 由 store 编排。
     func shutdown() {
-        stopEverything()
+        stopEverything(reason: "app-close")
     }
 
     // MARK: - 人车道（§5.3）
@@ -634,15 +713,29 @@ final class BrainTaskScheduler {
         // 问题台账（P1）：人车道的提问也进热窗口——「我在研究 a 公司」之后
         // 任务车道问「他什么时候上市的」，指代对象在 chat 车道。
         BrainQuestionLog.record(text: trimmed, source: "chat")
-        pendingPerson.append(PendingPersonMessage(text: text, images: images))
+        // 任务账本：人消息同样「提交即在账」——切换/退出时被丢弃也查得到。
+        let ledgerID = "person-" + UUID().uuidString.prefix(8).lowercased()
+        let titleLine = trimmed.split(separator: "\n").first.map(String.init) ?? trimmed
+        TaskLedger.shared.submit(
+            id: ledgerID, sessionID: mainAgent?.sessionID ?? "-", lane: "person",
+            title: String(titleLine.prefix(48)), prompt: trimmed,
+            hasImages: !images.isEmpty, stage: "queued")
+        pendingPerson.append(PendingPersonMessage(text: text, images: images, ledgerID: ledgerID))
         flushPerson()
+    }
+
+    /// 丢弃的人消息记账（dropped + reason）：会话切换/Stop/关窗时不再静默。
+    private func recordPersonDropped(_ message: PendingPersonMessage, reason: String) {
+        guard let ledgerID = message.ledgerID else { return }
+        TaskLedger.shared.update(id: ledgerID, stage: "ended", outcome: "dropped",
+                                 reason: reason, summary: L("Not sent — dropped before delivery."))
     }
 
     /// flush 语义：每次触发只认领队头一条（同步标 claimed，单飞——已 claim
     /// 的消息不重复发起，避免 .turnSettled 时序下的二次提交）；trySubmit 的
-    /// 原子占位仍是唯一仲裁。占位失败（并发抢占）→ 复位 claimed 留在队列，
-    /// 由下一个 .turnSettled 续发——不吞消息、保持 FIFO。占位成功即已开跑，
-    /// 行随真实气泡转入「发送中」态。
+    /// 原子占位仍是唯一仲裁。占位失败（并发抢占）→ 复位 claimed 留在队列；
+    /// **agent 已空闲时立即重试一次**（原实现的洞：只等下一次 .turnSettled，
+    /// 若没有下一个事件，消息会无限期滞留）。仍忙则留给 .turnSettled。
     private func flushPerson() {
         guard let agent = mainAgent, let first = pendingPerson.first else { return }
         guard !first.claimed else { return }   // 已有在途 flush，不重复发起
@@ -651,11 +744,22 @@ final class BrainTaskScheduler {
             guard let self else { return }
             let ok = await agent.trySubmit(first.text, images: first.images)
             guard ok else {
-                // 占位失败：留在队列，复位回「待发送」，等待下一次 .turnSettled。
+                // 占位失败：留在队列，复位回「待发送」。
                 if let index = self.pendingPerson.firstIndex(where: { $0.id == first.id }) {
                     self.pendingPerson[index].claimed = false
                 }
+                // 空闲却占位失败（仲裁竞态已被清除）→ 50ms 后立即重试一次；
+                // 忙则留给 .turnSettled（避免自旋）。
+                if !agent.isRunning {
+                    Task { @MainActor [weak self] in
+                        try? await Task.sleep(nanoseconds: 50_000_000)
+                        self?.flushPerson()
+                    }
+                }
                 return
+            }
+            if let ledgerID = first.ledgerID {
+                TaskLedger.shared.update(id: ledgerID, stage: "ended", outcome: "delivered")
             }
             self.pendingPerson.removeAll { $0.id == first.id }
             self.onPersonSubmitted?()
@@ -671,7 +775,8 @@ final class BrainTaskScheduler {
     func recallPendingPerson(id: UUID) {
         guard let index = pendingPerson.firstIndex(where: { $0.id == id }),
               !pendingPerson[index].claimed else { return }
-        pendingPerson.remove(at: index)
+        let message = pendingPerson.remove(at: index)
+        recordPersonDropped(message, reason: "user-recalled")
     }
 
     /// 主 agent 事件入站（§5.10：makeAgent 的 onEvent 转发，含 .turnSettled）。

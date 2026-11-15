@@ -41,6 +41,18 @@ final class ChatSessionStore {
         // syncCurrentSession 的时序——新会话首条人消息落盘建会话后，
         // 会话出现在列表、标题/条数更新，不再滞留到下一次无关 refresh）。
         scheduler.onPersonSubmitted = { [weak self] in self?.syncCurrentSession() }
+        // 任务账本启动对账：上一进程遗留的进行中记录（queued/running/
+        // analyzing）已不可能完成 → 标 interrupted(relaunch)，横幅与侧栏
+        // 徽标据此提醒「上次有 N 个问题未完成」。
+        // CLI 模式（--smoke/--brain-smoke/--brain-exec 等）跳过：它们与同机
+        // 运行的 app 共用 ~/.moppet 账本，对账会把 app 里正在跑的任务误标中断。
+        let cliMode = CommandLine.arguments.contains {
+            ["--smoke", "--brain-smoke", "--brain-exec", "--probe-render", "--route-perf"]
+                .contains($0)
+        }
+        if !cliMode {
+            TaskLedger.shared.reconcileOnLaunch()
+        }
         refresh()
     }
 
@@ -109,10 +121,10 @@ final class ChatSessionStore {
     /// the first submit (BrainAgent.submit begins the session) — an abandoned
     /// "+" click leaves zero junk on disk.
     func newSession() {
-        // §5.10 顺序：先 resetForSessionChange（stopEverything：cancelAll +
-        // pendingPerson 清空）再 cancel/换 agent——顺序保证被取消任务的目标
-        // 快照仍指旧 agent，且人队列不会把旧对话的话发进新对话（评审 #11）。
-        scheduler.resetForSessionChange()
+        // 切换不再杀任务（任务不死是「不丢任务」的核心）：运行中/排队的任务
+        // 继续跑——taskTargets 快照保证结果仍投回原会话；只有人车道的追问
+        // 会被丢弃（逐条记入任务账本，不静默）。停掉的是当前对话主回合。
+        scheduler.resumeTasksAcrossSessions()
         if brain.isRunning { brain.cancel() }
         brain = ChatSessionStore.makeAgent()
         wireAgent(brain)
@@ -123,7 +135,7 @@ final class ChatSessionStore {
 
     /// Switch to (resume) an existing rollout session.
     func resume(_ info: SessionInfo) {
-        scheduler.resetForSessionChange()
+        scheduler.resumeTasksAcrossSessions()
         if brain.isRunning { brain.cancel() }
         brain = ChatSessionStore.makeAgent(resuming: info.id)
         wireAgent(brain)
@@ -157,6 +169,11 @@ final class ChatSessionStore {
         // 落进「子文件已删、Writer 未失效」的窗口，Writer 兜底分支重建无
         // sessionMeta 头的孤儿 JSONL（主文件在失效后重删自愈，子文件不会）。
         // 账本里已结账出场的子 agent 无需失效——其展开已结束、不再 append。
+        // 只取消「投递目标是这些会话」的任务：别的会话的任务继续跑（切换
+        // 不杀任务），但目标会话已删除的任务无处投递，必须结账并记账。
+        for id in ids {
+            scheduler.cancelTasks(targetingSession: id, reason: "session-deleted")
+        }
         for id in ids {
             scheduler.invalidateWriters(parentSessionID: id)
         }

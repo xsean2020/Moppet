@@ -204,6 +204,7 @@ enum NetworkOptimizer {
                      target: [String], currentDNS: [String],
                      currentPAC: (url: String, enabled: Bool)? = nil,
                      currentMTU: Int? = nil,
+                     currentMTUIsManual: Bool? = nil,
                      desiredMTU: Int = 1400) -> Plan {
         var warnings: [String] = []
         var apply: [String] = []
@@ -284,13 +285,23 @@ enum NetworkOptimizer {
             // MTU is set on the *device*, unlike DNS/PAC which take a service.
             apply = ["networksetup -setMTU \(device) \(desiredMTU)"]
             // Restore exactly what the pre-flight read found (design rule
-            // above): a user on a manual MTU gets that value back instead of
-            // being reset to "automatic", and the apply never touches media,
-            // so the rollback must not either. Only when nothing was read
-            // (readMTU failed — no evidence at all) is the automatic reset
-            // the documented fallback.
-            rollback = currentMTU.map { ["networksetup -setMTU \(device) \($0)"] }
-                ?? ["networksetup -setMTUAndMediaAutomatically \(device)"]
+            // above) — the configuration MODE, not just the number. `-getMTU`
+            // prints the same digits for a manual 1500 and an automatic 1500,
+            // so a value-based rollback for an automatic configuration would
+            // silently convert it to manual: a value set is what manual *is*,
+            // and only `-setMTUAndMediaAutomatically` restores the automatic
+            // state (mirroring how dnsSwitch restores "Empty" for DHCP
+            // instead of a guessed resolver). Evidence therefore decides:
+            // mode read as automatic → automatic reset; a value with a
+            // manual or unknown mode → that value back (and the apply never
+            // touches media, so the rollback must not either). Only when
+            // nothing was read (readMTU failed — no evidence at all) is the
+            // automatic reset the documented fallback.
+            if let currentMTU, currentMTUIsManual != false {
+                rollback = ["networksetup -setMTU \(device) \(currentMTU)"]
+            } else {
+                rollback = ["networksetup -setMTUAndMediaAutomatically \(device)"]
+            }
         }
 
         return Plan(action: action, service: service,
@@ -356,6 +367,31 @@ enum NetworkOptimizer {
         return Int(output[range.upperBound...].prefix { $0.isNumber })
     }
 
+    /// Whether the device's MTU is a manually configured value — read from
+    /// SystemConfiguration's preferences.plist, the same source the System
+    /// Settings pane writes: an explicit `MTU` key exists in the device's
+    /// service entry only when the value was set by hand, because an
+    /// automatic-MTU interface (the macOS default) carries none. `-getMTU`
+    /// prints no automatic/manual marker, so this is the only way to tell a
+    /// manual 1500 from an automatic 1500 before rolling anything back.
+    /// `nil` means no evidence either way (no device, unreadable plist, no
+    /// service entry for the device): callers then keep the value-based
+    /// rollback instead of guessing a mode they cannot prove.
+    static func mtuIsManuallyConfigured(device: String) -> Bool? {
+        guard !device.isEmpty,
+              let plist = NSDictionary(contentsOfFile:
+                    "/Library/Preferences/SystemConfiguration/preferences.plist"),
+              let services = plist["NetworkServices"] as? [String: Any] else { return nil }
+        for (_, entry) in services {
+            let dict = entry as? [String: Any]
+            let iface = dict?["Interface"] as? [String: Any]
+            if iface?["DeviceName"] as? String == device {
+                return iface?["MTU"] != nil
+            }
+        }
+        return nil
+    }
+
     /// Verifies the change actually took, by re-reading the same source the
     /// plan was built from. A command exiting 0 is not evidence.
     static func verify(action: Action, service: Service?, device: String,
@@ -408,10 +444,15 @@ enum NetworkOptimizer {
             pacState = await readPAC(service: service.name)
         }
         let mtu = device.isEmpty ? nil : await readMTU(device: device)
+        // The value alone cannot distinguish a manual from an automatic
+        // configuration, so the mode evidence rides along — the rollback must
+        // restore what the machine is actually in (see plan's mtuFix case).
+        let mtuIsManual = action == .mtuFix ? mtuIsManuallyConfigured(device: device) : nil
 
         let plan = plan(action: action, service: service, device: device,
                         target: target, currentDNS: dns,
                         currentPAC: pacState, currentMTU: mtu,
+                        currentMTUIsManual: mtuIsManual,
                         desiredMTU: desiredMTU)
 
         var report = FixReport(plan: plan, applied: false, before: [], after: [],
