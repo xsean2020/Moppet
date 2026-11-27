@@ -21,14 +21,15 @@ struct UserInputQuestion: Identifiable, Equatable {
 }
 
 struct UserInputRequest: Identifiable {
-    let id = UUID()
+    let id: UUID
     let questions: [UserInputQuestion]
     /// 归属标签（设计文档 §5.7）：任务子 agent 传 taskID；主 agent nil。
     let source: String?
     private let responder: @Sendable ([String: String]?) -> Void
 
-    init(questions: [UserInputQuestion], source: String? = nil,
+    init(id: UUID = UUID(), questions: [UserInputQuestion], source: String? = nil,
          responder: @escaping @Sendable ([String: String]?) -> Void) {
+        self.id = id
         self.questions = questions
         self.source = source
         self.responder = responder
@@ -72,90 +73,38 @@ final class UserInputCenter {
     /// Test seam（headless 缩短等待用）：生产默认 300s。
     static var timeout: TimeInterval = 300
 
-        /// One shared answer channel for a request: the user answer, the timeout
-        /// and cancellation all funnel through finish(); only the first wins.
-        /// Returns whether THIS call was the winner (drove the resume).
-        private final class Channel: @unchecked Sendable {
-            let lock = NSLock()
-            var continuation: CheckedContinuation<[String: String]?, Never>?
-            var requestID: UUID?
-            var requestInstalled = false
-            private var finished = false
-
-            @discardableResult
-            func finish(_ answers: [String: String]?,
-                        beforeResume: (UUID?) -> Void = { _ in }) -> Bool {
-                lock.lock()
-                let first = !finished
-                finished = true
-                let cont = continuation
-                continuation = nil
-                let requestID = self.requestID
-                lock.unlock()
-                guard first else { return false }
-                beforeResume(requestID)
-                cont?.resume(returning: answers)
-                return true
-            }
-
-            var isFinished: Bool {
-                lock.lock()
-                defer { lock.unlock() }
-                return finished
-            }
-        }
+    private typealias Channel = BrainRequestCompletion<[String: String]?>
 
     func request(questions: [UserInputQuestion], source: String? = nil) async -> [String: String]? {
-        guard Self.uiAvailable, !questions.isEmpty else { return nil }
+        guard Self.uiAvailable, !questions.isEmpty, !Task.isCancelled else { return nil }
         let channel = Channel()
-        return await withTaskGroup(
-            of: [String: String]?.self
-        ) { [weak self] group in
-            // Strong local binding: the @Sendable child tasks below capture
-            // `self` — a weak binding is a var, which Swift flags as a
-            // concurrently-captured var. Guarded once here, children see let.
-            guard let self else {
-                channel.finish(nil)
-                return nil
-            }
-            group.addTask {
-                await withCheckedContinuation { (continuation: CheckedContinuation<[String: String]?, Never>) in
-                    channel.lock.lock()
-                    channel.continuation = continuation
-                    channel.lock.unlock()
-                    let request = UserInputRequest(questions: questions, source: source) { answers in
-                        channel.finish(answers) { requestID in
-                            self.clearPending(id: requestID)
-                        }
-                    }
-                    channel.lock.lock()
-                    channel.requestID = request.id
-                    channel.requestInstalled = true
-                    channel.lock.unlock()
-                    // A concurrent answer/cancel may have won before
-                    // installation — never park a card for a finished
-                    // channel, and never strand the continuation either.
-                    guard !channel.isFinished else {
-                        continuation.resume(returning: nil)
-                        return
-                    }
-                    self.enqueue(PendingEntry(request: request, channel: channel))
+        let id = UUID()
+        let answers = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                channel.install(continuation)
+                guard !channel.isFinished, !Task.isCancelled else {
+                    channel.finish(nil)
+                    return
                 }
+                let request = UserInputRequest(id: id, questions: questions, source: source) { answers in
+                    channel.finish(answers) { self.clearPending(id: id) }
+                }
+                self.enqueue(PendingEntry(request: request, channel: channel))
             }
-            let first = await group.next() ?? nil
-            // Belt-and-braces: if the group ended without anyone finishing
-            // the channel (cancellation between the two awaits), un-park now.
+        } onCancel: {
             channel.finish(nil)
-            group.cancelAll()
-            _ = await group.next()   // drain
-            return first
+            self.clearPending(id: id)
         }
+        // Main-queue cleanup is ordered with enqueue; await it before the
+        // caller observes completion (including answer/cancel races).
+        await MainActor.run { self.clearPendingOnMain(id: id) }
+        return Task.isCancelled ? nil : answers
     }
 
     /// 入 pending 或 queued（主线程串行）。成为 pending 时武装 300s 计时。
     private func enqueue(_ entry: PendingEntry) {
         let op = { [weak self] in
-            guard let self else { return }
+            guard let self, !entry.channel.isFinished else { return }
             if self.pending == nil {
                 self.present(entry)
             } else {
@@ -173,6 +122,7 @@ final class UserInputCenter {
         // @Observable state must change on main; fire-and-forget is safe
         // (PetBus pattern). Headless callers never reach here (uiAvailable).
         let install = { [weak self] in
+            guard !entry.channel.isFinished else { self?.presentNext(); return }
             self?.pending = entry.request
             self?.requestedAt = Date()
             self?.activeChannel = entry.channel
@@ -191,17 +141,18 @@ final class UserInputCenter {
     private func armTimeout() {
         timeoutTask?.cancel()
         guard let channel = activeChannel else { return }
-        let source = pending?.source   // 与通道同源：present 时二者一起安装
-        timeoutTask = Task { [weak self, channel, source] in
+        let source = pending?.source
+        let id = pending?.id
+        timeoutTask = Task { [weak self, channel, source, id] in
             try? await Task.sleep(nanoseconds: UInt64(Self.timeout * 1_000_000_000))
             guard let self, !Task.isCancelled else { return }
-            self.timeoutFired(channel: channel, source: source)
+            self.timeoutFired(channel: channel, id: id, source: source)
         }
     }
 
-    private func timeoutFired(channel: Channel, source: String?) {
-        let timedOut = channel.finish(nil) { [weak self] requestID in
-            self?.clearPending(id: requestID)
+    private func timeoutFired(channel: Channel, id: UUID?, source: String?) {
+        let timedOut = channel.finish(nil) { [weak self] in
+            self?.clearPending(id: id)
         }
         // Only a REAL timeout gets announced (the winner check — the old
         // code said "timed out" after every normal answer too).
@@ -229,9 +180,8 @@ final class UserInputCenter {
             guard let self else { return }
             while let current = self.pending, current.source == source,
                   let channel = self.activeChannel {
-                channel.finish(nil) { [weak self] requestID in
-                    self?.clearPending(id: requestID)
-                }
+                channel.finish(nil)
+                self.clearPendingOnMain(id: current.id)
             }
             while let index = self.queued.firstIndex(where: { $0.request.source == source }) {
                 let entry = self.queued.remove(at: index)
@@ -256,7 +206,9 @@ final class UserInputCenter {
     }
 
     private func clearPendingOnMain(id: UUID?) {
-        if let id, pending?.id != id { return }   // a newer request owns the slot
+        guard let id else { return }
+        queued.removeAll { $0.request.id == id }
+        guard pending?.id == id else { return }
         presentNext()
     }
 

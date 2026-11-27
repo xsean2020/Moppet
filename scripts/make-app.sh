@@ -22,7 +22,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 echo "→ bundling binary + resources…"
 cp "$ROOT/.build/release/Moppet" "$APP/Contents/MacOS/Moppet"
 # SPM resource bundle (stickers + vrma) must sit in Contents/Resources.
-# SwiftPM emits one resource bundle per target. MatePet owns the VRM page,
+# SwiftPM emits one resource bundle per target. Pet target owns the VRM page,
 # three.js/vendor files and Zome.vrm; VRMRealityKit owns its MToon metallibs.
 for bundle in "$ROOT"/.build/release/*.bundle; do
   if [ -d "$bundle" ]; then
@@ -51,7 +51,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>NSPrincipalClass</key><string>NSApplication</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
-  <!-- MatePet serves its bundled WebGL page from a loopback-only static
+  <!-- Pet serves its bundled WebGL page from a loopback-only static
        server (file:// origins cannot load three-vrm's ES modules + VRM). -->
   <key>NSAppTransportSecurity</key>
   <dict>

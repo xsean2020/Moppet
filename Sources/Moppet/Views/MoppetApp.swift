@@ -5,22 +5,27 @@ import AppKit
 struct MoppetApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
+    // Bitmap probes must not launch the real workspace, migrate settings, or
+    // restore background services before their offscreen window has rendered.
+    static let isOffscreenRenderProbe: Bool = {
+        let flags: Set<String> = ["--probe-render", "--probe-window", "--probe-home",
+                                  "--probe-sidebar", "--probe-analyze-render"]
+        return !flags.isDisjoint(with: CommandLine.arguments)
+    }()
+
     init() {
         // Writing to a dead child's pipe (exec sessions, MCP servers) kills
         // this whole process with SIGPIPE — ignore it process-wide so the
         // write returns an error instead (verified: exit 141 without this).
         signal(SIGPIPE, SIG_IGN)
-        // Relocate pre-rename "Cleaner" data (settings, keys, brain
-        // sessions, history, whitelist) — must run before ANY reader, in
-        // every mode (GUI and the headless CLI paths below).
-        LegacyMigration.runIfNeeded()
 
         // Flag hardening: a typo'd headless flag used to fall through to a
         // FULL GUI launch (pet panel + persisted MCP HTTP listener).
         let knownFlags: Set<String> = ["--smoke", "--brain-smoke", "--mcp", "--mcp-http",
                                        "--brain-exec", "--yes", "--probe-floater",
                                        "--probe-models", "--probe-pet-bubble",
-                                       "--probe-pet-panel", "--probe-imk", "--probe-analyze",
+                                       "--probe-pet-panel", "--probe-pet-scale",
+                                       "--probe-imk", "--probe-analyze",
                                        "--probe-analyze-render", "--probe-render", "--probe-sidebar", "--probe-home",
                                        "--net-probe",
                                        "--samples", "--hosts", "--json", "--throughput",
@@ -42,12 +47,16 @@ struct MoppetApp: App {
             exit(2)
         }
 
+        // Relocate pre-rename settings before any normal app or CLI reader.
+        // Offscreen renderers use local fixtures, not migrated user data.
+        if !Self.isOffscreenRenderProbe { LegacyMigration.runIfNeeded() }
+
         // Headless self-test: `Moppet --smoke` exercises the core engine and exits.
         if args.contains("--smoke") {
             SmokeTest.run()
         }
         // Page layout render: `--probe-render <clean|optimize> <png>
-        // [light|dark] [expanded]` writes a PNG offscreen (no real scan, no
+        // [light|dark] [expanded] [h=N] [w=N]` writes a PNG offscreen (no real scan, no
         // deletion) so a layout can be checked without screen recording.
         if let index = args.firstIndex(of: "--probe-render") {
             guard args.count > index + 2 else {
@@ -66,10 +75,14 @@ struct MoppetApp: App {
                 guard arg.hasPrefix("h=") else { return nil }
                 return CGFloat(Double(arg.dropFirst(2)) ?? 0)
             }.first ?? 860
+            let width = args.compactMap { arg -> CGFloat? in
+                guard arg.hasPrefix("w=") else { return nil }
+                return CGFloat(Double(arg.dropFirst(2)) ?? 0)
+            }.first
             Task { @MainActor in
                 PageRenderProbe.run(page: page, outputPath: output,
                                     appearance: appearance, expandFirst: expand,
-                                    height: height)
+                                    height: height, width: width)
             }
         }
         // Analyze ring render: writes a PNG of the page with a synthetic
@@ -192,6 +205,83 @@ struct MoppetApp: App {
                 check(0)
             }
         }
+        // Pet SCALE probe: with a wide bubble up (panel width owned by the
+        // bubble, not the pet's base size), push the Settings slider through
+        // several scales and assert the pet's screen anchor — feet + horizontal
+        // centre — does not move. This is the "dragging the size slider makes
+        // the pet wander across the screen" regression, end to end.
+        if args.contains("--probe-pet-scale") {
+            PetView.debugLongAnswerOnAppear = true
+            let anchorTolerance: CGFloat = 1.0
+            // Probe touches persisted prefs — restore them on every exit path.
+            let scaleBackup = PetSettings.sizeScale
+            let followBackup = PetSettings.followScreen
+            let frameBackup = PetSettings.savedFrame
+            func finish(_ code: Int32, _ message: String) -> Never {
+                PetSettings.sizeScale = scaleBackup
+                PetSettings.followScreen = followBackup
+                PetSettings.savedFrame = frameBackup
+                print(message)
+                exit(code)
+            }
+            // Startup's screen-follow repair passes can re-home the pet at
+            // 1s/3s and would read as scale drift; wait past them, then set a
+            // known scale so the bubble reliably owns the panel width.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.6) {
+                MainActor.assumeIsolated {
+                    PetPanelController.shared.applySizeScale(1.0)
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                    func panel() -> NSPanel? {
+                        NSApp.windows.first { $0 is PetPanel } as? NSPanel
+                    }
+                    func check(_ attempts: Int) {
+                        guard let pet = panel() else {
+                            if attempts < 40 {
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { check(attempts + 1) }
+                            } else {
+                                finish(3, "probe-pet-scale: no pet panel")
+                            }
+                            return
+                        }
+                        // The wide answer must already own the panel width, or
+                        // the probe would pass without exercising the
+                        // bubble/scale race.
+                        let bubbleWide = pet.frame.width > PetSettings.currentSize.width + 20
+                        guard bubbleWide || attempts >= 40 else {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { check(attempts + 1) }
+                            return
+                        }
+                        let anchor = NSPoint(x: pet.frame.midX, y: pet.frame.minY)
+                        // Deliberately spans up, down and past 100% so both
+                        // layout directions and the bubble-width crossover run.
+                        let scales: [CGFloat] = [1.45, 0.75, 2.4, 1.0]
+                        func apply(_ index: Int) {
+                            guard index < scales.count else {
+                                finish(0, "probe-pet-scale: anchor=\(anchor) final=\(pet.frame) "
+                                          + "bubbleWide=\(bubbleWide) PASS")
+                            }
+                            MainActor.assumeIsolated {
+                                PetPanelController.shared.applySizeScale(scales[index])
+                            }
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                                let now = NSPoint(x: pet.frame.midX, y: pet.frame.minY)
+                                print("probe-pet-scale: step scale=\(scales[index]) frame=\(pet.frame) "
+                                      + "anchorNow=\(now)")
+                                let drift = max(abs(now.x - anchor.x), abs(now.y - anchor.y))
+                                guard drift <= anchorTolerance else {
+                                    finish(2, "probe-pet-scale: scale=\(scales[index]) anchor=\(anchor) "
+                                              + "moved=\(now) drift=\(drift) frame=\(pet.frame) FAIL")
+                                }
+                                apply(index + 1)
+                            }
+                        }
+                        apply(0)
+                    }
+                    check(0)
+                }
+            }
+        }
         // Floater color diagnostics: see Airi.probeFloaterColors.
         if args.contains("--probe-floater") {
             Airi.probeFloaterColors()
@@ -200,7 +290,7 @@ struct MoppetApp: App {
         // instead of here: WKWebView needs a launched NSApplication, and a
         // probe that spins its own run loop before launch never gets a
         // compositor. See AppDelegate.
-        // Full-window render: `--probe-window <page> <png> [light|dark] [h=N]`
+        // Full-window render: `--probe-window <page> <png> [light|dark] [h=N] [w=N]`
         // draws the real sidebar beside the real page — the README gallery
         // format (see WindowRenderProbe).
         if let index = args.firstIndex(of: "--probe-window") {
@@ -216,11 +306,15 @@ struct MoppetApp: App {
                 guard arg.hasPrefix("h=") else { return nil }
                 return CGFloat(Double(arg.dropFirst(2)) ?? 0)
             }.first ?? 820
+            let width = args.compactMap { arg -> CGFloat? in
+                guard arg.hasPrefix("w=") else { return nil }
+                return CGFloat(Double(arg.dropFirst(2)) ?? 0)
+            }.first
             let expand = args.contains("expanded")
             Task { @MainActor in
                 WindowRenderProbe.run(page: page, outputPath: output,
                                       appearance: appearance, height: height,
-                                      expandFirst: expand)
+                                      expandFirst: expand, width: width)
             }
         }
         // Subscription backend diagnostics: `Moppet --probe-models` dumps
@@ -273,17 +367,21 @@ struct MoppetApp: App {
         // reuses/activates the existing window instead of spawning a fresh
         // duplicate on every "Ask the Brain" / "Open Main Window" click.
         Window("Moppet", id: "main") {
-            RootView()
-                .frame(minWidth: 980, minHeight: 640)
+            if Self.isOffscreenRenderProbe {
+                Color.clear.frame(width: 1, height: 1)
+            } else {
+                RootView()
+                    .frame(minWidth: 980, minHeight: 640)
+            }
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1080, height: 700)
 
         Window("Pet Chat", id: "chat") {
-            ChatView()
+            if !Self.isOffscreenRenderProbe { AssistantView() }
         }
         .windowStyle(.hiddenTitleBar)
-        .defaultSize(width: 900, height: 640)
+        .defaultSize(width: 1440, height: 900)
 
         // Menu-bar item lives in the SwiftUI scene world, so it keeps a
         // working `openWindow` even when every document window is closed —
@@ -291,23 +389,33 @@ struct MoppetApp: App {
         MenuBarExtra {
             MenuBarContent()
         } label: {
-            // Monochrome template glyph: a colored app icon next to the other
-            // white menu-bar symbols looked pasted-on. `cat.fill` matches the
-            // system style and still reads as the Moppet mascot.
-            Image(systemName: "cat.fill")
+            // The prototype's dialogue-M mark (core.js `logoHTML` / menu-bar
+            // template), rendered as a monochrome TEMPLATE image so the
+            // system tints it for light/dark/selected like every other
+            // menu-bar symbol.
+            Image(nsImage: MoppetBrandIcon.image)
         }
         .menuBarExtraStyle(.menu)
     }
 }
 
-/// Brand mark for the sidebar / title bar — the FULL app icon (rounded
-/// background included). The transparent menu-bar crop reads as a muddy
-/// smudge at 14–20pt; the app icon stays clean at those sizes.
+/// Brand mark for the sidebar / title bar / menu bar — the prototype's
+/// dialogue-M. The menu bar loads the design-repo VECTOR PDF template
+/// (design/menu-icon/moppet-menu-template.pdf): Template semantics let
+/// macOS tint it per appearance and selection, at any Retina scale.
+/// (A hand-rendered NSBitmapImageRep was tried first and mis-mapped —
+/// the PDF is the design spec's own integration path, so use it.)
 enum MoppetBrandIcon {
     static let image: NSImage = {
-        Bundle.module.image(forResource: "brand")
-            ?? NSImage(systemSymbolName: "cat.fill", accessibilityDescription: "Moppet")
-            ?? NSImage()
+        if let url = Bundle.module.url(forResource: "moppet-menu-template",
+                                       withExtension: "pdf"),
+           let vector = NSImage(contentsOf: url) {
+            vector.size = NSSize(width: 18, height: 18)
+            vector.isTemplate = true
+            return vector
+        }
+        return NSImage(systemSymbolName: "bubble.left.and.bubble.right.fill",
+                       accessibilityDescription: "Moppet") ?? NSImage()
     }()
 }
 
@@ -371,6 +479,7 @@ struct WindowIdentifierTagger: NSViewRepresentable {
 extension Notification.Name {
     static let moppetNavigateSettings = Notification.Name("moppet.navigate.settings")
     static let moppetNavigateClean = Notification.Name("moppet.navigate.clean")
+    static let moppetNavigateChat = Notification.Name("moppet.navigate.chat")
     static let moppetLanguageChanged = Notification.Name("moppet.language.changed")
 }
 
@@ -378,7 +487,7 @@ extension Notification.Name {
 
 enum Route: String, Hashable, CaseIterable, Identifiable {
     case dashboard, clean, orphans, uninstall, optimize, startup, analyze, status,
-         purge, slim, hogs, largeFiles, history, settings
+         purge, slim, hogs, largeFiles, history, skillsMcp, settings
 
     var id: String { rawValue }
 
@@ -399,6 +508,7 @@ enum Route: String, Hashable, CaseIterable, Identifiable {
         case .largeFiles: L("Large Files")
         case .orphans: L("Orphans")
         case .history: L("History")
+        case .skillsMcp: PrototypeShell.text("Skills & MCP", "Skills 与 MCP")
         case .settings: L("Settings")
         }
     }
@@ -422,11 +532,24 @@ enum Route: String, Hashable, CaseIterable, Identifiable {
         case .largeFiles: "doc.text.magnifyingglass"
         case .orphans: "tray"
         case .history: "clock.arrow.circlepath"
+        case .skillsMcp: "puzzlepiece.extension"
         case .settings: "gearshape"
         }
     }
 
-    /// mole command equivalence shown as a tiny caption in the sidebar.
+    // Keep the route identities and shared feature titles stable. The shell
+    // uses more explicit labels where the shorter titles need context.
+    var shellTitle: String {
+        switch self {
+        case .dashboard: PrototypeShell.text("Space Overview", "空间总览")
+        case .optimize: PrototypeShell.text("System Optimization", "系统优化")
+        case .status: PrototypeShell.text("System Status", "系统状态")
+        case .analyze: PrototypeShell.text("Disk Analysis", "磁盘分析")
+        case .slim: PrototypeShell.text("App Slimming", "应用瘦身")
+        case .history: PrototypeShell.text("Operation History", "操作历史")
+        default: title
+        }
+    }
 }
 
 struct RootView: View {
@@ -436,62 +559,81 @@ struct RootView: View {
     /// visible L() call to re-resolve (sidebar included).
     @State private var languageRevision = 0
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
-        // Bound (not .constant) so the system title-bar sidebar toggle works —
-        // a constant binding swallows the toggle's writes and the button
-        // appears dead.
+        splitShell
+            .background(shortcutControls)
+            .onAppear {
+                WindowRouter.shared.openMainHandler = { openWindow(id: "main") }
+                WindowRouter.shared.openChatHandler = { openWindow(id: "chat") }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .moppetNavigateClean)) { _ in
+                route = .clean
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .moppetLanguageChanged)) { _ in
+                // Force the whole tree (sidebar included) to re-evaluate L().
+                languageRevision += 1
+            }
+            .id(languageRevision)
+            .onReceive(NotificationCenter.default.publisher(for: .moppetNavigateSettings)) { _ in
+                route = .settings
+            }
+            .task {
+                await routePerfProbe()
+                await analyzeRingProbe()
+            }
+    }
+
+    private var splitShell: some View {
+        // Keep the system's sidebar toggle, traffic lights and split divider.
         NavigationSplitView(columnVisibility: $columnVisibility) {
             sidebar
         } detail: {
-            // NOTE: no .id(route) and no withAnimation on switches — the
-            // switch already swaps view identity (fresh @State per module),
-            // and forcing a full-column teardown/insert animation measured
-            // 150–750ms per click on Intel. DeferredView then commits the
-            // route change instantly and builds the heavy tree next frame.
+            // Heavy pages keep their existing deferred build and lifetimes.
             DeferredView {
                 detail
             }
+            .background(PrototypeShell.canvas.opacity(reduceTransparency ? 1 : 0.42))
         }
         .navigationSplitViewStyle(.balanced)
-        .background(WindowVibrancy())
+        .background(shellMaterial)
         .background(WindowIdentifierTagger(id: WindowRouter.mainWindowID))
-        .onAppear {
-            // The main window is the app's primary scene-scoped context —
-            // register openWindow with the router so the pet panel and the
-            // menu bar can reopen/focus windows from AppKit at any time.
-            WindowRouter.shared.openMainHandler = { openWindow(id: "main") }
-            WindowRouter.shared.openChatHandler = { openWindow(id: "chat") }
+    }
+
+    @ViewBuilder
+    private var shellMaterial: some View {
+        if reduceTransparency {
+            PrototypeShell.chrome
+        } else {
+            WindowVibrancy()
         }
-        // In-window shortcuts: MenuBarExtra (.menu) key equivalents only fire
-        // while its menu is OPEN, so ⌘, never reached Settings from the main
-        // window. A hidden button inside the window works whenever it is key.
-        .background {
-            Group {
-                Button("") { route = .settings }
-                    .keyboardShortcut(",", modifiers: .command)
-                Button("") { QuickScan.run() }
-                    .keyboardShortcut("s", modifiers: .command)
+    }
+
+    // Menu-bar shortcuts only fire while its menu is open. Keep these in the
+    // main window hierarchy, including when the sidebar is collapsed.
+    private var shortcutControls: some View {
+        VStack {
+            Button("") { route = .settings }
+                .keyboardShortcut(",", modifiers: .command)
+            Button("") { QuickScan.run() }
+                .keyboardShortcut("s", modifiers: .command)
+            Button("") {
+                if PetPanelController.shared.isVisible {
+                    QuickChat.shared.toggleInput()
+                } else {
+                    WindowRouter.shared.showChat()
+                }
             }
-            .opacity(0)
-            .frame(width: 0, height: 0)
-            .accessibilityHidden(true)
+            .keyboardShortcut(Self.assistantShortcut)
+            ForEach(Self.numberedRoutes) { item in
+                Button("") { route = item }
+                    .keyboardShortcut(Self.routeShortcut(item))
+            }
         }
-        .onReceive(NotificationCenter.default.publisher(for: .moppetNavigateClean)) { _ in
-            route = .clean
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .moppetLanguageChanged)) { _ in
-            // Force the whole tree (sidebar included) to re-evaluate L().
-            languageRevision += 1
-        }
-        .id(languageRevision)
-        .onReceive(NotificationCenter.default.publisher(for: .moppetNavigateSettings)) { _ in
-            route = .settings
-        }
-        .task {
-            await routePerfProbe()
-            await analyzeRingProbe()
-        }
+        .opacity(0)
+        .frame(width: 0, height: 0)
+        .accessibilityHidden(true)
     }
 
     /// `--probe-analyze`: jump straight to the Analyze page so the centered
@@ -537,15 +679,14 @@ struct RootView: View {
         route = .dashboard
     }
 
-    /// ⌘1…⌘9 jumps to the first nine sidebar routes (dashboard first),
-    /// giving the whole app keyboard navigation without touching the flow.
+    // Preserve the existing key assignments even as the visual groups change.
+    private static let numberedRoutes: [Route] = [
+        .dashboard, .clean, .uninstall, .orphans, .purge, .slim, .hogs, .largeFiles, .optimize
+    ]
+    static let assistantShortcut = KeyboardShortcut("k", modifiers: .command)
+
     static func routeShortcut(_ route: Route) -> KeyboardShortcut? {
-        // Same order as RouteGroup so the shortcut number matches what the
-        // eye counts in the sidebar (rows are reordered, shortcuts follow).
-        let ordered: [Route] = [.dashboard, .clean, .uninstall, .orphans, .purge,
-                                .slim, .hogs, .largeFiles, .optimize, .startup,
-                                .status, .analyze, .history, .settings]
-        guard let index = ordered.firstIndex(of: route), index < 9 else { return nil }
+        guard let index = numberedRoutes.firstIndex(of: route) else { return nil }
         return KeyboardShortcut(KeyEquivalent(Character(String(index + 1))), modifiers: .command)
     }
 
@@ -555,7 +696,7 @@ struct RootView: View {
     private var detail: some View {
         switch route {
         case .dashboard:
-            HomeView(navigate: { route = $0 }, openChat: { openWindow(id: "chat") })
+            HomeView(navigate: { route = $0 }, openChat: { WindowRouter.shared.showChat() })
         case .clean:
             CleanView(onClose: backToDashboard)
         case .orphans:
@@ -569,7 +710,7 @@ struct RootView: View {
         case .analyze:
             AnalyzeView(onClose: backToDashboard)
         case .status:
-            StatusView(onClose: backToDashboard)
+            StatusView(onClose: backToDashboard, onAnalyzeDisk: { route = .analyze })
         case .purge:
             PurgeView(onClose: backToDashboard)
         case .slim:
@@ -580,6 +721,8 @@ struct RootView: View {
             LargeFilesView(onClose: backToDashboard)
         case .history:
             HistoryView(onClose: backToDashboard)
+        case .skillsMcp:
+            CapabilitiesView(onBack: { WindowRouter.shared.showChat() })
         case .settings:
             SettingsView(onClose: backToDashboard)
         }

@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 /// Headless Brain verification (`Moppet --brain-smoke`): a ScriptedModel
 /// drives the full codex-style loop — apply_patch on real files, sandboxed
@@ -81,6 +82,12 @@ enum BrainSmokeTest {
             }
             return value!
         }
+
+        // Work coding uses its own runtime and temporary project roots. Its
+        // scripted model suite is also reachable from the existing CLI entry.
+        let workCodingFailures = awaitMainValue { await WorkCodingSmoke.run() }
+        expect("work coding: isolated scripted runtime smoke", workCodingFailures.isEmpty,
+               workCodingFailures.joined(separator: " | "))
 
         let sema = DispatchSemaphore(value: 0)
 
@@ -1368,6 +1375,30 @@ enum BrainSmokeTest {
             expect("brain rollout persisted",
                    FileManager.default.fileExists(atPath: BrainRollout.fileURL(for: agent.sessionID).path))
 
+            // 3.5) 能力选择器 Skill 注入端到端：turnInstructions 只进
+            // developer 通道；system prompt 逐字节不含技能内容。
+            let skillModel = ScriptedModel(scripted: [[
+                .textDelta("按技能写好了。"),
+                .completed(finalMessage: nil, usage: BrainUsage(inputTokens: 1, outputTokens: 1)),
+            ]])
+            let skillAgent = BrainAgent(model: skillModel)
+            skillAgent.mcpEnabled = false
+            skillAgent.cwd = workspace.path
+            skillAgent.onEvent = { _ in }
+            skillAgent.turnInstructions = "SKILL-MARKER-清晰表达指令块"
+            await skillAgent.submit("按技能写")
+            expect("skill injection reaches the developer channel",
+                   skillModel.receivedDevelopers.last?.contains("SKILL-MARKER-清晰表达指令块") == true,
+                   "developer tail=\(skillModel.receivedDevelopers.last?.suffix(60) ?? "")")
+            expect("skill injection never touches the system prompt",
+                   skillModel.receivedSystems.last?.contains("SKILL-MARKER") != true,
+                   "system contains marker=\(skillModel.receivedSystems.last?.contains("SKILL-MARKER") ?? false)")
+            expect("skill-injected turn still answers",
+                   skillAgent.items.contains {
+                       if case .message("assistant", let text) = $0 { return text.contains("按技能写好了") }
+                       return false
+                   })
+
             // 4) Rollout resume.
             let resumed = BrainRollout.load(sessionID: agent.sessionID)
             expect("rollout resume keeps items", (resumed?.items.count ?? 0) >= 8,
@@ -1572,9 +1603,530 @@ enum BrainSmokeTest {
         parityDone.wait()
         trace("parity section done")
 
+        // 6h) Shutdown regressions: local processes and explicit keyless models.
+        // Keep completion outside a TaskGroup: a regressed, stuck child task must
+        // fail a bounded check instead of making the smoke runner await it forever.
+        final class ShutdownValue<Value>: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: Value?
+            func set(_ value: Value) { lock.withLock { self.value = value } }
+            var result: Value? { lock.withLock { value } }
+        }
+        func shutdownUntil(_ seconds: TimeInterval, _ condition: () -> Bool) async -> Bool {
+            let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(seconds * 1_000_000_000)
+            while !condition(), DispatchTime.now().uptimeNanoseconds < deadline {
+                try? await Task.sleep(nanoseconds: 20_000_000)
+            }
+            return condition()
+        }
+        trace("shutdown section start")
+        awaitValue {
+            let fm = FileManager.default
+            let root = fm.temporaryDirectory
+                .appendingPathComponent("brain-shutdown-\(UUID().uuidString)", isDirectory: true)
+            do {
+                try fm.createDirectory(at: root, withIntermediateDirectories: false)
+                // Ignored signals survive exec. The PID therefore identifies the
+                // direct child (sleep), with no shell/sleep descendants to orphan.
+                try """
+                trap '' TERM
+                printf '%s\\n' "$$" > "$1"
+                exec /bin/sleep 30
+                """.write(to: root.appendingPathComponent("ignore-term.sh"),
+                          atomically: true, encoding: .utf8)
+                try """
+                printf '%s\\n' "$$" > "$1"
+                read line
+                printf 'GOT:%s\\n' "$line"
+                exit 7
+                """.write(to: root.appendingPathComponent("wait-input.sh"),
+                          atomically: true, encoding: .utf8)
+            } catch {
+                expect("shutdown: fixture setup", false, error.localizedDescription)
+                try? fm.removeItem(at: root)
+                return
+            }
+            let savedRollouts = BrainRollout.rootOverride
+            let savedHarness = HarnessStore.rootOverride
+            let savedGrowth = GrowthPaths.rootOverride
+            BrainRollout.rootOverride = root.appendingPathComponent("rollouts", isDirectory: true)
+            HarnessStore.rootOverride = root.appendingPathComponent("harness", isDirectory: true)
+            GrowthPaths.rootOverride = root.appendingPathComponent("growth", isDirectory: true)
+            defer {
+                BrainRollout.rootOverride = savedRollouts
+                HarnessStore.rootOverride = savedHarness
+                GrowthPaths.rootOverride = savedGrowth
+                try? fm.removeItem(at: root)
+            }
+            func childPID(_ file: String) -> pid_t? {
+                guard let text = try? String(contentsOf: root.appendingPathComponent(file), encoding: .utf8),
+                      let pid = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)), pid > 1
+                else { return nil }
+                return pid
+            }
+            func killFixtureChild(_ file: String) {
+                if let pid = childPID(file) { _ = Darwin.kill(pid, SIGKILL) }
+            }
+            func childIsGone(_ file: String) -> Bool {
+                guard let pid = childPID(file) else { return false }
+                return Darwin.kill(pid, 0) == -1 && errno == ESRCH
+            }
+            func childCommand(_ file: String) -> String {
+                // The fixture gets an empty environment and runs only local commands.
+                "exec /usr/bin/env -i PATH=/usr/bin:/bin /bin/sh ./ignore-term.sh \(file)"
+            }
+
+            // A full stdin pipe used to hold the lifecycle lock, blocking both
+            // terminate() and registry drain. Allow ample time to establish
+            // backpressure, then test the drain even from an already-cancelled task.
+            let registry = BrainExecSessionRegistry()
+            if let session = registry.start(
+                command: childCommand("stdin.pid"), cwd: root.path, mode: .dangerFullAccess,
+                workspaceRoot: root.path, networkAccess: false, writableRoots: []) {
+                defer { if !childIsGone("stdin.pid") { killFixtureChild("stdin.pid") } }
+                let ready = await shutdownUntil(5) { childPID("stdin.pid") != nil }
+                expect("shutdown stdin: direct child installed TERM ignore", ready)
+                let early = await session.wait(seconds: 0.5)
+                expect("shutdown wait: nil while child is running", early == nil)
+                let writeStarted = ShutdownValue<Bool>()
+                let writeFinished = ShutdownValue<Bool>()
+                let largeInput = String(repeating: "x", count: 8 * 1024 * 1024)
+                DispatchQueue.global(qos: .utility).async {
+                    writeStarted.set(true)
+                    session.write(largeInput)
+                    writeFinished.set(true)
+                }
+                let started = await shutdownUntil(5) { writeStarted.result == true }
+                let returnedBeforeCancel = await shutdownUntil(1) { writeFinished.result == true }
+                expect("shutdown stdin: large write is backpressured", ready && started && !returnedBeforeCancel)
+                let drained = ShutdownValue<Bool>()
+                let drainTask = Task {
+                    withUnsafeCurrentTask { $0?.cancel() }
+                    await registry.stopExecSessionsAndWait()
+                    drained.set(true)
+                }
+                let bounded = await shutdownUntil(8) {
+                    drained.result == true && writeFinished.result == true
+                }
+                expect("shutdown stdin: cancelled registry drain and writer finish within 8s", bounded)
+                if !bounded { killFixtureChild("stdin.pid") }
+                let cleaned = await shutdownUntil(3) {
+                    drained.result == true && writeFinished.result == true
+                }
+                expect("shutdown stdin: cleanup releases writer and drain", cleaned)
+                drainTask.cancel()
+                // Do not continue the smoke suite with stuck asynchronous work.
+                guard cleaned else { exit(1) }
+                let code = await session.wait(seconds: 0)
+                let repeated = await session.wait(seconds: 0.5)
+                expect("shutdown cancel: TERM-ignoring session exits by SIGKILL", code == SIGKILL,
+                       "exit=\(code.map(String.init) ?? "nil")")
+                expect("shutdown wait: completed status remains available", repeated == code && repeated != nil)
+                expect("shutdown registry: drain leaves no running direct children",
+                       !session.snapshot.running && registry.list().allSatisfy { !$0.running })
+                expect("shutdown stdin: direct child was reaped", childIsGone("stdin.pid"))
+            } else {
+                expect("shutdown stdin: local child spawns", false)
+            }
+
+            // Cover the ordinary wait contract without depending on Seatbelt or
+            // cancellation: nil before input, then the same nonzero code on every
+            // completed wait, with output still available to drain.
+            let waitRegistry = BrainExecSessionRegistry()
+            if let session = waitRegistry.start(
+                command: "exec /usr/bin/env -i PATH=/usr/bin:/bin /bin/sh ./wait-input.sh wait.pid",
+                cwd: root.path, mode: .dangerFullAccess, workspaceRoot: root.path,
+                networkAccess: false, writableRoots: []) {
+                defer { if !childIsGone("wait.pid") { killFixtureChild("wait.pid") } }
+                let ready = await shutdownUntil(5) { childPID("wait.pid") != nil }
+                expect("shutdown wait: input fixture is ready", ready)
+                let early = await session.wait(seconds: 0.5)
+                expect("shutdown wait: ordinary child returns nil before input", early == nil)
+                session.write("hello\n")
+                let code = await session.wait(seconds: 5)
+                expect("shutdown wait: ordinary completion preserves exit 7", code == 7,
+                       "exit=\(code.map(String.init) ?? "nil")")
+                let drained = ShutdownValue<Bool>()
+                Task { await waitRegistry.stopExecSessionsAndWait(); drained.set(true) }
+                let bounded = await shutdownUntil(5) { drained.result == true }
+                expect("shutdown wait: completed registry drains within 5s", bounded)
+                if !bounded { killFixtureChild("wait.pid") }
+                let cleaned = await shutdownUntil(3) { drained.result == true }
+                expect("shutdown wait: input fixture cleanup completes", cleaned)
+                guard cleaned else { exit(1) }
+                let repeated = await session.wait(seconds: 0)
+                expect("shutdown wait: completed exit and output survive registry drain",
+                       repeated == 7 && session.snapshot.exitCode == 7
+                       && !session.snapshot.running && session.drainOutput().contains("GOT:hello"))
+                expect("shutdown wait: ordinary child was reaped", childIsGone("wait.pid"))
+            } else {
+                expect("shutdown wait: local child spawns", false)
+            }
+
+            // The one-shot path must distinguish cancellation (real signal code)
+            // from a deadline (124), including when TERM needs KILL escalation.
+            // Full-access mode keeps these local lifecycle checks independent of
+            // the sandbox probe; none of these checks may be skipped with Seatbelt.
+            for cancelByUser in [true, false] {
+                let file = cancelByUser ? "cancel.pid" : "timeout.pid"
+                let label = cancelByUser ? "cancel" : "timeout"
+                let result = ShutdownValue<BrainSandbox.CommandResult>()
+                let execution = Task {
+                    result.set(await BrainSandbox.run(
+                        command: childCommand(file), cwd: root.path, mode: .dangerFullAccess,
+                        workspaceRoot: root.path, networkAccess: false,
+                        timeout: cancelByUser ? 30 : 2))
+                }
+                defer {
+                    execution.cancel()
+                    if !childIsGone(file) { killFixtureChild(file) }
+                }
+                let ready = await shutdownUntil(5) { childPID(file) != nil }
+                expect("shutdown \(label): direct child installed TERM ignore", ready)
+                if cancelByUser { execution.cancel() }
+                let bounded = await shutdownUntil(8) { result.result != nil }
+                expect("shutdown \(label): one-shot returns within 8s", bounded)
+                if !bounded {
+                    killFixtureChild(file)
+                    execution.cancel()
+                }
+                let cleaned = await shutdownUntil(3) { result.result != nil }
+                expect("shutdown \(label): execution cleanup completes", cleaned)
+                guard cleaned else { exit(1) }
+                if let output = result.result {
+                    if cancelByUser {
+                        expect("shutdown cancel: one-shot reports SIGKILL and cancellation",
+                               output.exitCode == SIGKILL && output.stderr == "command cancelled by user"
+                               && !output.output.contains("timed out"),
+                               "exit=\(output.exitCode) stderr=\(output.stderr)")
+                    } else {
+                        expect("shutdown timeout: preserves exit 124 and deadline semantics",
+                               output.exitCode == 124 && output.stderr == "command timed out after 2s"
+                               && !output.output.contains("cancelled"),
+                               "exit=\(output.exitCode) stderr=\(output.stderr)")
+                    }
+                }
+                expect("shutdown \(label): direct child was reaped", childIsGone(file))
+            }
+
+            let settings = AISettings(vendor: .glm, baseURL: "", model: "", apiKey: "", activeProfileID: nil)
+            let workModel = ScriptedModel(scripted: [[
+                .textDelta("must not run"), .completed(finalMessage: nil, usage: nil),
+            ]])
+            let work = BrainAgent(model: workModel, settings: settings)
+            work.cwd = root.path
+            work.networkAccess = false
+            work.mcpEnabled = false
+            work.announcesToPet = false
+            work.configureWorkCoding(scope: WorkCodingScope(id: "shutdown-work", roots: [root]), sessionID: nil)
+            work.cancel() // Retire before any trySubmit claim, without cancelling its future caller.
+            let workResult = ShutdownValue<Bool>()
+            let workSubmission = Task { workResult.set(await work.trySubmit("late Work submission")) }
+            let workFinished = await shutdownUntil(5) { workResult.result != nil }
+            expect("shutdown Work: retired agent rejects later uncancelled submission",
+                   workFinished && workResult.result == false)
+            workSubmission.cancel()
+            if !workFinished { work.cancel() }
+            let workCleaned = await shutdownUntil(3) { workResult.result != nil }
+            expect("shutdown Work: submission cleanup completes", workCleaned)
+            guard workCleaned else { exit(1) }
+            if workFinished {
+                expect("shutdown Work: rejected claim has no model, transcript, or rollout side effects",
+                       workModel.receivedUserTexts.isEmpty && work.items.isEmpty && !work.writerExists
+                       && !fm.fileExists(atPath: BrainRollout.fileURL(for: work.sessionID).path)
+                       && !work.isRunning && work.lastError == "cancelled")
+            }
+            let workDrained = ShutdownValue<Bool>()
+            Task { await work.awaitWorkExecutionDrain(); workDrained.set(true) }
+            let workDrainFinished = await shutdownUntil(5) { workDrained.result == true }
+            expect("shutdown Work: retired agent drain completes", workDrainFinished)
+            guard workDrainFinished else { exit(1) }
+
+            // The same Stop must not permanently close an ordinary Chat agent.
+            let chatModel = ScriptedModel(scripted: [
+                [.textDelta("first reply"), .completed(finalMessage: nil, usage: nil)],
+                [.textDelta("reply after cancel"), .completed(finalMessage: nil, usage: nil)],
+            ])
+            let chat = BrainAgent(model: chatModel, settings: settings)
+            chat.cwd = root.path
+            chat.networkAccess = false
+            chat.mcpEnabled = false
+            chat.announcesToPet = false
+            defer { chat.cancel() }
+            for prompt in ["first Chat turn", "Chat after cancel"] {
+                let result = ShutdownValue<Bool>()
+                let submission = Task { result.set(await chat.trySubmit(prompt)) }
+                let finished = await shutdownUntil(5) { result.result != nil }
+                expect("shutdown Chat: accepts and settles \(prompt)", finished && result.result == true)
+                if !finished { chat.cancel() }
+                submission.cancel()
+                let cleaned = await shutdownUntil(3) { result.result != nil }
+                expect("shutdown Chat: submission cleanup completes for \(prompt)", cleaned)
+                guard cleaned else { exit(1) }
+                if !finished { break }
+                if prompt == "first Chat turn" { chat.cancel() }
+            }
+            expect("shutdown Chat: Stop preserves reuse and clears cancellation on the next turn",
+                   chatModel.receivedUserTexts == ["first Chat turn", "Chat after cancel"]
+                   && !chat.isRunning && chat.lastError == nil
+                   && chat.items.contains(.message(role: "assistant", content: "reply after cancel")))
+        }
+        trace("shutdown section done")
+
         // 7) 并行任务调度器（设计文档 rev.3）：双任务并行、取消幂等（单条
         //    结果行）、纯任务会话落盘、侧栏过滤、排队审批超时。
         //    全部对象 @MainActor——经 awaitMainValue 以 run loop 泵等待。
+        // Cancellation regression: controlled request/model gates, no timing sleeps.
+        awaitMainValue { @MainActor in
+            @MainActor func until(_ predicate: @MainActor () -> Bool) async {
+                let deadline = Date().addingTimeInterval(3)
+                while !predicate(), Date() < deadline { await Task.yield() }
+            }
+            let approval = ApprovalCenter()
+            let input = UserInputCenter()
+            let savedChat = UserInputCenter.chatSurfaceVisible
+            let savedApprove = ApprovalCenter.headlessAutoApprove
+            let savedDeny = ApprovalCenter.headlessDeny
+            UserInputCenter.chatSurfaceVisible = true
+            ApprovalCenter.headlessAutoApprove = false
+            ApprovalCenter.headlessDeny = false
+            defer {
+                UserInputCenter.chatSurfaceVisible = savedChat
+                ApprovalCenter.headlessAutoApprove = savedApprove
+                ApprovalCenter.headlessDeny = savedDeny
+            }
+            let questions = [UserInputQuestion(id: "q", header: "test", question: "continue?",
+                options: [.init(label: "yes", description: ""), .init(label: "no", description: "")])]
+
+            // Two anonymous agents share source=nil. Cancelling either exact
+            // request must not dismiss the other one's card or continuation.
+            let first = Task { await approval.request(title: "first", detail: "") }
+            await until { approval.pending != nil }
+            let firstCard = approval.pending
+            let queued = Task { await approval.request(title: "queued", detail: "", source: "queued") }
+            await until { approval.hasRequest(source: "queued") }
+            queued.cancel()
+            await until { !approval.hasRequest(source: "queued") }
+            expect("cancel approval: queued removed without touching pending",
+                   !approval.hasRequest(source: "queued") && approval.pending?.id == firstCard?.id)
+            // Cleanup also bounds a failing regression on the old implementation.
+            approval.dismissForSource("queued")
+            expect("cancel approval: queued continuation returns false", await queued.value == false)
+            let other = Task { await approval.request(title: "other", detail: "") }
+            await Task.yield()
+            first.cancel()
+            await until { approval.pending?.title == "other" }
+            expect("cancel approval: pending cancellation preserves other anonymous request",
+                   approval.pending?.title == "other")
+            firstCard?.respond(true) // stale surface cannot approve a cancelled request
+            approval.pending?.respond(true)
+            let firstResult = await first.value
+            let otherResult = await other.value
+            expect("cancel approval: pending false and unrelated true",
+                   firstResult == false && otherResult == true)
+            let preApproval = Task { () -> Bool in
+                withUnsafeCurrentTask { $0?.cancel() }
+                return await approval.request(title: "pre", detail: "")
+            }
+            expect("cancel approval: pre-cancel never installs", await preApproval.value == false && approval.pending == nil)
+
+            let ask = Task { await input.request(questions: questions) }
+            await until { input.pending != nil }
+            let askCard = input.pending
+            let queuedAsk = Task { await input.request(questions: questions, source: "queued-input") }
+            await until { input.hasRequest(source: "queued-input") }
+            queuedAsk.cancel()
+            await until { !input.hasRequest(source: "queued-input") }
+            expect("cancel input: queued removed without touching pending",
+                   !input.hasRequest(source: "queued-input") && input.pending?.id == askCard?.id)
+            input.dismissForSource("queued-input")
+            expect("cancel input: queued continuation returns nil", await queuedAsk.value == nil)
+            let otherAsk = Task { await input.request(questions: questions, source: "other-input") }
+            await until { input.hasRequest(source: "other-input") }
+            ask.cancel()
+            await until { input.pending?.source == "other-input" }
+            expect("cancel input: pending cancellation preserves other request", input.pending?.source == "other-input")
+            askCard?.respond(["q": "stale"])
+            input.pending?.respond(["q": "yes"])
+            let cancelledAnswer = await ask.value
+            let otherAnswer = await otherAsk.value
+            expect("cancel input: pending nil and unrelated answered", cancelledAnswer == nil && otherAnswer?["q"] == "yes")
+            let preInput = Task { () -> [String: String]? in
+                withUnsafeCurrentTask { $0?.cancel() }
+                return await input.request(questions: questions)
+            }
+            expect("cancel input: pre-cancel never installs", await preInput.value == nil && input.pending == nil)
+
+            // Approval wins, then cancellation arrives before request returns.
+            let racedApproval = Task { await approval.request(title: "race", detail: "") }
+            await until { approval.pending != nil }
+            approval.pending?.respond(true)
+            racedApproval.cancel()
+            expect("cancel approval: cancel after answer still returns false", await racedApproval.value == false)
+            let racedInput = Task { await input.request(questions: questions) }
+            await until { input.pending != nil }
+            input.pending?.respond(["q": "yes"])
+            racedInput.cancel()
+            expect("cancel input: cancel after answer still returns nil", await racedInput.value == nil)
+
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent("brain-cancel-\(UUID().uuidString)")
+            try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let victim = root.appendingPathComponent("victim.txt")
+            try? "keep".write(to: victim, atomically: true, encoding: .utf8)
+            let context = BrainTools.Context(
+                turn: BrainTurnContext(cwd: root.path, sandboxMode: .dangerFullAccess,
+                                       approvalPolicy: .untrusted, model: "scripted"),
+                workspaceRoot: root)
+            let shell = BrainToolCall(callID: "cancel-shell", name: "shell",
+                argumentsJSON: "{\"command\":\"touch shell-marker\"}")
+            let patch = BrainToolCall(callID: "cancel-patch", name: "apply_patch",
+                argumentsJSON: "{\"patch\":\"*** Begin Patch\\n*** Delete File: victim.txt\\n*** End Patch\"}")
+            for call in [shell, patch] {
+                let pendingTool = Task { await BrainTools.dispatch(call: call, context: context) { _ in } }
+                await until { ApprovalCenter.shared.pending != nil }
+                let staleCard = ApprovalCenter.shared.pending
+                pendingTool.cancel()
+                await until { ApprovalCenter.shared.pending == nil }
+                staleCard?.respond(true)
+                let output = await pendingTool.value
+                expect("cancel tool: waiting \(call.name) has no side effect", output.hasPrefix("error:")
+                       && !FileManager.default.fileExists(atPath: root.appendingPathComponent("shell-marker").path)
+                       && FileManager.default.fileExists(atPath: victim.path))
+            }
+            ApprovalCenter.headlessAutoApprove = true
+            for call in [shell, patch] {
+                let afterApprove = Task {
+                    await BrainTools.dispatch(call: call, context: context) { event in
+                        if case .approvalResolved = event { withUnsafeCurrentTask { $0?.cancel() } }
+                    }
+                }
+                let output = await afterApprove.value
+                expect("cancel tool: approved \(call.name) has no side effect", output.hasPrefix("error:")
+                       && !FileManager.default.fileExists(atPath: root.appendingPathComponent("shell-marker").path)
+                       && FileManager.default.fileExists(atPath: victim.path))
+                let preDispatch = Task {
+                    withUnsafeCurrentTask { $0?.cancel() }
+                    return await BrainTools.dispatch(call: call, context: context) { _ in }
+                }
+                expect("cancel tool: pre-cancelled \(call.name) refused", await preDispatch.value.hasPrefix("error:"))
+            }
+
+            final class HeldModel: BrainModel, @unchecked Sendable {
+                private let lock = NSLock()
+                private var start: CheckedContinuation<AsyncThrowingStream<BrainStreamEvent, Error>, Error>?
+                private var stream: AsyncThrowingStream<BrainStreamEvent, Error>.Continuation?
+                let holdsStart: Bool
+                init(holdsStart: Bool) { self.holdsStart = holdsStart }
+                var waiting: Bool { lock.withLock { start != nil || stream != nil } }
+                func streamTurn(system: String, developer: String, history: [BrainResponseItem],
+                                specs: [BrainTools.Spec]) async throws -> AsyncThrowingStream<BrainStreamEvent, Error> {
+                    if holdsStart {
+                        return try await withCheckedThrowingContinuation { continuation in
+                            lock.withLock { start = continuation }
+                        }
+                    }
+                    return AsyncThrowingStream { continuation in
+                        lock.withLock { stream = continuation }
+                        continuation.yield(.textDelta("new streaming text"))
+                    }
+                }
+                func release() {
+                    let held = lock.withLock { () -> (CheckedContinuation<AsyncThrowingStream<BrainStreamEvent, Error>, Error>?, AsyncThrowingStream<BrainStreamEvent, Error>.Continuation?) in
+                        let held = (start, stream)
+                        start = nil
+                        stream = nil
+                        return held
+                    }
+                    held.0?.resume(throwing: BrainError("stale stream failure"))
+                    held.1?.finish()
+                }
+            }
+            let oldModel = HeldModel(holdsStart: true)
+            let newModel = HeldModel(holdsStart: false)
+            let agent = BrainAgent(model: oldModel)
+            agent.mcpEnabled = false
+            agent.announcesToPet = false
+            agent.cwd = root.path
+            let oldTurn = Task { await agent.submit("old") }
+            await until { oldModel.waiting }
+            agent.cancel()
+            agent.swapModel(newModel)
+            let newTurn = Task { await agent.submit("new") }
+            await until { agent.streamingText == "new streaming text" }
+            oldModel.release()
+            await oldTurn.value
+            expect("cancel stream: stale error cannot overwrite new turn",
+                   agent.isRunning && agent.lastError == nil && agent.streamingText == "new streaming text")
+            agent.cancel()
+            expect("cancel stream: stop clears live text and tool line immediately",
+                   !agent.isRunning && agent.streamingText.isEmpty && agent.lastToolLine == nil)
+            newModel.release()
+            await newTurn.value
+            expect("cancel stream: late unwind leaves cancelled state clear",
+                   agent.streamingText.isEmpty && agent.lastToolLine == nil && agent.lastError == "cancelled")
+
+            // Hold a completed tool child before its TaskGroup returns. The
+            // next turn must see paired history immediately, and releasing the
+            // old child must not append its real result after that turn.
+            final class FinishedToolGate: @unchecked Sendable {
+                private let lock = NSLock()
+                private let releaseSignal = DispatchSemaphore(value: 0)
+                private var entered = false
+                var waiting: Bool { lock.withLock { entered } }
+                func hold() {
+                    lock.withLock { entered = true }
+                    _ = releaseSignal.wait(timeout: .now() + 10)
+                }
+                func release() { releaseSignal.signal() }
+            }
+            let toolGate = FinishedToolGate()
+            let toolModel = ScriptedModel(scripted: [[
+                .toolCall(BrainToolCall(callID: "held-read", name: "read_file",
+                                       argumentsJSON: #"{"path":"victim.txt"}"#)),
+                .completed(finalMessage: nil, usage: nil),
+            ]])
+            let pairedAgent = BrainAgent(model: toolModel)
+            pairedAgent.mcpEnabled = false
+            pairedAgent.announcesToPet = false
+            pairedAgent.cwd = root.path
+            pairedAgent.onEvent = { event in
+                if case .toolFinished(_, let id, _, _) = event, id == "held-read" {
+                    toolGate.hold()
+                }
+            }
+            let heldTurn = Task { await pairedAgent.submit("read and hold") }
+            await until { toolGate.waiting }
+            expect("cancel outputs: tool result held before group commit", toolGate.waiting)
+            pairedAgent.cancel()
+            pairedAgent.cancel() // idempotent pairing, no duplicate placeholder
+            let cancelledHistory = pairedAgent.items
+            let cancelledOutputs = cancelledHistory.compactMap { item -> String? in
+                if case .functionCallOutput("held-read", let output) = item { return output }
+                return nil
+            }
+            expect("cancel outputs: outstanding call paired exactly once before next turn",
+                   cancelledOutputs.count == 1
+                   && cancelledOutputs[0].contains("tool execution may have started")
+                   && BrainAgent.pairingSafe(cancelledHistory).count == cancelledHistory.count)
+            pairedAgent.swapModel(ScriptedModel(scripted: [[
+                .textDelta("next turn complete"), .completed(finalMessage: nil, usage: nil),
+            ]]))
+            await pairedAgent.submit("next turn")
+            let beforeRelease = pairedAgent.items
+            let diskBefore = BrainRollout.load(sessionID: pairedAgent.sessionID)?.items
+            toolGate.release()
+            await heldTurn.value
+            expect("cancel outputs: old group cannot append after new turn",
+                   pairedAgent.items == beforeRelease
+                   && pairedAgent.lastToolLine == nil
+                   && pairedAgent.lastError == nil)
+            let diskAfter = BrainRollout.load(sessionID: pairedAgent.sessionID)?.items
+            expect("cancel outputs: rollout stays paired without late duplicate",
+                   diskBefore == diskAfter && diskAfter != nil
+                   && BrainAgent.pairingSafe(diskAfter ?? []).count == diskAfter?.count)
+        }
+
         trace("scheduler section start")
         awaitMainValue { @MainActor in
             // maxConcurrent 持久化在 UserDefaults——测试前后保存/恢复。
@@ -1767,7 +2319,7 @@ enum BrainSmokeTest {
             memScheduler.mainAgent = memAgent
             memScheduler.resolverEnabled = false   // 任务记忆机械测试（7x 专测裁决）
             memScheduler.submitTask("清理下载文件夹的安装包", images: [])
-            var memDeadline = Date().addingTimeInterval(5)
+            let memDeadline = Date().addingTimeInterval(5)
             while !memScheduler.tasks.isEmpty && Date() < memDeadline {
                 try? await Task.sleep(nanoseconds: 20_000_000)
             }
@@ -1847,6 +2399,17 @@ enum BrainSmokeTest {
                 outcome.toolErrors = errors
                 return outcome
             }
+
+            let activeDependencies = ["task-b": ["task-c"], "task-c": ["task-a"]]
+            expect("resolver: dependency targets reject self and indirect cycles",
+                   BrainTaskScheduler.filterDependencyTargets(
+                    taskID: "task-a", targets: ["task-a", "task-b", "task-ended", "turn:main"],
+                    activeDependencies: activeDependencies, endedIDs: ["task-ended"])
+                        == ["task-ended", "turn:main"]
+                    && BrainTaskScheduler.filterDependencyTargets(
+                    taskID: "task-a", targets: ["task-b"],
+                    activeDependencies: ["task-b": ["task-c"], "task-c": ["task-d"]],
+                    endedIDs: []).isEmpty == false)
 
             // ── 台账（BrainQuestionLog）────────────────────────────
             BrainQuestionLog.record(text: "  a 公司营收如何  ", source: "task", taskID: "task-aaaa")
@@ -2044,6 +2607,96 @@ enum BrainSmokeTest {
                        && waitModel2.receivedUserTexts.last?.contains("营收 12 亿") == true,
                    String(waitModel2.receivedUserTexts.last?.prefix(140) ?? "none"))
 
+            // ── 解析期间形成的依赖环（真实 submitTask → resolver → pump）──
+            // Hold A's resolver until B → A and C → B exist. Its reply then
+            // tries to add A → C and A → A, in both target-accepting branches.
+            // A separate worker script avoids relying on async call ordering.
+            do {
+                final class GatedResolverModel: BrainModel, @unchecked Sendable {
+                    private let lock = NSLock()
+                    private var pending: AsyncThrowingStream<BrainStreamEvent, Error>.Continuation?
+                    var isWaiting: Bool { lock.withLock { pending != nil } }
+
+                    func streamTurn(system: String, developer: String,
+                                    history: [BrainResponseItem], specs: [BrainTools.Spec]) async throws
+                        -> AsyncThrowingStream<BrainStreamEvent, Error> {
+                        AsyncThrowingStream { continuation in
+                            lock.withLock { pending = continuation }
+                        }
+                    }
+
+                    func release(_ events: [BrainStreamEvent]) {
+                        let continuation = lock.withLock {
+                            let continuation = pending
+                            pending = nil
+                            return continuation
+                        }
+                        for event in events { continuation?.yield(event) }
+                        continuation?.finish()
+                    }
+                }
+
+                let savedRoot = GrowthPaths.rootOverride
+                defer { GrowthPaths.rootOverride = savedRoot }
+                for relation in ["wait", "enrich"] {
+                    GrowthPaths.rootOverride = resolverRoot.appendingPathComponent(
+                        "cycle-\(relation)", isDirectory: true)
+                    BrainQuestionLog.record(text: "关联判断的背景问题", source: "chat")
+                    let gate = GatedResolverModel()
+                    let cycleAgent = BrainAgent(model: gate)
+                    let cycleScheduler = BrainTaskScheduler()
+                    cycleScheduler.mainAgent = cycleAgent
+                    cycleScheduler.maxConcurrent = 2
+                    let original = "核对甲项数据"
+                    let cycleA = cycleScheduler.submitTask(original, images: [])
+                    await waitUntil(2) { gate.isWaiting }
+                    let cycleB = cycleScheduler.submitTask("继续核对乙项数据", images: [])
+                    let cycleC = cycleScheduler.submitTask("继续汇总丙项数据", images: [])
+                    expect("resolver: \(relation) cycle fixture holds A resolving with C -> B -> A",
+                           gate.isWaiting
+                               && cycleScheduler.tasks.first { $0.id == cycleA }?.resolving == true
+                               && cycleScheduler.tasks.first { $0.id == cycleA }?.dependencies.isEmpty == true
+                               && cycleScheduler.tasks.first { $0.id == cycleB }?.dependencies == [cycleA]
+                               && cycleScheduler.tasks.first { $0.id == cycleC }?.dependencies == [cycleB]
+                               && cycleScheduler.tasks.allSatisfy { $0.runState == .queued },
+                           "\(cycleScheduler.tasks.map { "\($0.id):\($0.dependencies):\($0.resolving)" })")
+                    let workers = ScriptedModel(scripted: [
+                        taskTurn("甲项核对完成"), taskTurn("乙项核对完成"), taskTurn("丙项汇总完成"),
+                    ])
+                    cycleAgent.swapModel(workers)
+                    let note = "\(relation) cycle decision applied"
+                    // The enrich rewrite is deliberately not self-contained,
+                    // forcing its fallback through the same target validation.
+                    gate.release(resolverTurn(
+                        "{\"relation\":\"\(relation)\",\"targets\":[\"\(cycleC)\",\"\(cycleA)\"],"
+                            + "\"rewritten\":\"他后来怎么样了\",\"note\":\"\(note)\"}"))
+                    await waitUntil(8) { cycleScheduler.recentEnded.count == 3 }
+                    let resolvedA = cycleScheduler.recentEnded.first { $0.id == cycleA }
+                        ?? cycleScheduler.tasks.first { $0.id == cycleA }
+                    expect("resolver: \(relation) rejects self and transitive cycle targets on submit",
+                           resolvedA?.resolving == false
+                               && resolvedA?.contextNote == note
+                               && resolvedA?.dependencies.isEmpty == true
+                               && resolvedA?.prompt == original && resolvedA?.rawPrompt == nil,
+                           resolvedA.map {
+                               "\($0.dependencies)|\($0.prompt)|\($0.contextNote ?? "nil")|\($0.outcome.rawValue)"
+                           } ?? "nil")
+                    expect("resolver: \(relation) cycle rejection lets all three tasks complete",
+                           cycleScheduler.tasks.isEmpty
+                               && Set(cycleScheduler.recentEnded.map(\.id)) == Set([cycleA, cycleB, cycleC])
+                               && cycleScheduler.recentEnded.allSatisfy { $0.outcome == .completed }
+                               && cycleScheduler.recentEnded.first { $0.id == cycleB }?.dependencies == [cycleA]
+                               && cycleScheduler.recentEnded.first { $0.id == cycleC }?.dependencies == [cycleB]
+                               && workers.receivedUserTexts.count == 3,
+                           "active=\(cycleScheduler.tasks.map { "\($0.id):\($0.dependencies)" }) "
+                               + "ended=\(cycleScheduler.recentEnded.map { "\($0.id):\($0.outcome.rawValue)" }) "
+                               + "worker calls=\(workers.receivedUserTexts.count)")
+                    // A broken cycle guard must fail boundedly without leaving
+                    // queued tasks or resolver handles behind for later checks.
+                    cycleScheduler.stopEverything()
+                }
+            }
+
             // ── 回退流（解析失败 = 现状行为）───────────────────────
             let fallbackModel = ScriptedModel(scripted: [
                 resolverTurn("抱歉，我无法按要求输出。"),
@@ -2072,7 +2725,7 @@ enum BrainSmokeTest {
             fastScheduler.maxConcurrent = 1
             _ = fastScheduler.submitTask("分析日志文件", images: [])
             fastScheduler.resolverEnabled = true
-            let fast2 = fastScheduler.submitTask("继续刚才的分析", images: [])
+            _ = fastScheduler.submitTask("继续刚才的分析", images: [])
             await waitUntil(8) { fastScheduler.recentEnded.count >= 2 }
             expect("resolver: marker hit skips the model call",
                    fastScheduler.recentEnded.count == 2
@@ -2223,7 +2876,7 @@ enum BrainSmokeTest {
                 .completed(finalMessage: confReply, usage: BrainUsage(inputTokens: 1, outputTokens: 1)),
             ]])
             EvolutionHeartbeat.noteTaskFinished(model: confModel)
-            var auditDeadline = Date().addingTimeInterval(6)
+            let auditDeadline = Date().addingTimeInterval(6)
             var auditText: String?
             while auditText == nil && Date() < auditDeadline {
                 auditText = GrowthPaths.read(
@@ -2307,7 +2960,7 @@ enum BrainSmokeTest {
                    archiveEntry.map { "\($0.runs)/\($0.completed)/\($0.failed)" } ?? "nil")
             // 再灌 3 条 → FIFO 淘汰的是最老 3 条（第一轮的保留头部），归档累加：
             // runs 5→8；淘汰的 3 条全是 completed → failed 维持 2，lastError 不被覆盖。
-            for index in 0..<3 {
+            for _ in 0..<3 {
                 BrainTaskMemory.record(BrainTaskRun(
                     signature: cleanSig, title: "清理下载文件夹的安装包", outcome: "completed",
                     error: nil, tools: ["scan_clean"], wallSeconds: 1, tokens: 1,
@@ -2562,10 +3215,16 @@ enum BrainSmokeTest {
             final class DelayedFirstModel: BrainModel, @unchecked Sendable {
                 private var calls = 0
                 private let lock = NSLock()
+                private func nextCallIndex() -> Int {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    calls += 1
+                    return calls
+                }
                 func streamTurn(system: String, developer: String,
                                 history: [BrainResponseItem],
                                 specs: [BrainTools.Spec]) async throws -> AsyncThrowingStream<BrainStreamEvent, Error> {
-                    lock.lock(); calls += 1; let index = calls; lock.unlock()
+                    let index = nextCallIndex()
                     let delay: UInt64 = index == 1 ? 3_000_000_000 : 0
                     return AsyncThrowingStream { continuation in
                         Task {

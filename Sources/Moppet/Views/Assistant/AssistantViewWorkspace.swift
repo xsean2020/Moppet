@@ -1,0 +1,1625 @@
+import SwiftUI
+import AppKit
+import UniformTypeIdentifiers
+
+// MARK: - Work surface
+
+extension AssistantView {
+
+    // MARK: Root
+
+    var workspaceSurface: some View {
+        GeometryReader { geometry in
+            let compact = geometry.size.width < 760
+            VStack(spacing: 0) {
+                if wsStore.drawerOpen {
+                    workspaceToolbar
+                    inboxDrawer
+                } else {
+                    workspaceToolbar
+                    HStack(alignment: .top, spacing: 0) {
+                        workspaceCenter
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        if inspectorOpenFlag && !compact {
+                            Divider().overlay(PrototypeShell.separator(increasedContrast: false))
+                            workspaceInspector
+                                .frame(width: 300)
+                        }
+                    }
+                    .frame(maxHeight: .infinity)
+                }
+            }
+            .onAppear {
+                workspaceAvailableWidth = geometry.size.width
+                workInspectorIsCompact = compact
+            }
+            .onChange(of: geometry.size.width) { _, width in
+                workspaceAvailableWidth = width
+                workInspectorIsCompact = width < 760
+                if width >= 760 { inspectorSheetPresented = false }
+            }
+        }
+        .sheet(isPresented: $workspaceCreatorPresented) { workspaceCreatorSheet }
+        .sheet(isPresented: $directoryManagerPresented) {
+            directoryManagerSheet(otherProject: directoryManagerOtherProject)
+        }
+        .sheet(isPresented: $inspectorSheetPresented) {
+            workspaceInspector
+                .frame(minWidth: 360, minHeight: 420)
+        }
+    }
+
+    private var inspectorOpenFlag: Bool {
+        wsStore.activeConversation?.inspectorOpen ?? true
+    }
+
+    // MARK: Toolbar (原型 assistant-workspace-toolbar)
+
+    private var workspaceToolbar: some View {
+        HStack(spacing: 10) {
+            if !railVisible { railReopenButton }
+            PrototypeIcon(name: .folder, size: 15)
+                .foregroundStyle(PrototypeShell.muted)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(PrototypeShell.text("Work", "Work"))
+                    .font(Airi.bodyFont.weight(.semibold))
+                    .foregroundStyle(PrototypeShell.ink)
+                if let workspace = wsStore.activeWorkspace, let project = wsStore.activeProject {
+                    Text("\(workspace.name) › \(project.name)")
+                        .font(Airi.footnoteFont)
+                        .foregroundStyle(PrototypeShell.muted)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        HStack(spacing: 2) {
+                toolbarChip(PrototypeShell.text("Inspector", "检查器"),
+                            active: inspectorSheetPresented || inspectorOpenFlag) {
+                    toggleInspector()
+                }
+                .accessibilityIdentifier("assistant.work.inspector.toggle")
+                toolbarChip(PrototypeShell.text("Task log", "任务记录"),
+                            active: wsStore.drawerOpen) {
+                    wsStore.drawerOpen.toggle()
+                    wsStore.drawerAll = false
+                }
+            }
+            .padding(2)
+            .background(assistantControlFill,
+                        in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            HStack(spacing: 2) {
+                Button {
+                    showingWorkSettings.toggle()
+                } label: {
+                    PrototypeIcon(name: .settings, size: 14)
+                        .frame(width: 30, height: 30)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(PrototypeShell.muted)
+                .popover(isPresented: $showingWorkSettings, arrowEdge: .bottom) {
+                    workAgentSettings
+                }
+                .help(PrototypeShell.text("Work settings", "Work 设置"))
+                .accessibilityLabel(PrototypeShell.text("Work settings", "Work 设置"))
+                Button {
+                    page = .capabilities
+                } label: {
+                    PrototypeIcon(name: .box, size: 14)
+                        .frame(width: 30, height: 30)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(PrototypeShell.muted)
+                .help(PrototypeShell.text("Skills & MCP", "Skills 与 MCP"))
+                .accessibilityLabel(PrototypeShell.text("Skills & MCP", "Skills 与 MCP"))
+            }
+            .padding(2)
+            .background(assistantControlFill,
+                        in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background { assistantChrome }
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(assistantHairline).frame(height: 1).allowsHitTesting(false)
+        }
+    }
+
+    private func toolbarChip(_ label: String, active: Bool = false,
+                             action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(label)
+                .font(Airi.captionFont)
+                .padding(.horizontal, 10)
+                .frame(minHeight: 30)
+                .background(active ? PrototypeShell.surface : .clear,
+                            in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .foregroundStyle(active ? PrototypeShell.ink : PrototypeShell.muted)
+                .overlay {
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(active ? assistantHairline : .clear, lineWidth: 1)
+                        .allowsHitTesting(false)
+                }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(active ? [.isSelected] : [])
+    }
+
+    private func toggleInspector() {
+        if workInspectorIsCompact {
+            inspectorSheetPresented.toggle()
+            return
+        }
+        guard let conversation = wsStore.activeConversation,
+              let project = wsStore.activeProject else { return }
+        wsStore.mutateConversation(conversation.id, in: project.id) { $0.inspectorOpen.toggle() }
+    }
+
+    func showWorkInspector(tab: String? = nil) {
+        if let tab { inspectorTab = tab }
+        if workInspectorIsCompact {
+            inspectorSheetPresented = true
+        } else if let conversation = wsStore.activeConversation,
+                  let project = wsStore.activeProject {
+            wsStore.mutateConversation(conversation.id, in: project.id) { $0.inspectorOpen = true }
+        }
+    }
+
+    func startNewWorkConversation() {
+        guard let project = wsStore.activeProject else {
+            openWorkProjectPanel()
+            return
+        }
+        let conversation = wsStore.newConversation(
+            in: project, titled: PrototypeShell.text("New Work conversation", "新建 Work 对话"))
+        restoreWorkConfiguration(for: conversation.id)
+        addWorkNotice("plus.circle", PrototypeShell.text(
+            "New conversation in \(project.name). Other project conversations are unchanged.",
+            "已在 \(project.name) 中新建对话；其他项目对话未受影响。"))
+        captureNavigation()
+    }
+
+    // MARK: Nav sidebar (原型 assistant-project-sidebar)
+
+    var workspaceNav: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 6) {
+                    ChipPicker(fixed: false, label: { AnyView(workspaceChip) },
+                               items: wsStore.workspaces.map { workspace in
+                        ChipPicker.Item(id: workspace.id, title: workspace.name,
+                                        selected: workspace.id == wsStore.activeWorkspaceID)
+                    }, onSelect: { id in
+                        wsStore.selectWorkspace(id)
+                    })
+                    .frame(maxWidth: .infinity)
+
+                    navPlusButton(PrototypeShell.text("New workspace", "新建工作区")) {
+                        workspaceCreatorPresented = true
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.top, 12)
+
+                navSectionHead(PrototypeShell.text("Projects", "项目")) {
+                    openWorkProjectPanel()
+                }
+                ForEach(wsStore.activeWorkspace?.projects ?? []) { project in
+                    let running = wsStore.tasks.contains {
+                        $0.config.projectID == project.id && $0.status == .running
+                    }
+                    assistantAction("assistant.workspace.project.\(project.id)", action: {
+                        wsStore.selectProject(project.id, in: wsStore.activeWorkspaceID)
+                        restoreWorkConfiguration(for: wsStore.activeConversation?.id)
+                    }) {
+                        HStack(spacing: 7) {
+                            PrototypeIcon(name: .folder, size: 13)
+                                .foregroundStyle(project.id == wsStore.activeProject?.id
+                                                 ? Airi.primary : PrototypeShell.muted)
+                            Text(project.name)
+                                .font(Airi.captionFont)
+                                .foregroundStyle(project.id == wsStore.activeProject?.id
+                                                 ? PrototypeShell.ink : PrototypeShell.muted)
+                                .lineLimit(1)
+                            Spacer(minLength: 0)
+                            if running {
+                                Circle().fill(Airi.warning).frame(width: 7, height: 7)
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(
+                            project.id == wsStore.activeProject?.id
+                                ? Color.accentColor.opacity(0.12) : .clear,
+                            in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.horizontal, 10)
+                }
+
+            navSectionHead(PrototypeShell.text("Work conversations", "Work 对话")) {
+                startNewWorkConversation()
+            }
+
+                ForEach(wsStore.activeProject?.conversations ?? []) { conversation in
+                    Button {
+                        wsStore.selectConversation(conversation.id)
+                        restoreWorkConfiguration(for: conversation.id)
+                    } label: {
+                        HStack(spacing: 7) {
+                            PrototypeIcon(name: .chat, size: 12)
+                                .foregroundStyle(conversation.id == wsStore.activeConversation?.id
+                                                 ? Airi.primary : PrototypeShell.muted)
+                            Text(conversation.title)
+                                .font(Airi.captionFont)
+                                .foregroundStyle(conversation.id == wsStore.activeConversation?.id
+                                                 ? PrototypeShell.ink : PrototypeShell.muted)
+                                .lineLimit(1)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(
+                            conversation.id == wsStore.activeConversation?.id
+                                ? Color.accentColor.opacity(0.12) : .clear,
+                            in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.horizontal, 10)
+                }
+
+                directoryScope
+
+                Spacer(minLength: 0)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(PrototypeShell.text(
+                        "Directories selected here are authorized for this project.",
+                        "此处选择的目录已授权给当前项目。"))
+                        .font(Airi.caption2Font)
+                        .foregroundStyle(PrototypeShell.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button(action: openWorkProjectPanel) {
+                        Text(PrototypeShell.text("Open another project", "打开其他项目"))
+                            .font(Airi.captionFont)
+                            .foregroundStyle(PrototypeShell.muted)
+                    }
+                    .buttonStyle(.plain)
+                    Text(PrototypeShell.text("Workspace container → project → conversations & tasks",
+                                             "Workspace 容器 → 项目 → 对话与任务"))
+                        .font(Airi.caption2Font)
+                        .foregroundStyle(PrototypeShell.muted)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityIdentifier("assistant.workspace.navigation")
+    }
+
+    private var workspaceChip: some View {
+        HStack(spacing: 5) {
+            Text(wsStore.activeWorkspace?.name ?? "")
+                .font(Airi.footnoteFont.weight(.medium))
+                .foregroundStyle(PrototypeShell.ink)
+                .lineLimit(1)
+            PrototypeIcon(name: .chevrondown, size: 10)
+                .foregroundStyle(PrototypeShell.muted)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity)
+        .background(PrototypeShell.surface,
+                    in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(PrototypeShell.separator(increasedContrast: false), lineWidth: 1)
+        }
+    }
+
+    private func navSectionHead(_ label: String, action: @escaping () -> Void) -> some View {
+        HStack {
+            Text(label)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(PrototypeShell.muted)
+            Spacer(minLength: 0)
+            navPlusButton(label, action: action)
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 12)
+        .padding(.bottom, 4)
+    }
+
+    private func navPlusButton(_ help: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            PrototypeIcon(name: .plus, size: 13)
+                .frame(width: 28, height: 28)
+                .contentShape(Rectangle())
+                .background(assistantComposerFill,
+                            in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(PrototypeShell.muted)
+        .help(help)
+        .accessibilityLabel(Text(help))
+    }
+
+    /// 原型 assistant-project-scope（可折叠目录树）。
+    @ViewBuilder
+    private var directoryScope: some View {
+        if let project = wsStore.activeProject {
+            DisclosureGroup(isExpanded: Binding(
+                get: { project.demoGrant ? true : directoriesOpenFallback },
+                set: { directoriesOpenFallback = $0 })) {
+                VStack(alignment: .leading, spacing: 4) {
+            ForEach(project.authorizedRoots, id: \.self) { root in
+                        HStack(spacing: 6) {
+                            PrototypeIcon(name: .folder, size: 13)
+                                .foregroundStyle(PrototypeShell.muted)
+                            Text(root)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(PrototypeShell.ink)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer(minLength: 0)
+                            Button {
+                                directoryRevocation = DirectoryRevocation(projectID: project.id, path: root)
+                            } label: {
+                                PrototypeIcon(name: .close, size: 11)
+                                    .frame(width: 24, height: 24)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(PrototypeShell.muted)
+                            .help(PrototypeShell.text("Remove directory access", "撤销目录权限"))
+                            .accessibilityIdentifier("assistant.work.root.revoke.\(root)")
+                        }
+                    }
+                    if project.authorizedRoots.isEmpty {
+                        Text(PrototypeShell.text("No directory granted yet", "尚无目录授权"))
+                            .font(Airi.caption2Font)
+                            .foregroundStyle(PrototypeShell.muted)
+                    }
+                    Text(PrototypeShell.text("Access is limited to the selected directories and their subfolders.",
+                                             "访问范围仅限所选目录及其子目录。"))
+                        .font(Airi.caption2Font)
+                        .foregroundStyle(PrototypeShell.muted)
+                    Button(action: openWorkRootPanel) {
+                        Text(PrototypeShell.text("Manage directory", "管理目录"))
+                            .font(Airi.captionFont)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(PrototypeShell.surface,
+                                        in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.top, 2)
+                }
+                .padding(.leading, 12)
+            } label: {
+                Text(PrototypeShell.text("Project directories · \(project.authorizedRoots.count)",
+                                         "项目目录 · \(project.authorizedRoots.count)"))
+                    .font(Airi.captionFont)
+                    .foregroundStyle(PrototypeShell.muted)
+            }
+            .font(Airi.captionFont)
+            .padding(.horizontal, 14)
+            .padding(.top, 10)
+        }
+    }
+
+    // MARK: Center column
+
+    private var workspaceCenter: some View {
+        VStack(spacing: 0) {
+            workspaceTitleRow
+            projectTasksStrip
+            ScrollView {
+                VStack(spacing: 18) {
+                    if let conversation = wsStore.activeConversation, let project = wsStore.activeProject {
+                        if project.authorizedRoots.isEmpty
+                            && wsStore.inspectedTask(for: conversation, in: project.id) == nil {
+                            workspaceBlocked
+                        } else if let task = wsStore.inspectedTask(for: conversation, in: project.id) {
+                            planCapsule(task: task, conversation: conversation, project: project)
+                        } else {
+                            workspaceIntro
+                        }
+                        ForEach(conversation.messages) { message in
+                            workspaceMessage(message, conversation: conversation, project: project)
+                        }
+                    } else {
+                        workspaceProjectLanding
+                    }
+                    ForEach(activeWorkNotices) { item in
+                        noticeCard(item)
+                    }
+                    Color.clear.frame(height: 8)
+                }
+                .frame(maxWidth: assistantColumnWidth)
+                .frame(maxWidth: .infinity)
+                .padding(20)
+            }
+            workspaceComposer
+        }
+    }
+
+    private var workspaceProjectLanding: some View {
+        VStack(spacing: 12) {
+            PrototypeIcon(name: .folder, size: 28)
+                .foregroundStyle(PrototypeShell.muted)
+            Text(PrototypeShell.text("Open a project to start coding", "打开项目以开始编码"))
+                .font(.system(size: 20, weight: .semibold))
+                .foregroundStyle(PrototypeShell.ink)
+            Text(PrototypeShell.text("Work runs in a real folder you choose.", "Work 将在你选择的真实文件夹中运行。"))
+                .font(Airi.bodyFont)
+                .foregroundStyle(PrototypeShell.muted)
+            Button(action: openWorkProjectPanel) {
+                Label(PrototypeShell.text("Open Project", "打开项目"), systemImage: "folder.badge.plus")
+                    .font(Airi.footnoteFont.weight(.medium))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .foregroundStyle(.white)
+                    .background(Airi.actionBlue, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+            .buttonStyle(.plain)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(32)
+    }
+
+    private var workspaceTitleRow: some View {
+        HStack(alignment: .top) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(wsStore.activeConversation?.title ?? PrototypeShell.text("New project chat", "新项目对话"))
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(PrototypeShell.ink)
+                Text("\(wsStore.activeProject?.name ?? "") · \(workProviderOption(currentWorkConfiguration).label) · \(currentWorkConfiguration.model) · \(PrototypeShell.text("Provider default", "服务商默认"))")
+                    .font(Airi.captionFont)
+                    .foregroundStyle(PrototypeShell.muted)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 12)
+            Text(selectedWorkspaceTaskStatus ?? PrototypeShell.text("Not started", "待开始"))
+                .font(Airi.captionFont)
+                .foregroundStyle(PrototypeShell.muted)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+    }
+
+    private var selectedWorkspaceTaskStatus: String? {
+        guard let conversation = wsStore.activeConversation, let project = wsStore.activeProject,
+              let task = wsStore.inspectedTask(for: conversation, in: project.id) else { return nil }
+        return task.status.label
+    }
+
+    /// 原型 renderProjectTasks。
+    @ViewBuilder
+    private var projectTasksStrip: some View {
+        if let conversation = wsStore.activeConversation, let project = wsStore.activeProject {
+            let tasks = wsStore.sessionTasks(for: conversation, in: project.id)
+            if !tasks.isEmpty {
+                let running = tasks.filter { $0.status == .running }.count
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text(PrototypeShell.text("Project tasks", "项目任务"))
+                            .font(Airi.captionFont.weight(.semibold))
+                            .foregroundStyle(PrototypeShell.ink)
+                        Spacer(minLength: 0)
+                        Text("\(running) 运行中 · \(tasks.count) 总计")
+                            .font(Airi.caption2Font)
+                            .foregroundStyle(PrototypeShell.muted)
+                    }
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            let selected = wsStore.inspectedTask(for: conversation, in: project.id)
+                            ForEach(tasks) { task in
+        Button {
+            wsStore.mutateConversation(conversation.id, in: project.id) {
+                $0.selectedTaskID = task.id
+            }
+            captureNavigation()
+        } label: {
+                                    HStack(spacing: 6) {
+                                        Text(task.title)
+                                            .font(Airi.captionFont)
+                                            .lineLimit(1)
+                                        Text(task.status.label)
+                                            .font(Airi.caption2Font)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(badgeFill(task.status.badgeKind),
+                                                        in: Capsule())
+                                            .foregroundStyle(badgeText(task.status.badgeKind))
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(
+                                        selected?.id == task.id
+                                            ? Color.accentColor.opacity(0.12) : PrototypeShell.surface,
+                                        in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                    .overlay {
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .strokeBorder(PrototypeShell.separator(increasedContrast: false),
+                                                          lineWidth: 1)
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                                .help(task.id)
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 6)
+            }
+        }
+    }
+
+    private func badgeFill(_ kind: String) -> Color {
+        switch kind {
+        case "success": Airi.success.opacity(0.15)
+        case "warning": Airi.warning.opacity(0.18)
+        case "danger": Airi.danger.opacity(0.15)
+        default: PrototypeShell.muted.opacity(0.12)
+        }
+    }
+
+    private func badgeText(_ kind: String) -> Color {
+        switch kind {
+        case "success": Airi.successStrong
+        case "warning": Airi.warningStrong
+        case "danger": PrototypeShell.danger
+        default: PrototypeShell.muted
+        }
+    }
+
+    /// 原型 assistant-workspace-intro。
+    private var workspaceIntro: some View {
+        VStack(spacing: 10) {
+            Text(PrototypeShell.text("Start a task in the project", "在项目中开始任务"))
+                .font(.system(size: 22, weight: .semibold))
+                .foregroundStyle(PrototypeShell.ink)
+            Text(PrototypeShell.text("Independent tasks run in parallel; progress and artifacts follow the selected task.",
+                                     "独立任务可并行运行，进度和产物随所选任务切换。"))
+                .font(Airi.bodyFont)
+                .foregroundStyle(PrototypeShell.muted)
+                .multilineTextAlignment(.center)
+            Text(PrototypeShell.text(
+                "Each project conversation keeps its own request, task history, settings and working folder.",
+                "每个 Work 对话都会独立保存请求、任务记录、设置与工作目录。"))
+                .font(Airi.captionFont)
+                .foregroundStyle(PrototypeShell.muted)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 420)
+            HStack(spacing: 8) {
+                ForEach([PrototypeShell.text("Implement project search", "实现项目搜索"),
+                         PrototypeShell.text("Fix a failing test", "修复一个测试失败"),
+                         PrototypeShell.text("Review the entry file", "检查项目入口文件")], id: \.self) { prompt in
+                    Button {
+                        setWorkDraft(prompt)
+                        inputFocused = true
+                    } label: {
+                        HStack(spacing: 14) {
+                            Text(prompt)
+                                .font(Airi.footnoteFont)
+                                .foregroundStyle(PrototypeShell.ink)
+                            PrototypeIcon(name: .arrow, size: 13)
+                                .foregroundStyle(PrototypeShell.muted)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(PrototypeShell.surface,
+                                    in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(PrototypeShell.separator(increasedContrast: false), lineWidth: 1)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.top, 10)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 48)
+    }
+
+    /// 原型 assistant-workspace-blocked（无授权目录）。
+    private var workspaceBlocked: some View {
+        VStack(spacing: 8) {
+            PrototypeIcon(name: .folder, size: 24)
+                .foregroundStyle(PrototypeShell.muted)
+            Text(PrototypeShell.text("Add a directory to this project", "为此项目加入目录"))
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(PrototypeShell.ink)
+            Text(PrototypeShell.text("After granting a directory you can create independent tasks in this project.",
+                                     "加入目录并授权后，可在此项目创建多个独立任务。"))
+                .font(Airi.bodyFont)
+                .foregroundStyle(PrototypeShell.muted)
+            Button(action: openWorkRootPanel) {
+                Text(PrototypeShell.text("Add directory", "加入目录"))
+                    .font(Airi.footnoteFont.weight(.medium))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .foregroundStyle(.white)
+            }
+            .buttonStyle(.plain)
+            .background(Airi.actionBlue, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .padding(.top, 6)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 48)
+    }
+
+    /// 原型 renderWorkspacePlan（任务进度胶囊）。
+    private func planCapsule(task: AssistantWorkspaceStore.WorkTask,
+                             conversation: AssistantWorkspaceStore.Conversation,
+                             project: AssistantWorkspaceStore.Project) -> some View {
+        let done = task.steps.filter { $0.status == .success }.count
+        let current = task.stepIndex < task.steps.count ? task.steps[task.stepIndex] : nil
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Button {
+                    wsStore.mutateConversation(conversation.id, in: project.id) {
+                        $0.planExpanded.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        PrototypeIcon(name: .chevrondown, size: 12)
+                            .rotationEffect(.degrees(conversation.planExpanded ? 180 : 0))
+                        Text(PrototypeShell.text("Task progress \(done)/\(task.steps.count)",
+                                                 "任务进度 \(done)/\(task.steps.count)"))
+                            .font(Airi.captionFont.weight(.semibold))
+                            .foregroundStyle(PrototypeShell.ink)
+                        if let current {
+                            Text("\(current.label) · \(current.status.label)")
+                                .font(Airi.caption2Font)
+                                .foregroundStyle(PrototypeShell.muted)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 4)
+                        HStack(spacing: 3) {
+                            ForEach(task.steps) { step in
+                                Circle()
+                                    .fill(stepDotColor(step.status))
+                                    .frame(width: 6, height: 6)
+                            }
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+                taskCapsuleActions(task: task, conversation: conversation, project: project)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            if conversation.planExpanded {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(Array(task.steps.enumerated()), id: \.element.id) { index, step in
+                        HStack(alignment: .top, spacing: 8) {
+                            stepStatusGlyph(step.status, index: index)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("\(step.label) · \(step.status.label)")
+                                    .font(Airi.captionFont.weight(.medium))
+                                    .foregroundStyle(PrototypeShell.ink)
+                                Text(step.detail)
+                                    .font(Airi.caption2Font)
+                                    .foregroundStyle(PrototypeShell.muted)
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+            }
+        }
+        .background(PrototypeShell.surface,
+                    in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(PrototypeShell.separator(increasedContrast: false), lineWidth: 1)
+        }
+    }
+
+    private func stepStatusGlyph(_ status: AssistantWorkspaceStore.StepStatus, index: Int) -> some View {
+        Group {
+            if status == .success {
+                PrototypeIcon(name: .check, size: 11)
+                    .foregroundStyle(.white)
+                    .frame(width: 18, height: 18)
+                    .background(Circle().fill(Airi.success))
+            } else {
+                Text("\(index + 1)")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(status == .running ? .white : PrototypeShell.muted)
+                    .frame(width: 18, height: 18)
+                    .background(Circle().fill(status == .running
+                                              ? AnyShapeStyle(Airi.primary)
+                                              : AnyShapeStyle(PrototypeShell.muted.opacity(0.15))))
+            }
+        }
+    }
+
+    private func stepDotColor(_ status: AssistantWorkspaceStore.StepStatus) -> Color {
+        switch status {
+        case .success: Airi.success
+        case .running: Airi.primary
+        case .failed: Airi.danger
+        case .paused: Airi.warning
+        case .pending: PrototypeShell.muted.opacity(0.4)
+        case .cancelled: PrototypeShell.muted.opacity(0.25)
+        }
+    }
+
+    @ViewBuilder
+    private func taskCapsuleActions(task: AssistantWorkspaceStore.WorkTask,
+                                    conversation: AssistantWorkspaceStore.Conversation,
+                                    project: AssistantWorkspaceStore.Project) -> some View {
+        switch task.status {
+        case .running:
+            capsuleAction(PrototypeShell.text("Cancel", "取消"), primary: false) {
+                wsStore.cancelTask(task.id)
+            }
+        case .partial, .interrupted, .cancelled:
+            if task.scopeRevoked {
+                EmptyView()
+            } else {
+                capsuleAction(PrototypeShell.text("Run again", "重新运行"), primary: true) {
+                    rerunWork(task, conversation: conversation, project: project)
+                }
+            }
+        case .paused:
+            EmptyView()
+        default:
+            EmptyView()
+        }
+    }
+
+    private func rerunWork(_ task: AssistantWorkspaceStore.WorkTask,
+                           conversation: AssistantWorkspaceStore.Conversation,
+                           project: AssistantWorkspaceStore.Project) {
+        let currentAttachments = conversation.attachments
+        do {
+            _ = try wsStore.submitWork(
+                prompt: task.prompt,
+                conversationID: conversation.id,
+                projectID: project.id,
+                workspaceID: wsStore.activeWorkspaceID,
+                attachments: task.attachmentRefs,
+                configuration: task.config.workConfiguration,
+                selection: conversation.capabilitySelection)
+            wsStore.mutateConversation(conversation.id, in: project.id) {
+                $0.attachments = currentAttachments
+            }
+            captureNavigation()
+        } catch {
+            addWorkNotice("exclamationmark.triangle", error.localizedDescription)
+        }
+    }
+
+    private func capsuleAction(_ label: String, primary: Bool,
+                               action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(label)
+                .font(Airi.captionFont)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .foregroundStyle(primary ? .white : PrototypeShell.ink)
+                .background(primary ? AnyShapeStyle(Airi.actionBlue)
+                                    : AnyShapeStyle(PrototypeShell.canvas),
+                            in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+
+    /// 时间线消息 + 任务卡（原型 renderWorkspaceTask）。
+    @ViewBuilder
+    private func workspaceMessage(_ message: AssistantWorkspaceStore.Message,
+                                  conversation: AssistantWorkspaceStore.Conversation,
+                                  project: AssistantWorkspaceStore.Project) -> some View {
+        if let taskID = message.taskID,
+           let task = wsStore.tasks.first(where: { $0.id == taskID }) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    Text("Moppet")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(PrototypeShell.muted)
+                    Text(task.status.label)
+                        .font(Airi.caption2Font)
+                        .foregroundStyle(PrototypeShell.muted)
+                }
+                Text(task.metadata)
+                    .font(Airi.caption2Font)
+                    .foregroundStyle(PrototypeShell.muted)
+                    .lineLimit(2)
+                Text(task.response)
+                    .font(Airi.bodyFont)
+                    .foregroundStyle(PrototypeShell.ink)
+                    .textSelection(.enabled)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(PrototypeShell.surface,
+                                in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(PrototypeShell.separator(increasedContrast: false), lineWidth: 1)
+                    }
+                if task.status == .partial || task.status == .interrupted || task.status == .cancelled {
+                    Text(PrototypeShell.text(
+                        "This run did not complete. Run again to start a new task with the same request.",
+                        "此任务未完成。可用相同请求重新启动一个完整任务。"))
+                        .font(Airi.captionFont)
+                        .foregroundStyle(PrototypeShell.warning)
+                }
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(message.role == "user" ? "你" : "Moppet")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(PrototypeShell.muted)
+                Text(message.text)
+                    .font(Airi.bodyFont)
+                    .foregroundStyle(message.role == "user" ? PrototypeShell.ink : PrototypeShell.ink)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .background(message.role == "user"
+                                ? AnyShapeStyle(Color.accentColor.opacity(0.10))
+                                : AnyShapeStyle(PrototypeShell.surface.opacity(0.8)),
+                                in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+        }
+    }
+
+    // MARK: Work project access and attachments
+
+    func setWorkDraft(_ value: String) {
+        guard let conversation = wsStore.activeConversation,
+              let project = wsStore.activeProject else { return }
+        wsStore.mutateConversation(conversation.id, in: project.id) { $0.draft = value }
+        captureNavigation()
+    }
+
+    func openWorkProjectPanel() {
+        let panel = NSOpenPanel()
+        panel.title = PrototypeShell.text("Open project folder", "打开项目文件夹")
+        panel.message = PrototypeShell.text(
+            "Choose a real directory to authorize for Work.",
+            "选择一个真实目录并授权给 Work。")
+        panel.prompt = PrototypeShell.text("Open Project", "打开项目")
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            _ = try wsStore.openProject(at: url, in: wsStore.activeWorkspaceID.isEmpty
+                                        ? nil : wsStore.activeWorkspaceID)
+            captureNavigation()
+        } catch {
+            addWorkNotice("exclamationmark.triangle", error.localizedDescription)
+        }
+    }
+
+    func openWorkRootPanel() {
+        guard let project = wsStore.activeProject else { return }
+        let panel = NSOpenPanel()
+        panel.title = PrototypeShell.text("Add project folder", "添加项目目录")
+        panel.message = PrototypeShell.text(
+            "Choose an existing directory to add as a Work root.",
+            "选择一个现有目录作为 Work 项目根目录。")
+        panel.prompt = PrototypeShell.text("Add Folder", "添加目录")
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try wsStore.addRoot(at: url, to: project.id)
+            captureNavigation()
+        } catch {
+            addWorkNotice("exclamationmark.triangle", error.localizedDescription)
+        }
+    }
+
+    func pickWorkImageAttachment() {
+        guard let conversation = wsStore.activeConversation,
+              let project = wsStore.activeProject,
+              conversation.attachments.count < 4 else { return }
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.png, .jpeg, .gif]
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        guard panel.runModal() == .OK else { return }
+        let additions = panel.urls.compactMap(AssistantWorkAttachment.init(fileURL:))
+        wsStore.mutateConversation(conversation.id, in: project.id) { value in
+            value.attachments = Array((value.attachments + additions).prefix(4))
+        }
+        captureNavigation()
+    }
+
+    // MARK: Composer (workspace)
+
+    private func workAttachmentChips(_ values: [AssistantWorkAttachment]) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(values) { attachment in
+                    HStack(spacing: 6) {
+                        PrototypeIcon(name: .file, size: 12)
+                            .foregroundStyle(PrototypeShell.muted)
+                        Text(attachment.name)
+                            .font(Airi.captionFont)
+                            .lineLimit(1)
+                        Button {
+                            guard let conversation = wsStore.activeConversation,
+                                  let project = wsStore.activeProject else { return }
+                            wsStore.mutateConversation(conversation.id, in: project.id) {
+                                $0.attachments.removeAll { $0.id == attachment.id }
+                            }
+                        } label: {
+                            PrototypeIcon(name: .close, size: 10)
+                                .frame(width: 28, height: 28)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(PrototypeShell.muted)
+                        .accessibilityLabel(Text(PrototypeShell.text("Remove attachment", "移除附件")))
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(PrototypeShell.canvas, in: Capsule())
+                }
+            }
+        }
+    }
+
+    private var workspaceComposer: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if !slashMatches.isEmpty { slashPalette(workspaceMode: true) }
+            if let attachments = wsStore.activeConversation?.attachments, !attachments.isEmpty {
+                workAttachmentChips(attachments)
+            }
+            TextField(PrototypeShell.text("Describe a coding task…", "描述编码任务…"),
+                      text: Binding(
+                        get: { wsStore.activeConversation?.draft ?? "" },
+                        set: { setWorkDraft($0) }), axis: .vertical)
+                .textFieldStyle(.plain)
+                .font(Airi.bodyFont)
+                .lineLimit(2...4)
+                .padding(.horizontal, 2)
+                .focused($inputFocused)
+                .accessibilityLabel(Text(PrototypeShell.text("Task description", "任务描述")))
+                .onSubmit { sendWork() }
+            agentControlsRow(workspaceMode: true)
+            capabilitiesRow(workspaceMode: true)
+            HStack(spacing: 10) {
+                Spacer(minLength: 8)
+                Button { pickWorkImageAttachment() } label: {
+                    Image(systemName: "paperclip")
+                        .font(Airi.footnoteFont)
+                        .foregroundStyle(PrototypeShell.muted)
+                        .frame(width: 30, height: 30)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled((wsStore.activeConversation?.attachments.count ?? 0) >= 4)
+                .help(L("Attach image (or drag & drop / paste)"))
+                .accessibilityLabel(Text(PrototypeShell.text("Attach image", "添加图片")))
+                workspaceSendButton
+            }
+            Text(workspaceComposerHint)
+                .font(Airi.captionFont)
+                .foregroundStyle(PrototypeShell.muted)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(14)
+        .background(assistantComposerFill,
+                    in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(assistantComposerBorder, lineWidth: 1)
+                .allowsHitTesting(false)
+        }
+        .frame(maxWidth: assistantColumnWidth)
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 20)
+        .padding(.bottom, 14)
+    }
+
+    private var workspaceSendButton: some View {
+        assistantAction("assistant.workspace.send", action: sendWork) {
+            PrototypeIcon(name: .send, size: 16)
+                .foregroundStyle(.white)
+                .frame(width: 34, height: 34)
+                .background(canSendWork ? Airi.actionBlue : Airi.neutral500, in: Circle())
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!canSendWork)
+        .help(PrototypeShell.text("Send project task", "发送项目任务"))
+        .accessibilityLabel(Text(PrototypeShell.text("Send project task", "发送项目任务")))
+    }
+
+    private var workspaceComposerHint: String {
+        guard let project = wsStore.activeProject else { return "" }
+        if project.authorizedRoots.isEmpty {
+            return PrototypeShell.text("Add and authorize a directory for this project first.",
+                                       "请先为此项目加入目录并授权。")
+        }
+        return PrototypeShell.text("Work will use the selected project directory.",
+                                   "Work 将使用所选项目目录。")
+    }
+
+    // MARK: Inspector (原型 renderWorkspaceInspector)
+
+    private var workspaceInspector: some View {
+        Group {
+            if let conversation = wsStore.activeConversation, let project = wsStore.activeProject {
+                let task = wsStore.inspectedTask(for: conversation, in: project.id)
+                VStack(spacing: 0) {
+                    HStack(spacing: 8) {
+                        Text(PrototypeShell.text("Inspector", "检查器"))
+                            .font(Airi.captionFont.weight(.semibold))
+                            .foregroundStyle(PrototypeShell.ink)
+                        Spacer(minLength: 0)
+                        Button {
+                            toggleInspector()
+                        } label: {
+                            PrototypeIcon(name: .close, size: 12)
+                                .frame(width: 28, height: 28)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(PrototypeShell.muted)
+                        .help(PrototypeShell.text("Close inspector", "关闭检查器"))
+                    }
+                    .padding(12)
+                    if let task {
+                        VStack(alignment: .leading, spacing: 0) {
+                            Text(task.metadata)
+                                .font(Airi.caption2Font)
+                                .foregroundStyle(PrototypeShell.muted)
+                                .padding(.horizontal, 12)
+                                .padding(.bottom, 8)
+                                .lineLimit(2)
+                            HStack(spacing: 4) {
+                                inspectorTabButton("changes", "Changes")
+                                inspectorTabButton("terminal", "Terminal")
+                                inspectorTabButton("files", "Files")
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.bottom, 8)
+                            ScrollView {
+                                inspectorContent(task: task)
+                                    .padding(.horizontal, 12)
+                                    .padding(.bottom, 12)
+                            }
+                        }
+                    } else {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(project.name)
+                                .font(Airi.captionFont.weight(.medium))
+                                .foregroundStyle(PrototypeShell.ink)
+                            Text(PrototypeShell.text(
+                                "Select a task in this project to view its changes, terminal and authorization snapshot.",
+                                "选择此项目的任务后，查看它的变更、终端和授权快照。"))
+                                .font(Airi.captionFont)
+                                .foregroundStyle(PrototypeShell.muted)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(12)
+                        Spacer(minLength: 0)
+                    }
+                }
+                .background(PrototypeShell.chrome.opacity(assistantUsesOpaqueSurfaces ? 1 : 0.5))
+            }
+        }
+    }
+
+    private func inspectorTabButton(_ id: String, _ label: String) -> some View {
+        Button {
+            inspectorTab = id
+        } label: {
+            Text(label)
+                .font(Airi.captionFont)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(inspectorTab == id ? PrototypeShell.surface : .clear,
+                            in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .foregroundStyle(inspectorTab == id ? PrototypeShell.ink : PrototypeShell.muted)
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private func inspectorContent(task: AssistantWorkspaceStore.WorkTask) -> some View {
+        switch inspectorTab {
+        case "terminal":
+            VStack(alignment: .leading, spacing: 6) {
+                Text(PrototypeShell.text("Tool activity · \(task.id)", "工具活动 · \(task.id)"))
+                    .font(Airi.caption2Font)
+                    .foregroundStyle(PrototypeShell.muted)
+                if task.toolRecords.isEmpty {
+                    Text(PrototypeShell.text("No tool activity yet.", "暂无工具活动。"))
+                        .font(Airi.captionFont)
+                        .foregroundStyle(PrototypeShell.muted)
+                }
+                ForEach(task.toolRecords) { record in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(record.command ?? record.name)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(PrototypeShell.ink)
+                        if !record.output.isEmpty {
+                            Text(record.output)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(record.isError ? PrototypeShell.danger : PrototypeShell.ink)
+                                .textSelection(.enabled)
+                        }
+                        if let exitCode = record.exitCode {
+                            Text("Exit \(exitCode)")
+                                .font(Airi.caption2Font)
+                                .foregroundStyle(record.isError ? PrototypeShell.danger : PrototypeShell.muted)
+                        }
+                    }
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color(nsColor: .textBackgroundColor),
+                                in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+            }
+        case "files":
+            VStack(alignment: .leading, spacing: 6) {
+                Text(PrototypeShell.text("Project authorization snapshot at submit", "提交时的项目授权快照"))
+                    .font(Airi.caption2Font)
+                    .foregroundStyle(PrototypeShell.muted)
+                ForEach(task.snapshotRoots, id: \.self) { root in
+                    HStack(spacing: 6) {
+                        PrototypeIcon(name: .folder, size: 13)
+                            .foregroundStyle(PrototypeShell.muted)
+                        Text(root)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(PrototypeShell.ink)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+                if let snapshotNote = task.changeSnapshotNote {
+                    Text(snapshotNote)
+                        .font(Airi.captionFont)
+                        .foregroundStyle(PrototypeShell.muted)
+                }
+                if task.changedFiles.isEmpty {
+                    Text(PrototypeShell.text("No changed files recorded.", "尚无文件变更记录。"))
+                        .font(Airi.captionFont)
+                        .foregroundStyle(PrototypeShell.muted)
+                }
+                ForEach(task.changedFiles, id: \.path) { change in
+                    fileRow(change.path, note: PrototypeShell.text("Changed", "已修改"), highlighted: true)
+                }
+                if task.scopeRevoked {
+                    Text(PrototypeShell.text(
+                        "The original grant was removed; this snapshot is read-only and cannot run again.",
+                        "原授权已移除；此快照仅供检查，不能再次执行。"))
+                        .font(Airi.captionFont)
+                        .foregroundStyle(PrototypeShell.danger)
+                }
+            }
+        default:
+            VStack(alignment: .leading, spacing: 6) {
+                Text(PrototypeShell.text("Changes · \(task.id)", "变更 · \(task.id)"))
+                    .font(Airi.caption2Font)
+                    .foregroundStyle(PrototypeShell.muted)
+                if let snapshotNote = task.changeSnapshotNote {
+                    Text(snapshotNote)
+                        .font(Airi.captionFont)
+                        .foregroundStyle(PrototypeShell.muted)
+                }
+                if task.changedFiles.isEmpty {
+                    Text(PrototypeShell.text("No changes recorded for this task.", "此任务尚无变更记录。"))
+                        .font(Airi.captionFont)
+                        .foregroundStyle(PrototypeShell.muted)
+                }
+                ForEach(task.changedFiles, id: \.path) { diff in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(diff.path)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(Airi.primary)
+                        Text("- " + diff.before.replacingOccurrences(of: "\n", with: "\n- "))
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(Airi.danger)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Text("+ " + diff.after.replacingOccurrences(of: "\n", with: "\n+ "))
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(Airi.success)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Airi.success.opacity(0.06))
+                    }
+                    .padding(8)
+                    .background(Color(nsColor: .textBackgroundColor).opacity(0.6),
+                                in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func fileRow(_ path: String, note: String, highlighted: Bool) -> some View {
+        HStack(spacing: 6) {
+            PrototypeIcon(name: .file, size: 13)
+                .foregroundStyle(highlighted ? Airi.primary : PrototypeShell.muted)
+            Text(path)
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundStyle(PrototypeShell.ink)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Spacer(minLength: 0)
+            if !note.isEmpty {
+                Text(note)
+                    .font(Airi.caption2Font)
+                    .foregroundStyle(PrototypeShell.muted)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(highlighted ? PrototypeShell.surface : .clear,
+                    in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+    }
+
+    // MARK: Inbox drawer (原型 renderInbox)
+
+    private var inboxDrawer: some View {
+        let projectID = wsStore.activeProject?.id
+        let rows = wsStore.inbox.filter { row in
+            wsStore.projectTasks(in: projectID ?? "").contains { "outcome-\($0.id)" == row.id }
+        }
+        return VStack(spacing: 0) {
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("\(wsStore.activeProject?.name ?? PrototypeShell.text("Select a project", "选择项目")) · "
+                         + PrototypeShell.text("Task log", "任务记录"))
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(PrototypeShell.ink)
+                    Text("\(rows.count) 条结果，\(rows.filter { !$0.ack }.count) 条未确认；每条独立处理。")
+                        .font(Airi.captionFont)
+                        .foregroundStyle(PrototypeShell.muted)
+                }
+                Spacer(minLength: 0)
+                Button {
+                    wsStore.drawerOpen = false
+                } label: {
+                    PrototypeIcon(name: .close, size: 14)
+                        .frame(width: 30, height: 30)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(PrototypeShell.muted)
+                .help(PrototypeShell.text("Close task log", "关闭任务记录"))
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+
+            let ongoing = rows.compactMap { row in
+                    wsStore.tasks.first { "outcome-\($0.id)" == row.id && $0.status == .running }
+
+            }
+            if !ongoing.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(PrototypeShell.text("In progress · \(ongoing.count)", "进行中的任务 · \(ongoing.count)"))
+                        .font(Airi.footnoteFont.weight(.semibold))
+                        .foregroundStyle(PrototypeShell.ink)
+                    ForEach(ongoing) { task in
+                        HStack(spacing: 8) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(task.title)
+                                    .font(Airi.footnoteFont.weight(.medium))
+                                    .foregroundStyle(PrototypeShell.ink)
+                                    .lineLimit(1)
+                                Text("\(task.status.label) · 页面切换后任务仍在后台运行，可随时取消")
+                                    .font(Airi.caption2Font)
+                                    .foregroundStyle(PrototypeShell.muted)
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 0)
+                            Button {
+                                wsStore.drawerOpen = false
+                            } label: {
+                                Text(PrototypeShell.text("View conversation", "查看对话"))
+                                    .font(Airi.captionFont)
+                            }
+                            .buttonStyle(.plain)
+                            Button {
+                                wsStore.cancelTask(task.id)
+                            } label: {
+                                Text(PrototypeShell.text("Cancel", "取消"))
+                                    .font(Airi.captionFont)
+                                    .foregroundStyle(PrototypeShell.danger)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(10)
+                        .background(PrototypeShell.surface,
+                                    in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 10)
+            }
+
+            ScrollView {
+                VStack(spacing: 8) {
+                    let visible = wsStore.drawerAll ? rows : Array(rows.prefix(5))
+                    if visible.isEmpty {
+                        VStack(spacing: 6) {
+                            Text(PrototypeShell.text("No task results yet", "暂无任务结果"))
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(PrototypeShell.ink)
+                            Text(PrototypeShell.text(
+                                "Finished or cancelled tasks appear here after you send a message.",
+                                "发送消息后，完成或取消的任务会出现在这里。"))
+                                .font(Airi.captionFont)
+                                .foregroundStyle(PrototypeShell.muted)
+                        }
+                        .padding(.vertical, 40)
+                        .frame(maxWidth: .infinity)
+                    }
+                    ForEach(visible) { row in
+                        HStack(alignment: .top, spacing: 8) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(row.title)
+                                    .font(Airi.footnoteFont.weight(.medium))
+                                    .foregroundStyle(PrototypeShell.ink)
+                                    .lineLimit(1)
+                                Text(row.detail)
+                                    .font(Airi.captionFont)
+                                    .foregroundStyle(PrototypeShell.muted)
+                                    .lineLimit(2)
+                                if !row.metadata.isEmpty {
+                                    Text(row.metadata)
+                                        .font(Airi.caption2Font)
+                                        .foregroundStyle(PrototypeShell.muted.opacity(0.8))
+                                        .lineLimit(2)
+                                }
+                            }
+                            Spacer(minLength: 8)
+                            Text(row.status.label)
+                                .font(Airi.caption2Font)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(badgeFill(row.status.badgeKind), in: Capsule())
+                                .foregroundStyle(badgeText(row.status.badgeKind))
+                            if !row.ack {
+                                Button {
+                                    wsStore.acknowledge(row.id)
+                                } label: {
+                                    Text(L("Got it"))
+                                        .font(Airi.captionFont)
+                                }
+                                .buttonStyle(.plain)
+                            } else {
+                                Text(PrototypeShell.text("Acknowledged", "已知晓"))
+                                    .font(Airi.caption2Font)
+                                    .foregroundStyle(PrototypeShell.muted)
+                            }
+                        }
+                        .padding(10)
+                        .background(PrototypeShell.surface,
+                                    in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                    if rows.count > 5 {
+                        Button {
+                            wsStore.drawerAll.toggle()
+                        } label: {
+                            Text(wsStore.drawerAll
+                                 ? PrototypeShell.text("Collapse to latest 5", "收起为最近 5 条")
+                                 : PrototypeShell.text("View all (\(rows.count))", "查看全部（\(rows.count)）"))
+                                .font(Airi.captionFont)
+                                .foregroundStyle(Airi.primary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 16)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(PrototypeShell.canvas)
+    }
+
+    // MARK: Sheets (workspace creator + directory manager)
+
+    private var workspaceCreatorSheet: some View {
+        WorkspaceCreatorSheet { name in
+            wsStore.createEmptyWorkspace(named: name)
+            workspaceCreatorPresented = false
+        } onCancel: {
+            workspaceCreatorPresented = false
+        }
+    }
+
+    private struct WorkspaceCreatorSheet: View {
+        @State private var name = ""
+        let onCreate: (String) -> Void
+        let onCancel: () -> Void
+
+        var body: some View {
+            VStack(alignment: .leading, spacing: 12) {
+                Text(PrototypeShell.text("New Workspace", "新建 Workspace"))
+                    .font(.system(size: 17, weight: .semibold))
+                Text(PrototypeShell.text(
+                    "An independent project container; it never inherits other Workspaces' projects, directory grants or drafts.",
+                    "独立的项目容器；不会继承其他 Workspace 的项目、目录授权或草稿。"))
+                    .font(Airi.captionFont)
+                    .foregroundStyle(PrototypeShell.muted)
+                Text(PrototypeShell.text("Workspace name", "Workspace 名称"))
+                    .font(Airi.captionFont.weight(.medium))
+                TextField(PrototypeShell.text("e.g. Personal dev", "例如：个人开发"), text: $name)
+                    .textFieldStyle(.plain)
+                    .font(Airi.footnoteFont)
+                    .padding(.horizontal, 10)
+                    .frame(height: 30)
+                    .background(PrototypeShell.canvas,
+                                in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                Text(PrototypeShell.text("Create the container first, then open real project directories.",
+                                         "先建立容器，再通过文件选择器打开真实项目目录。"))
+                    .font(Airi.caption2Font)
+                    .foregroundStyle(PrototypeShell.muted)
+                HStack {
+                    Spacer()
+                    Button(L("Cancel"), action: onCancel)
+                        .keyboardShortcut(.cancelAction)
+                    Button(PrototypeShell.text("Create Workspace", "创建 Workspace")) {
+                        onCreate(name.trimmingCharacters(in: .whitespaces))
+                    }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+            }
+            .padding(20)
+            .frame(width: 420)
+        }
+    }
+
+    private func directoryManagerSheet(otherProject: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(otherProject
+                 ? PrototypeShell.text("Open a project folder", "打开项目文件夹")
+                 : PrototypeShell.text("Add a project folder", "添加项目目录"))
+                .font(.system(size: 17, weight: .semibold))
+            Text(PrototypeShell.text(
+                "Choose a real directory with the system folder picker. Work can access only directories you explicitly select.",
+                "请使用系统文件夹选择器选择真实目录。Work 只能访问你明确选择的目录。"))
+                .font(Airi.captionFont)
+                .foregroundStyle(PrototypeShell.muted)
+                .fixedSize(horizontal: false, vertical: true)
+            if let project = wsStore.activeProject {
+                Text(PrototypeShell.text("Authorized folders", "已授权目录"))
+                    .font(Airi.captionFont.weight(.medium))
+                ForEach(project.authorizedRoots, id: \.self) { root in
+                    HStack(spacing: 8) {
+                        PrototypeIcon(name: .folder, size: 12)
+                            .foregroundStyle(PrototypeShell.muted)
+                        Text(root)
+                            .font(.system(size: 11, design: .monospaced))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer(minLength: 0)
+                        Button {
+                            directoryRevocation = DirectoryRevocation(projectID: project.id, path: root)
+                        } label: {
+                            PrototypeIcon(name: .close, size: 11)
+                                .frame(width: 26, height: 26)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(PrototypeShell.muted)
+                        .help(PrototypeShell.text("Remove directory access", "撤销目录权限"))
+                        .accessibilityLabel(PrototypeShell.text("Remove access to \(root)", "撤销目录权限：\(root)"))
+                    }
+                    .padding(.vertical, 2)
+                }
+                if project.authorizedRoots.isEmpty {
+                    Text(PrototypeShell.text("No directory access is currently granted.", "当前没有已授权目录。"))
+                        .font(Airi.caption2Font)
+                        .foregroundStyle(PrototypeShell.muted)
+                }
+            }
+            HStack {
+                Button(L("Cancel")) { directoryManagerPresented = false }
+                Spacer()
+                Button(PrototypeShell.text("Add Folder", "添加目录")) {
+                    openWorkRootPanel()
+                    directoryManagerPresented = false
+                }
+                .disabled(wsStore.activeProject == nil)
+                Button(PrototypeShell.text("Open Project", "打开项目")) {
+                    openWorkProjectPanel()
+                    directoryManagerPresented = false
+                }
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 480)
+        .confirmationDialog(
+            PrototypeShell.text("Remove this Work directory?", "移除此 Work 目录？"),
+            isPresented: directoryRevocationPresented(inManager: true),
+            titleVisibility: .visible,
+            presenting: directoryRevocation) { revocation in
+                directoryRevocationActions(revocation)
+            } message: { revocation in
+                Text(revocation.path)
+            }
+    }
+
+}
+
+
+extension AssistantView {
+    /// 探针专用：把一条已完成 + 一条部分完成的演示任务放进当前对话，
+    /// 驱动计划胶囊/任务卡/检查器/任务记录的验收截图。仅探针进程调用。
+    static func seedWorkspaceDemoTasks() {
+        let store = AssistantWorkspaceStore.shared
+        guard let workspace = store.activeWorkspace,
+              let project = store.activeProject,
+              let conversation = store.activeConversation else { return }
+        let model = "glm-4.6"
+        func makeSteps(_ statuses: [AssistantWorkspaceStore.StepStatus]) -> [AssistantWorkspaceStore.Step] {
+            zip(AssistantWorkspaceStore.stepTemplates, statuses).map {
+                AssistantWorkspaceStore.Step(id: $0.0.0, label: $0.0.0, detail: $0.0.1, status: $0.1)
+            }
+        }
+        var done = AssistantWorkspaceStore.WorkTask(
+            id: "task-probe-success", title: "实现项目搜索", prompt: "实现项目搜索",
+            steps: makeSteps([.success, .success, .success, .success]),
+            stepIndex: 4,
+            response: "项目任务已完成。可检查此任务的变更、测试输出与授权快照。所有文件与命令均为模拟结果。",
+            diff: AssistantWorkspaceStore.workspaceFile,
+            terminal: AssistantWorkspaceStore.WorkTerminal(
+                command: "npm test -- --runInBand", cwd: "/Users/demo/Developer/SearchKit",
+                output: "PASS src/search.test.js\n4 tests passed\n模拟退出码：0"),
+            config: .init(sessionID: conversation.id, projectID: project.id,
+                          model: model, depth: "Auto",
+                          workspaceName: workspace.name, projectName: project.name, rootCount: 1),
+            snapshotRoots: ["/Users/demo/Developer/SearchKit"],
+            capabilitySnapshot: CapabilitySnapshot(
+                modeIsWorkspace: true,
+                skill: SkillsStore.shared.skill("clear-writing"),
+                tools: []))
+        done.status = .success
+        var partial = AssistantWorkspaceStore.WorkTask(
+            id: "task-probe-partial", title: "修复一个测试失败", prompt: "修复一个测试失败",
+            steps: makeSteps([.success, .success, .failed, .pending]),
+            stepIndex: 2,
+            response: "运行测试未通过，已停在第 3 步。重试只执行失败步骤及后续步骤，已完成的步骤保持不变。",
+            diff: AssistantWorkspaceStore.workspaceFile,
+            terminal: AssistantWorkspaceStore.WorkTerminal(
+                command: "npm test -- --runInBand", cwd: "/Users/demo/Developer/SearchKit",
+                output: "FAIL src/search.test.js\nExpected 3 results, received 2\n模拟退出码：1"),
+            config: .init(sessionID: conversation.id, projectID: project.id,
+                          model: model, depth: "Auto",
+                          workspaceName: workspace.name, projectName: project.name, rootCount: 1),
+            snapshotRoots: ["/Users/demo/Developer/SearchKit"],
+            capabilitySnapshot: nil)
+        partial.status = .partial
+        store.tasks.append(contentsOf: [done, partial])
+        store.mutateConversation(conversation.id, in: project.id) { c in
+            c.messages.append(AssistantWorkspaceStore.Message(role: "user", text: "实现项目搜索"))
+            c.messages.append(AssistantWorkspaceStore.Message(role: "assistant", taskID: done.id))
+            c.messages.append(AssistantWorkspaceStore.Message(role: "user", text: "修复一个测试失败"))
+            c.messages.append(AssistantWorkspaceStore.Message(role: "assistant", taskID: partial.id))
+            c.selectedTaskID = partial.id
+            c.inspectorOpen = true
+            c.planExpanded = true
+        }
+        store.recordOutcomeForProbe(done)
+        store.recordOutcomeForProbe(partial)
+    }
+}

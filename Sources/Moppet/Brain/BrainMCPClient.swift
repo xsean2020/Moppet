@@ -36,9 +36,13 @@ final class BrainMCPClient: @unchecked Sendable {
         let schema: [String: Any]
     }
 
+    /// Smoke/测试可重定向（默认为真实用户配置）。
+    nonisolated(unsafe) static var configFileOverride: URL?
+
     static var configFile: URL {
-        FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".moppet/brain/mcp.json")
+        configFileOverride
+            ?? FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent(".moppet/brain/mcp.json")
     }
 
     static func loadConfig() -> [String: ServerConfig] {
@@ -108,6 +112,16 @@ final class BrainMCPClient: @unchecked Sendable {
     }
 
     deinit {
+        if process.isRunning { process.terminate() }
+    }
+
+    /// 显式断开（能力管理页）：终止子进程，在途请求立即失败而不是挂到
+    /// 超时——与 terminationHandler 的 failAllPending 同一语义。
+    func terminate() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.failAllPending(BrainError("MCP server '\(self.serverName)' terminated"))
+        }
         if process.isRunning { process.terminate() }
     }
 

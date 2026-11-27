@@ -1,5 +1,5 @@
 import AppKit
-import MatePet
+import Pet
 
 /// `--probe-pet-shot <png> [width height]`: renders the MatePet WKWebView into
 /// a transparent PNG offscreen.
@@ -25,7 +25,8 @@ enum PetShotProbe {
                     noArmCollide: Bool = false,
                     capr: Double? = nil,
                     dedupe: Bool = false,
-                    reseed: Bool = false) {
+                    reseed: Bool = false,
+                    yaw: Double? = nil) {
         let engine = MatePetEngine()
         var pngData: Data?
         var finished = false
@@ -91,7 +92,8 @@ enum PetShotProbe {
                              probeProcedural: procedural, probeWalkCycle: walkCycle,
                              probeChibiToggle: chibiToggle, probeNoCollide: noCollide,
                              probeAllGrav: allGrav, probeNoArmCollide: noArmCollide,
-                             probeCapr: capr, probeDedupe: dedupe, probeReseed: reseed)
+                             probeCapr: capr, probeDedupe: dedupe, probeReseed: reseed,
+                             probeYaw: yaw)
 
         let deadline = Date().addingTimeInterval(30)
         while !modelReady && failure == nil && Date() < deadline {

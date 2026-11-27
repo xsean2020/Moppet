@@ -22,6 +22,7 @@ struct HomeView: View {
     /// Lifetime cleanup totals from the audit log (nil until loaded).
     @State private var totals: HistoryStore.Totals?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var contrast
 
     init(navigate: @escaping (Route) -> Void, openChat: @escaping () -> Void) {
         self.navigate = navigate
@@ -47,7 +48,7 @@ struct HomeView: View {
 
     var body: some View {
         ScrollView {
-            VStack(spacing: Airi.space3) {
+            VStack(spacing: Airi.space4) {
                 header
                 // Disk pressure and lifetime savings answer the two questions
                 // the dashboard exists for, so they share one row. Stacked
@@ -59,8 +60,8 @@ struct HomeView: View {
                 quickActions
                 statusRow
             }
-            .padding(Airi.space4)
-            .frame(maxWidth: 760)
+            .padding(24)
+            .frame(maxWidth: 800)
             .frame(maxWidth: .infinity)
         }
         .background(Airi.pageBackground.opacity(0.001))
@@ -102,11 +103,12 @@ struct HomeView: View {
     }
 
     private var header: some View {
-        HStack(alignment: .center, spacing: Airi.space3) {
-            VStack(alignment: .leading, spacing: 4) {
+        HStack(alignment: .center, spacing: Airi.space4) {
+            VStack(alignment: .leading, spacing: Airi.space2) {
                 Text(greeting)
                     .font(Airi.pageTitleFont)
                     .foregroundStyle(Airi.neutral950)
+                    .fixedSize(horizontal: false, vertical: true)
                 Text(String(format: L("%@ is on the desktop. Everything below is previewed before anything is deleted."),
                             PetIdentity.name))
                     .font(Airi.captionFont)
@@ -116,15 +118,16 @@ struct HomeView: View {
             Spacer(minLength: Airi.space2)
             // The dashboard's first question is "what can I clean now?" —
             // give it one obvious, solid action instead of four equal cards.
+            // Prototype contract: it lands on Clean's scope picker; the scan
+            // itself only starts when the user presses Scan there.
             AiriButton(title: L("Scan for cleanable items"), icon: "magnifyingglass") {
-                CleanLaunch.requestScan()
                 navigate(.clean)
             }
             .fixedSize(horizontal: true, vertical: false)
-            .help(L("Open the clean page and scan the current selection"))
+            .help(L("Open the clean page and pick a scope to scan"))
             .accessibilityLabel(Text(L("Scan for cleanable items")))
         }
-        .padding(.top, Airi.space2)
+        .padding(.bottom, Airi.space1)
     }
 
     /// Time-of-day greeting over the user's macOS account name — the old
@@ -183,7 +186,7 @@ struct HomeView: View {
                              valueFontSize: 15)
                     .frame(width: 82, height: 82)
 
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: Airi.space1) {
                     HStack(spacing: 6) {
                         Text(disk.volumeName)
                             .font(Airi.emphasisFont)
@@ -191,9 +194,10 @@ struct HomeView: View {
                             .lineLimit(1)
                         if let pressure = diskPressureLabel {
                             Text(pressure)
-                                .font(Airi.caption2Font.weight(.medium))
+                                .font(Airi.footnoteFont.weight(.medium))
                                 .foregroundStyle(Airi.warningStrong)
-                                .padding(.horizontal, 6)
+                                .fixedSize()
+                                .padding(.horizontal, Airi.space2)
                                 .padding(.vertical, 2)
                                 .background(Capsule().fill(Airi.warningStrong.opacity(0.12)))
                         }
@@ -206,20 +210,22 @@ struct HomeView: View {
                         .monospacedDigit()
                         .lineLimit(1)
                         .minimumScaleFactor(0.85)
-                    HStack(alignment: .firstTextBaseline, spacing: 5) {
+                    VStack(alignment: .leading, spacing: 2) {
                         Text(diskDisplay.free)
-                            .font(Airi.metricSmallFont)
+                            .font(Airi.metricFont)
                             .foregroundStyle(Airi.neutral900)
                             .monospacedDigit()
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                         Text(L("Available"))
-                            .font(Airi.caption2Font)
+                            .font(Airi.captionFont)
                             .foregroundStyle(Airi.neutral500)
                     }
-                    .padding(.top, 1)
+                    .padding(.top, Airi.space1)
                 }
                 Spacer(minLength: 0)
             }
-            .frame(maxWidth: .infinity, minHeight: 116, maxHeight: .infinity,
+            .frame(maxWidth: .infinity, minHeight: 124, maxHeight: .infinity,
                    alignment: .leading)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -243,8 +249,8 @@ struct HomeView: View {
                 VStack(alignment: .leading, spacing: 0) {
                     HStack(spacing: 6) {
                         Text(L("Cleaned so far"))
-                            .font(Airi.captionFont)
-                            .foregroundStyle(Airi.neutral500)
+                            .font(Airi.emphasisFont)
+                            .foregroundStyle(Airi.neutral950)
                         Image(systemName: "chevron.right")
                             .font(Airi.caption2Font.weight(.semibold))
                             .foregroundStyle(Airi.neutral400)
@@ -256,7 +262,7 @@ struct HomeView: View {
                         .foregroundStyle(totals == nil ? Airi.neutral400 : Airi.primary600)
                         .monospacedDigit()
                         .contentTransition(.numericText())
-                        .padding(.top, 2)
+                        .padding(.top, Airi.space1)
                     Text(statsDetail)
                         .font(Airi.captionFont)
                         .foregroundStyle(Airi.neutral500)
@@ -265,9 +271,9 @@ struct HomeView: View {
                     Spacer(minLength: Airi.space2)
                     splitBar
                     legend
-                        .padding(.top, 6)
+                        .padding(.top, Airi.space2)
                 }
-                .frame(maxWidth: .infinity, minHeight: 116, maxHeight: .infinity,
+                .frame(maxWidth: .infinity, minHeight: 124, maxHeight: .infinity,
                        alignment: .topLeading)
             }
         }
@@ -322,7 +328,7 @@ struct HomeView: View {
     }
 
     private var legend: some View {
-        HStack(spacing: Airi.space3) {
+        HStack(spacing: Airi.space2) {
             legendRow(color: Airi.danger, label: L("Permanent"),
                       bytes: totals?.permanentBytes ?? 0)
             // Green = recoverable. Blue was the brand/interaction colour, so
@@ -334,16 +340,17 @@ struct HomeView: View {
     }
 
     private func legendRow(color: Color, label: String, bytes: Int64) -> some View {
-        HStack(spacing: 5) {
+        HStack(spacing: Airi.space1) {
             Circle().fill(color.opacity(0.8)).frame(width: 6, height: 6)
             Text(label)
-                .font(Airi.caption2Font)
+                .font(Airi.footnoteFont)
                 .foregroundStyle(Airi.neutral500)
             Text(bytes.bytesFormatted1)
-                .font(Airi.caption2Font)
+                .font(Airi.footnoteFont)
                 .foregroundStyle(Airi.neutral700)
                 .monospacedDigit()
         }
+        .lineLimit(1)
     }
 
     // MARK: - Quick actions
@@ -354,21 +361,27 @@ struct HomeView: View {
                   spacing: Airi.space3) {
             // No mono eyebrow tags ("mo uninstall" etc.) — titles + subtitles
             // only; the tags duplicated mole command names users never type.
+            // Glyphs are the prototype's own icon set (runtime.js), so the
+            // native page reads like the approved HTML reference.
             IconItemCard(icon: "paintbrush",
+                         prototypeIcon: .brush,
                          title: L("Quick Clean"),
                          subtitle: L("Scan caches, logs, dev artifacts & installers, then review"),
                          entranceIndex: 0) { navigate(.clean) }
             IconItemCard(icon: "bubble.left.and.bubble.right.fill",
+                         prototypeIcon: .chat,
                          title: L("Ask the Brain"),
                          subtitle: ai.isConfigured
                             ? L("Codex-style agent with shell, patches & cleaning tools")
                             : L("Add an API key in Settings to enable the agent"),
                          entranceIndex: 1) { openChat() }
             IconItemCard(icon: "square.and.arrow.down.on.square",
+                         prototypeIcon: .trash,
                          title: L("Uninstall Apps"),
                          subtitle: L("Trash apps and sweep their leftovers"),
                          entranceIndex: 2) { navigate(.uninstall) }
             IconItemCard(icon: "shippingbox",
+                         prototypeIcon: .code,
                          title: L("Purge Projects"),
                          subtitle: L("node_modules & friends across your code folders"),
                          entranceIndex: 3) { navigate(.purge) }
@@ -393,7 +406,6 @@ struct HomeView: View {
                        title: L("MCP server"),
                        detail: String(format: L("%lld tools available"), ToolRegistry.tools.count),
                        tint: Airi.primary) { navigate(.settings) }
-            Spacer(minLength: 0)
         }
     }
 
@@ -410,30 +422,42 @@ struct HomeView: View {
     private func statusChip(icon: String, title: String, detail: String,
                             tint: Color, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            HStack(spacing: 8) {
+            HStack(spacing: Airi.space2) {
                 Image(systemName: icon)
-                    .font(Airi.footnoteFont)
+                    .font(Airi.bodyFont)
                     .foregroundStyle(tint)
-                VStack(alignment: .leading, spacing: 0) {
+                    .frame(width: 16)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
                     Text(title)
-                        .font(Airi.caption2Font.weight(.medium))
+                        .font(Airi.captionFont.weight(.medium))
                         .foregroundStyle(Airi.neutral800)
                         .lineLimit(1)
                     Text(detail)
-                        .font(Airi.caption2Font)
+                        .font(Airi.footnoteFont)
                         .foregroundStyle(Airi.neutral500)
                         .lineLimit(1)
                 }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
+            .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
+            .padding(.horizontal, 12)
+            .padding(.vertical, Airi.space2)
             .background(
-                Capsule().fill(Airi.neutral100)
+                RoundedRectangle(cornerRadius: Airi.radiusControl, style: .continuous)
+                    .fill(Airi.neutral100)
             )
-            .overlay(Capsule().strokeBorder(Airi.neutral200.opacity(0.7), lineWidth: 1))
-            .contentShape(Rectangle())
+            .overlay {
+                RoundedRectangle(cornerRadius: Airi.radiusControl, style: .continuous)
+                    .strokeBorder(contrast == .increased
+                                  ? Color.primary.opacity(0.55)
+                                  : Airi.neutral200.opacity(0.7), lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
+            .contentShape(RoundedRectangle(cornerRadius: Airi.radiusControl, style: .continuous))
         }
         .buttonStyle(.plain)
+        .frame(maxWidth: .infinity)
+        .help("\(title). \(detail)")
         .accessibilityLabel(Text("\(title). \(detail)"))
     }
 }

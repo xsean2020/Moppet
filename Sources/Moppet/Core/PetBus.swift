@@ -398,6 +398,49 @@ struct ApprovalRequest: Identifiable {
     var respond: (Bool) -> Void = { _ in }
 }
 
+/// A cancellation-safe, single-completion channel. Cancellation may win before
+/// the continuation is installed; installation then receives the saved result.
+final class BrainRequestCompletion<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private enum State {
+        case waiting(CheckedContinuation<Value, Never>?)
+        case finished(Value)
+    }
+    private var state = State.waiting(nil)
+
+    func install(_ continuation: CheckedContinuation<Value, Never>) {
+        let result: Value? = lock.withLock {
+            switch state {
+            case .waiting:
+                state = .waiting(continuation)
+                return nil
+            case .finished(let value): return .some(value)
+            }
+        }
+        if let result { continuation.resume(returning: result) }
+    }
+
+    @discardableResult
+    func finish(_ value: Value, beforeResume: () -> Void = {}) -> Bool {
+        let winner: (Bool, CheckedContinuation<Value, Never>?) = lock.withLock {
+            guard case .waiting(let continuation) = state else { return (false, nil) }
+            state = .finished(value)
+            return (true, continuation)
+        }
+        guard winner.0 else { return false }
+        beforeResume()
+        winner.1?.resume(returning: value)
+        return true
+    }
+
+    var isFinished: Bool {
+        lock.withLock {
+            if case .finished = state { return true }
+            return false
+        }
+    }
+}
+
 /// User-approval gate for destructive tools called by the in-app AI agent.
 /// The chat window / main window present a dialog bound to `pending`.
 /// Requests QUEUE: tool calls run in parallel, and a second request used to
@@ -424,45 +467,42 @@ final class ApprovalCenter {
     /// request can never be shown — decline inline instead of hanging.
     static var headlessDeny = false
 
-    /// One-shot wrapper: the pet's inline card and the chat sheet both render
-    /// buttons for the same request, and a fast double-click (or a click on
-    /// the fading-out surface) can invoke `respond` twice — resuming a
-    /// checked continuation twice traps the process.
-    private final class OnceContinuation: @unchecked Sendable {
-        private let lock = NSLock()
-        private var continuation: CheckedContinuation<Bool, Never>?
-
-        init(_ continuation: CheckedContinuation<Bool, Never>) {
-            self.continuation = continuation
+    @MainActor
+    func request(title: String, detail: String, source: String? = nil) async -> Bool {
+        let completion = BrainRequestCompletion<Bool>()
+        var request = ApprovalRequest(title: title, detail: detail, source: source)
+        let id = request.id
+        request.respond = { [weak self] approved in
+            completion.finish(approved) { self?.removeRequest(id: id) }
         }
-
-        func resumeOnce(_ value: Bool) {
-            lock.lock()
-            defer { lock.unlock() }
-            continuation?.resume(returning: value)
-            continuation = nil
+        let approved = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                completion.install(continuation)
+                guard !completion.isFinished, !Task.isCancelled else {
+                    completion.finish(false)
+                    return
+                }
+                if pending == nil {
+                    pending = request
+                    armTimeout()
+                } else {
+                    queued.append(request)
+                }
+            }
+        } onCancel: {
+            completion.finish(false)
+            Task { @MainActor [weak self] in self?.removeRequest(id: id) }
         }
+        // Also run synchronously before returning: onCancel's actor hop may
+        // still be queued, or approval may have won just before cancellation.
+        removeRequest(id: id)
+        return approved && !Task.isCancelled
     }
 
     @MainActor
-    func request(title: String, detail: String, source: String? = nil) async -> Bool {
-        await withCheckedContinuation { continuation in
-            let once = OnceContinuation(continuation)
-            var request = ApprovalRequest(title: title, detail: detail, source: source)
-            request.respond = { [weak self, requestID = request.id] approved in
-                once.resumeOnce(approved)
-                // 仅当响应的正是当前 pending 时才推进队列：dismissForSource 对
-                // queued 项的 deny 不得顶掉无关 pending——否则那张卡片的
-                // continuation 被搁浅、对应 turn 永久挂起。
-                self?.presentNext(ifCurrent: requestID)
-            }
-            if pending == nil {
-                pending = request
-                armTimeout()   // 15 分钟从成为 pending 起算（rev.3 #16）
-            } else {
-                queued.append(request)
-            }
-        }
+    private func removeRequest(id: UUID) {
+        queued.removeAll { $0.id == id }
+        presentNext(ifCurrent: id)
     }
 
     /// 呈现时武装单一定时器（§5.7 / rev.3 #16）：请求级计时 Task 已删除——
@@ -495,6 +535,8 @@ final class ApprovalCenter {
         // 项也走 respond(false) 恢复 continuation，但 id 不匹配 → 不推进、
         // 不动无关 pending。
         guard pending?.id == id else { return }
+        timeoutTask?.cancel()
+        timeoutTask = nil
         pending = nil
         if !queued.isEmpty {
             pending = queued.removeFirst()
@@ -509,8 +551,12 @@ final class ApprovalCenter {
     /// finishTask 结账；僵尸审批不再可被批准执行破坏性动作。
     @MainActor
     func dismissForSource(_ source: String) {
-        while pending?.source == source {
-            pending?.respond(false)   // 恢复 + presentNext 提升下一个（可能仍是本任务 → 循环）
+        while let current = pending, current.source == source {
+            // Cancellation may already have completed the channel while its
+            // MainActor cleanup is queued. Remove first so a losing respond
+            // cannot leave this loop spinning on the same card.
+            removeRequest(id: current.id)
+            current.respond(false)
         }
         while let index = queued.firstIndex(where: { $0.source == source }) {
             let request = queued.remove(at: index)

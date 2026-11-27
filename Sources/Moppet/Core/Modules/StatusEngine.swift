@@ -1,6 +1,27 @@
 import Foundation
 import Observation
 
+/// Per-metric read validity for one sample. The numeric fallbacks below stay
+/// for API compatibility, but the dashboard must never present an unread
+/// metric as a measured zero — prototype contract: missing ≠ 0.
+struct StatusAvailability: Equatable {
+    var hasSample = false
+    var cpu = false
+    var memory = false
+    var diskCapacity = false
+    var diskIO = false
+    var networkTotals = false
+    var networkRates = false
+    /// IOPS answered. A Mac WITHOUT a battery reports `true` + `present == false`;
+    /// `false` means the read itself failed ("数据不可用").
+    var battery = false
+
+    /// Mocks and probes: every field is real by construction.
+    static let allTrue = StatusAvailability(
+        hasSample: true, cpu: true, memory: true, diskCapacity: true,
+        diskIO: true, networkTotals: true, networkRates: true, battery: true)
+}
+
 /// One status snapshot — everything the Status dashboard renders, in
 /// UI-ready structs (requirement: 数据采集与 UI 完全解耦, UI 不直接调系统 API).
 /// The UI reads fields; only providers touch Mach/IOKit/getifaddrs.
@@ -14,14 +35,17 @@ struct StatusSample: Equatable {
     var diskReadRate: Double = 0
     var diskWriteRate: Double = 0
     var timestamp: Date = Date()
+    /// Which fields the last read actually measured. Defaults to all-true so
+    /// mocks/probes stay valid; `StatusSample.initial` overrides to all-false.
+    var availability: StatusAvailability = .allTrue
 
     static let initial = StatusSample(
         cpu: .init(usage: 0, cores: 0, userShare: 0, systemShare: 0),
         memory: .init(totalBytes: 0, usedBytes: 0, freeBytes: 0, pressure: 0, compressedBytes: 0),
         network: .init(bytesIn: 0, bytesOut: 0, rateIn: 0, rateOut: 0),
         battery: .init(percentage: 0, plugged: false, charging: false, full: false, present: false),
-        disk: DiskInfo.snapshot()
-    )
+        disk: DiskInfo.snapshot(),
+        availability: StatusAvailability())
 }
 
 /// Data-source abstraction behind the status dashboard. `sample()` advances
@@ -44,12 +68,19 @@ final class LiveStatusProvider: StatusProviding, @unchecked Sendable {
     private var lastDiskIO: (read: Int64, write: Int64, at: Date)?
 
     func sample() -> StatusSample {
+        // Read each domain once, keeping its validity flag — the same numbers
+        // the legacy static accessors return, now with the honest signal.
+        let cpuRead = SystemStatus.cpuReading()
+        let memRead = SystemStatus.memoryReading()
+        let netRead = SystemStatus.networkReading()
+        let batRead = SystemStatus.batteryReading(includeAbsent: true)
+        let disk = DiskInfo.snapshot()
         var sample = StatusSample(
-            cpu: SystemStatus.cpu,
-            memory: SystemStatus.memory,
-            network: SystemStatus.network,
-            battery: SystemStatus.battery,
-            disk: DiskInfo.snapshot()
+            cpu: cpuRead.value,
+            memory: memRead.value,
+            network: netRead.value,
+            battery: batRead.value,
+            disk: disk
         )
         let io = SystemStatus.diskIOBytes()
         lock.lock()
@@ -65,6 +96,18 @@ final class LiveStatusProvider: StatusProviding, @unchecked Sendable {
             }
         }
         lastDiskIO = (io.read, io.write, now)
+        // The IORegistry counters have no separate failure flag; a zero there
+        // is real idle as far as the API reports. Capacity: a volume read that
+        // yields no totals or no free bytes is an unread field, not 100% used.
+        sample.availability = StatusAvailability(
+            hasSample: true,
+            cpu: cpuRead.available,
+            memory: memRead.available,
+            diskCapacity: disk.totalBytes > 0 && disk.freeBytes > 0,
+            diskIO: true,
+            networkTotals: netRead.totalsAvailable,
+            networkRates: netRead.ratesAvailable,
+            battery: batRead.available)
         return sample
     }
 }

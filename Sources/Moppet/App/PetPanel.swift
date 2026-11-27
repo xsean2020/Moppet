@@ -1,7 +1,7 @@
 import SwiftUI
 import AppKit
 import Observation
-import MatePet
+import Pet
 
 /// Borderless panels refuse key status by default, which would starve the
 /// quick-chat input of keyboard focus — override it (spotlight-style).
@@ -196,6 +196,7 @@ final class PetPanelController {
     }
 
     func hide() {
+        QuickChat.shared.hideInput()
         engine.setPaused(true)
         MatePetWander.shared.suspend()
         panel?.orderOut(nil)
@@ -289,6 +290,10 @@ final class PetPanelController {
         // bubble, cards) — see PetPanelHostingView.
         let view = PetPanelHostingView(rootView: PetView(panel: panel, engine: engine))
         panel.contentView = view
+        // 真正的点击穿透：内容视图 hitTest 返回 nil 只是「没有视图接」，窗口
+        // 仍会吃掉这次点击，下面的 App 收不到。按光标位置动态开
+        // ignoresMouseEvents 才能让透明区的点击落到下层窗口。
+        installClickThroughMonitoring()
 
         // Restore the last dragged position when it still overlaps a real
         // display; otherwise park bottom-right of the anchor screen. The
@@ -330,28 +335,85 @@ final class PetPanelController {
     private var moveObserver: Any?
     private var lastFrameSave = Date.distantPast
 
-    /// Re-apply a new size scale (Settings): keep the bottom-right corner
-    /// anchored so the pet "grows" in place.
+    /// Re-apply a new size scale (Settings): keep the pet's feet planted and
+    /// its horizontal centre fixed, so scaling only changes its size.
+    ///
+    /// The panel is NOT resized here. Its width is owned by `PetView`'s
+    /// layout: while a bubble is up the panel is wider than the pet (bubble
+    /// width), so resizing to `base × scale` here disagreed with the layout's
+    /// target and the next `syncPanelSize` pass re-expanded/contracted the
+    /// panel with its right edge pinned — moving the pet sideways. Instead we
+    /// record the pet's screen anchor; the layout-driven resize consumes it
+    /// and grows/shrinks the panel symmetrically around that point.
     func applySizeScale(_ scale: CGFloat) {
-        PetSettings.sizeScale = scale
-        guard let panel else { return }
-        let old = panel.frame
-        let size = PetSettings.currentSize
-        let newFrame = NSRect(
-            x: old.maxX - size.width,
-            y: old.minY,
-            width: size.width,
-            height: size.height
-        )
-        panel.setFrame(newFrame, display: true)
-        PetSettings.savedFrame = newFrame
-        // The hosting view's SwiftUI content reads currentSize in its frame
-        // modifier — force a layout pass so it matches the new panel.
-        if let content = panel.contentView {
-            content.needsLayout = true
-            content.layoutSubtreeIfNeeded()
-            content.needsDisplay = true
+        if let panel {
+            pendingScaleAnchor = ScaleAnchor(
+                point: NSPoint(x: panel.frame.midX, y: panel.frame.minY),
+                at: Date()
+            )
         }
+        PetSettings.sizeScale = scale
+    }
+
+    private struct ScaleAnchor {
+        let point: NSPoint
+        let at: Date
+    }
+
+    /// Anchor captured at the start of a scale change. One-shot (the next
+    /// layout resize consumes it) and short-lived, so a bubble resize seconds
+    /// later still pins the panel's right edge as before.
+    private var pendingScaleAnchor: ScaleAnchor?
+
+    /// Returns the pet anchor this layout pass must preserve, if the resize
+    /// was caused by a scale change. `nil` means "use the normal bubble
+    /// placement" (right edge + bottom pinned).
+    func consumeScaleAnchor() -> NSPoint? {
+        guard let anchor = pendingScaleAnchor else { return nil }
+        pendingScaleAnchor = nil
+        // SwiftUI runs the layout pass in the same update cycle; anything
+        // older than this is a stale anchor from a scale change that did not
+        // alter the panel (bubble covered the whole layout).
+        guard Date().timeIntervalSince(anchor.at) < 0.5 else { return nil }
+        return anchor.point
+    }
+
+    // MARK: - Click-through
+
+    private var clickThroughMonitors: [Any] = []
+
+    /// 监听光标位置，把面板在「可点击」和「穿透」之间切换。透明区（模型轮廓
+    /// 以外、气泡以外）的点击落到下面的 App，宠物自身仍能点、能拖。
+    private func installClickThroughMonitoring() {
+        guard clickThroughMonitors.isEmpty else { return }
+        let handler: (NSEvent) -> Void = { [weak self] _ in
+            MainActor.assumeIsolated { self?.updateClickThrough() }
+        }
+        if let global = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved],
+                                                          handler: handler) {
+            clickThroughMonitors.append(global)
+        }
+        if let local = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved], handler: { event in
+            handler(event)
+            return event
+        }) {
+            clickThroughMonitors.append(local)
+        }
+    }
+
+    private func updateClickThrough() {
+        guard let panel, panel.isVisible else { return }
+        // 按住鼠标时不要切换：拖拽中光标短暂离开轮廓会把拖拽打断。
+        guard NSEvent.pressedMouseButtons == 0 else { return }
+        let point = NSEvent.mouseLocation
+        guard panel.frame.contains(point) else {
+            if !panel.ignoresMouseEvents { panel.ignoresMouseEvents = true }
+            return
+        }
+        let windowPoint = panel.convertPoint(fromScreen: point)
+        let accepts = (panel.contentView as? PetHitRegionProviding)?
+            .acceptsClick(atWindowPoint: windowPoint) ?? false
+        panel.ignoresMouseEvents = !accepts
     }
 }
 
@@ -407,6 +469,7 @@ final class WindowRouter {
 
     func showChat() {
         NSApp.activate(ignoringOtherApps: true)
+        NotificationCenter.default.post(name: .moppetNavigateChat, object: nil)
         if let openChatHandler {
             openChatHandler()
         } else {
@@ -558,6 +621,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var activateMonitor: Any?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        guard !MoppetApp.isOffscreenRenderProbe else { return }
+
         // Character render probe: WKWebView only gets a compositor once the
         // application has launched, so this must run here, not in App.init.
         let launchArgs = CommandLine.arguments
@@ -577,6 +642,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let noArmCollide = flags.contains("noarmcollide")
             let capr = launchArgs.first(where: { $0.hasPrefix("capr=") })
                 .flatMap { Double($0.dropFirst("capr=".count)) }
+            // 定格环绕：yaw=<deg>（0 正面 / 90 左 / 180 背 / 270 右）。
+            let yaw = launchArgs.first(where: { $0.hasPrefix("yaw=") })
+                .flatMap { Double($0.dropFirst("yaw=".count)) }
             let dedupe = flags.contains("dedupe")
             let reseed = flags.contains("reseed")
             PetShotProbe.run(outputPath: output, width: width, height: height,
@@ -584,7 +652,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                              walkCycle: walkCycle, chibiToggle: chibiToggle,
                              noCollide: noCollide, allGrav: allGrav,
                              noArmCollide: noArmCollide, capr: capr, dedupe: dedupe,
-                             reseed: reseed)
+                             reseed: reseed, yaw: yaw)
         }
         // Bare SPM binaries (no .app bundle) launched from a terminal never
         // get activated by the system: windows render and clicks pass

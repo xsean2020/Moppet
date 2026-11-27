@@ -307,7 +307,8 @@ enum BrainTools {
     /// MCP resources are only offered when at least one server is connected
     /// (codex registers them per configured server, spec_plan.rs:1276).
     static func allSpecs(mcpTools: [(server: String, name: String, description: String, schema: [String: Any])],
-                         mcpConnected: Bool = false) -> [Spec] {
+                         mcpConnected: Bool = false,
+                         workScope: WorkCodingScope? = nil) -> [Spec] {
         var specs = codexSpecs
         specs.append(contentsOf: harnessSpecs)
         if mcpConnected {
@@ -328,6 +329,9 @@ enum BrainTools {
                 parametersJSONSchema: mcp.schema,
                 risk: .systemEffect
             ))
+        }
+        if let workScope {
+            specs.removeAll { !WorkCodingScope.allowedToolNames.contains($0.name) }
         }
         return specs
     }
@@ -351,6 +355,54 @@ enum BrainTools {
         /// 零破坏）。Brain 的清洁工具审批走 runCleaningTool → requestApproval，
         /// source 经同一 Context 天然可达。
         var source: String? = nil
+        /// Optional strict boundary used only by the independent Work lane.
+        var workScope: WorkCodingScope? = nil
+        /// Legacy Chat keeps its historical Codex-style auto escalation.
+        var allowSandboxEscalation: Bool = true
+    }
+
+    /// Resolve model workdirs against the turn cwd, never the process cwd.
+    /// Preflight and execution share the same canonical path.
+    private static func canonicalWorkingDirectory(_ workdir: String?, cwd: String) -> URL {
+        let base = URL(fileURLWithPath: cwd, isDirectory: true)
+        return URL(fileURLWithPath: workdir ?? ".", relativeTo: base)
+            .standardizedFileURL.resolvingSymlinksInPath()
+    }
+
+    private static func validateWorkArguments(_ call: BrainToolCall, scope: WorkCodingScope,
+                                              cwd: String) throws {
+        let args = BrainAgent.parseArgs(call.argumentsJSON) ?? [:]
+        let pathValue: String?
+        let pathDescription: String
+        switch call.name {
+        case "read_file", "view_image":
+            pathValue = args["path"] as? String
+            pathDescription = "file path"
+        case "shell", "exec_command":
+            let url = canonicalWorkingDirectory(args["workdir"] as? String, cwd: cwd)
+            try scope.requireContains(url, description: "working directory")
+            pathValue = nil
+            pathDescription = ""
+        case "apply_patch":
+            pathValue = nil // every patch target is checked atomically by ApplyPatch
+            pathDescription = "patch target"
+        case "write_stdin", "update_plan":
+            pathValue = nil
+            pathDescription = ""
+        default:
+            throw BrainError("tool is not available in Work coding: \(call.name)")
+        }
+        if let pathValue {
+            let url = URL(fileURLWithPath: pathValue.hasPrefix("/") ? pathValue :
+                            scope.cwd.appendingPathComponent(pathValue).path)
+            try scope.requireContains(url, description: pathDescription)
+        }
+        if call.name == "apply_patch", let patch = args["patch"] as? String {
+            for path in ApplyPatch.targetPaths(in: patch) {
+                let url = URL(fileURLWithPath: path, relativeTo: scope.cwd).standardizedFileURL
+                try scope.requireContains(url, description: "patch target")
+            }
+        }
     }
 
     /// Executes one tool call. Returns output text for the model. A return
@@ -360,6 +412,16 @@ enum BrainTools {
     static func dispatch(call: BrainToolCall, context: Context,
                          emit: @escaping (BrainEvent) -> Void) async -> String {
         do {
+            try Task.checkCancellation()
+            if let scope = context.workScope {
+                guard WorkCodingScope.allowedToolNames.contains(call.name) else {
+                    throw BrainError("tool is not available in Work coding: \(call.name)")
+                }
+                guard context.turn.sandboxMode != .dangerFullAccess else {
+                    throw BrainError("Work coding requires a project-scoped sandbox; full access is not supported")
+                }
+                try validateWorkArguments(call, scope: scope, cwd: context.turn.cwd)
+            }
             switch call.name {
             case "shell":
                 return try await runShell(call, context: context, emit: emit)
@@ -429,18 +491,21 @@ enum BrainTools {
               let command = args["command"] as? String, !command.isEmpty else {
             throw BrainError("shell: missing 'command'")
         }
-        let cwd = (args["workdir"] as? String).map { URL(fileURLWithPath: $0) }?.path ?? context.turn.cwd
+        let cwdURL = canonicalWorkingDirectory(args["workdir"] as? String, cwd: context.turn.cwd)
+        let cwd = cwdURL.path
+        if let scope = context.workScope {
+            try scope.requireContains(cwdURL, description: "shell working directory")
+        }
         // Clamp the model-controlled timeout: unbounded values parked a
         // shell slot for hours; negatives killed the child instantly.
         let timeoutMS = min(max((args["timeout_ms"] as? Double) ?? 120_000, 1_000), 600_000)
 
         // Decision matrix (simplified from codex core/tools/handlers + approvals):
-        // - untrusted        → always ask
+        // - untrusted        → always ask; Work then stays sandboxed
         // - on-request       → delete commands ask up front; everything else
-        //                      runs sandboxed and, on sandbox violation,
-        //                      auto-escalates (no prompt — non-delete just works)
+        //                      runs sandboxed; only Chat may auto-escalate
         // - never            → run sandboxed; violations return to model
-        // - full-access mode → runs unsandboxed (mode allows it)
+        // - full-access mode → runs unsandboxed (rejected for Work at dispatch)
         func shouldAskFirst() -> Bool {
             context.turn.approvalPolicy == .untrusted
         }
@@ -449,9 +514,14 @@ enum BrainTools {
             let approved = await requestApproval(
                 "shell (untrusted project)", command, call: call, context: context, emit: emit)
             guard approved else { return "error: user declined to run command" }
-            let result = await BrainSandbox.runUnsandboxed(command: command, cwd: cwd,
-                                                           timeout: timeoutMS / 1000)
-            return result.formatted
+            try Task.checkCancellation()
+            // Work approval authorizes only the sandboxed attempt. It must
+            // never grant the legacy Chat unsandboxed execution path.
+            if context.workScope == nil && context.allowSandboxEscalation {
+                let result = await BrainSandbox.runUnsandboxed(command: command, cwd: cwd,
+                                                               timeout: timeoutMS / 1000)
+                return result.formatted
+            }
         }
 
         // The credential/config stores are gated on the shell surface too:
@@ -480,6 +550,7 @@ enum BrainTools {
             deleteApproved = true
         }
 
+        try Task.checkCancellation()
         let result = await BrainSandbox.run(
             command: command, cwd: cwd,
             mode: context.turn.sandboxMode,
@@ -493,7 +564,9 @@ enum BrainTools {
             // Codex behaviour escalates on sandbox failure — but only ASK for
             // deletes (already consented above → escalate directly). Non-delete
             // commands auto-escalate: the sandbox is a guardrail, not a gate.
-            if context.turn.approvalPolicy == .onRequest {
+            if context.turn.approvalPolicy == .onRequest,
+               context.workScope == nil, context.allowSandboxEscalation {
+                try Task.checkCancellation()
                 let escalated = await BrainSandbox.runUnsandboxed(
                     command: command, cwd: cwd, timeout: timeoutMS / 1000)
                 let note = deleteApproved ? "escalated (delete approved)"
@@ -509,12 +582,14 @@ enum BrainTools {
     private static func requestApproval(_ title: String, _ detail: String,
                                         call: BrainToolCall, context: Context,
                                         emit: @escaping (BrainEvent) -> Void) async -> Bool {
+        guard !Task.isCancelled else { return false }
         emit(.approvalRequested(name: title, detail: detail))
+        guard !Task.isCancelled else { return false }
         // Headless --yes: approve without touching the UI layer (the MainActor
         // request below can never run when the main thread is blocked).
         if ApprovalCenter.headlessAutoApprove {
             emit(.approvalResolved(approved: true))
-            return true
+            return !Task.isCancelled
         }
         if ApprovalCenter.headlessDeny {
             emit(.approvalResolved(approved: false))
@@ -530,7 +605,7 @@ enum BrainTools {
             callID: call.callID, name: call.name,
             detail: String(detail.prefix(200)),
             approved: approved, at: Date()))
-        return approved
+        return approved && !Task.isCancelled
     }
 
     // MARK: read_file (codex: line-numbered, budgeted)
@@ -636,7 +711,9 @@ enum BrainTools {
                 call: call, context: context, emit: emit)
             guard approved else { return "error: user declined apply_patch (deletion)" }
         }
-        let result = try ApplyPatch.apply(patch, workspaceRoot: context.workspaceRoot)
+        try Task.checkCancellation()
+        let result = try ApplyPatch.apply(patch, workspaceRoot: context.workspaceRoot,
+                                          allowedRoots: context.workScope?.roots)
         var text = "success: \(result.summary)"
         if !result.added.isEmpty { text += "\nadded: " + result.added.joined(separator: ", ") }
         if !result.updated.isEmpty { text += "\nupdated: " + result.updated.joined(separator: ", ") }
@@ -699,6 +776,7 @@ enum BrainTools {
         }
         // quiet（§5.8）：后台任务子 agent（source 非空）的工具公告静音——
         // 不顶掉主对话的流式气泡，也不重新弹出已点掉的 QuickChat 气泡。
+        try Task.checkCancellation()
         return try await ToolRegistry.execute(
             name: call.name, args: args, approval: .confirmedFlag,
             quiet: context.source != nil)
@@ -774,7 +852,11 @@ enum BrainTools {
         guard let registry = context.execSessions else {
             throw BrainError("exec sessions are unavailable")
         }
-        let cwd = (args["workdir"] as? String) ?? context.turn.cwd
+        let cwdURL = canonicalWorkingDirectory(args["workdir"] as? String, cwd: context.turn.cwd)
+        let cwd = cwdURL.path
+        if let scope = context.workScope {
+            try scope.requireContains(cwdURL, description: "exec working directory")
+        }
         // Same refusal as the one-shot run() path (BrainSandbox.run): a
         // missing cwd must be refused up front with the same wording —
         // makeProcess no longer falls back to HOME for a missing cwd (it
@@ -786,23 +868,27 @@ enum BrainTools {
         let yieldMS = min(max((args["yield_time_ms"] as? Double) ?? 10_000, 250), 30_000)
         let budget = clampedInt(args["max_output_tokens"], lower: 0, upper: 100_000, fallback: 20_000)
 
-        // Same decision matrix as the shell tool: untrusted asks first and
-        // then runs unsandboxed; delete commands ask up front; other policies
-        // start sandboxed.
+        // Same decision matrix as shell: untrusted asks first, and only Chat
+        // may then run unsandboxed. Work continues to the sandboxed start;
+        // delete commands ask up front; other policies start sandboxed.
         if context.turn.approvalPolicy == .untrusted {
             let approved = await requestApproval("exec_command (untrusted project)", command,
                                                  call: call, context: context, emit: emit)
             guard approved else { return "error: user declined to run command" }
-            guard let session = registry.start(
-                command: command, cwd: cwd, mode: .dangerFullAccess,
-                workspaceRoot: context.workspaceRoot.path,
-                networkAccess: true, writableRoots: []) else {
-                throw BrainError("failed to spawn command")
+            try Task.checkCancellation()
+            // As with shell, Work approval permits a sandboxed start only.
+            if context.workScope == nil && context.allowSandboxEscalation {
+                guard let session = registry.start(
+                    command: command, cwd: cwd, mode: .dangerFullAccess,
+                    workspaceRoot: context.workspaceRoot.path,
+                    networkAccess: true, writableRoots: []) else {
+                    throw BrainError("failed to spawn command")
+                }
+                let code = await session.wait(seconds: yieldMS / 1000)
+                return formattedExec(status: code == nil ? "running" : "completed",
+                                     sessionID: session.id, exitCode: code,
+                                     output: session.drainOutput(), budget: budget)
             }
-            let code = await session.wait(seconds: yieldMS / 1000)
-            return formattedExec(status: code == nil ? "running" : "completed",
-                                 sessionID: session.id, exitCode: code,
-                                 output: session.drainOutput(), budget: budget)
         }
 
         // Same credential-store gate as the shell tool: referencing a guarded
@@ -825,6 +911,7 @@ enum BrainTools {
             deleteApproved = true
         }
 
+        try Task.checkCancellation()
         guard let session = registry.start(
             command: command, cwd: cwd, mode: context.turn.sandboxMode,
             workspaceRoot: context.workspaceRoot.path,
@@ -837,8 +924,10 @@ enum BrainTools {
         // Sandbox violation that killed the process instantly → same rules as
         // the shell tool: deletes (already consented) escalate directly, and
         // NON-delete commands auto-escalate without a prompt.
-        if code == 125, context.turn.approvalPolicy == .onRequest {
+        if code == 125, context.turn.approvalPolicy == .onRequest,
+           context.workScope == nil, context.allowSandboxEscalation {
             _ = session.drainOutput()
+            try Task.checkCancellation()
             guard let escalated = registry.start(
                 command: command, cwd: cwd, mode: .dangerFullAccess,
                 workspaceRoot: context.workspaceRoot.path,
@@ -870,6 +959,7 @@ enum BrainTools {
             throw BrainError("no such exec session: \(sessionID)")
         }
         if let chars = args["chars"] as? String, !chars.isEmpty {
+            try Task.checkCancellation()
             session.write(chars)
         }
         let yieldMS = min(max((args["yield_time_ms"] as? Double) ?? 5_000, 250), 60_000)
@@ -989,6 +1079,7 @@ enum BrainTools {
                                                  call: call, context: context, emit: emit)
             guard approved else { return "error: user declined \(call.name)" }
         }
+        try Task.checkCancellation()
         return try await client.callTool(name: tool, arguments: args)
     }
 }

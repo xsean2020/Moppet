@@ -9,6 +9,8 @@ enum BrainRollout {
     /// 任务子会话的 originator（设计文档 §5.9）：侧栏列表与总数都跳过这类
     /// 文件——它们是主会话的附属轨迹，不迁移旧文件。
     static let taskOriginator = "moppet-brain-task"
+    /// Isolated coding sessions are deliberately absent from Chat history.
+    static let workCodingOriginator = "moppet-brain-work"
 
     struct SessionMeta: Codable {
         let id: String
@@ -209,8 +211,10 @@ enum BrainRollout {
             guard let firstLine = text.split(separator: "\n").first,
                   let meta = try? decoder.decode(Record.self, from: Data(firstLine.utf8)),
                   case .sessionMeta(let m) = meta else { continue }
-            // 任务子会话（§5.9）：不进侧栏列表，也不进总数。
-            guard m.originator != taskOriginator else { continue }
+            // Task children and Work rollouts belong to separate histories;
+            // exclude them before computing both the recent window and total.
+            guard m.originator != taskOriginator,
+                  m.originator != workCodingOriginator else { continue }
             let itemCount = text.components(separatedBy: "\"type\":\"response_item\"").count - 1
             guard itemCount > 0 else { continue }
             results.append((id, m.timestamp, itemCount))

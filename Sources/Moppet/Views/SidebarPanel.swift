@@ -1,107 +1,80 @@
 import SwiftUI
 import AppKit
 
-/// Sidebar grouping by job, not by implementation: Dashboard → free up space →
-/// keep the machine healthy → read the reports, with History/Settings last
-/// (macOS convention).
-///
-/// Band labels name the *category*, never a row: "Clean" over a row also
-/// called "Clean" just made the top of the sidebar look doubled. Rows stay
-/// the concrete actions; the header is the umbrella.
+/// Main navigation, in the same visual order as Tools & Space.
 enum RouteGroup {
-    // Computed (not stored) so a language switch re-resolves L() — a stored
-    // static would keep the first language's band labels for the whole run.
     static var top: [(label: String, routes: [Route])] {
         [("", [.dashboard])]
     }
     static var cleaning: [(label: String, routes: [Route])] {
-        // Uninstall before Orphans: residue is what uninstalling leaves behind.
-        [(L("Space Cleanup"), [.clean, .uninstall, .orphans, .purge, .slim])]
+        [(L("Space Cleanup"), [.clean, .uninstall, .orphans, .purge, .largeFiles, .slim])]
     }
     static var system: [(label: String, routes: [Route])] {
-        [(L("Maintenance"), [.hogs, .largeFiles, .optimize, .startup])]
+        [(L("Maintenance"), [.hogs, .optimize, .startup])]
     }
     static var insights: [(label: String, routes: [Route])] {
-        [(L("Insights"), [.status, .analyze])]
+        [(L("Insights"), [.status, .analyze, .history])]
     }
     static var bottom: [(label: String, routes: [Route])] {
-        [("", [.history, .settings])]
+        // 原型主壳侧栏顺序：操作历史 → Skills 与 MCP → 设置。
+        [("", [.skillsMcp, .settings])]
     }
 }
 
-/// The window's navigation panel: brand header, grouped route list, pet footer.
-///
-/// Spacing is a single ladder, not a pile of magic numbers — the constants live
-/// in `Airi` so the panel reads as one system:
-///   • the brand row clears the traffic lights instead of colliding with
-///     them — `sidebarBrandTopInset` is added on top of the 32pt titlebar
-///     safe-area inset SwiftUI already applies under `hiddenTitleBar`;
-///   • rows are `Airi.sidebarRowHeight` tall with a 1pt seam, so the list
-///     reads as a column of 32pt targets rather than a cramped stack;
-///   • bands are separated by whitespace (`Airi.sidebarBandGap`), never by
-///     rules — the eye parses groups from air, not from lines.
 struct SidebarPanel: View {
     @Binding var route: Route
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
         VStack(spacing: 0) {
             brandHeader
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
+                    assistantRow
+                        .padding(.bottom, Airi.sidebarRowGap)
                     section(RouteGroup.top, bandGap: 0)
                     section(RouteGroup.cleaning, bandGap: Airi.sidebarBandGap)
                     section(RouteGroup.system, bandGap: Airi.sidebarBandGap)
                     section(RouteGroup.insights, bandGap: Airi.sidebarBandGap)
-                    // History/Settings live in the same flow as the modules:
-                    // pinning them to the bottom left a ~200pt hole between
-                    // "Insights" and the pair at ordinary window heights. They
-                    // stay reachable because the list scrolls at the minimum
-                    // window height.
+                    // Keep the final routes in the scrollable flow at 980 × 640.
                     section(RouteGroup.bottom, bandGap: Airi.sidebarBandGap)
                 }
                 .padding(.horizontal, Airi.sidebarListInset)
-                .padding(.bottom, Airi.space1)
+                .padding(.bottom, Airi.space2)
             }
             footer
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        // Liquid Glass (macOS 26+) already gives NavigationSplitView a sidebar
-        // material; stacking ultraThinMaterial on top double-blurs it and reads
-        // as a milky band. Keep the explicit material only pre-26.
-        .background(OSCompat.usesLiquidGlass
-                    ? AnyShapeStyle(Color.clear)
-                    : AnyShapeStyle(.ultraThinMaterial))
-        // Keep the sidebar a usable width when the window narrows — without
-        // a floor, .balanced style crushes it until row titles wrap mid-word.
-        .navigationSplitViewColumnWidth(min: 208, ideal: 224, max: 288)
+        // The split view supplies its own sidebar material on macOS 26.
+        .background {
+            if reduceTransparency {
+                PrototypeShell.chrome
+            } else if !OSCompat.usesLiquidGlass {
+                PrototypeShell.chrome.opacity(0.56)
+            }
+        }
+        .navigationSplitViewColumnWidth(min: 208, ideal: 218, max: 270)
     }
-
-    // MARK: - Brand
 
     private var brandHeader: some View {
         HStack(spacing: 8) {
-            Image(nsImage: MoppetBrandIcon.image)
-                .resizable()
-                .interpolation(.high)
-                .frame(width: 22, height: 22)
+            // The prototype's dialogue-M mark, tinted like the title text
+            // (currentColor in the HTML reference).
+            MoppetLogo(size: 20)
+                .foregroundStyle(PrototypeShell.ink)
             Text("Moppet")
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(Airi.neutral950)
-                .kerning(-0.1)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(PrototypeShell.ink)
             Spacer(minLength: 0)
         }
         .padding(.horizontal, Airi.sidebarEdgeInset)
-        // Clears the traffic lights (they sit in the top ~28pt under
-        // `hiddenTitleBar`) and then some, so the header stops crowding the
-        // window controls.
+        // Leave the system traffic lights and sidebar toggle in the title bar.
         .padding(.top, Airi.sidebarBrandTopInset)
         .padding(.bottom, 12)
+        .background(WindowDragArea())
     }
 
-    // MARK: - Sections
-
-    /// One labelled band of routes ("Space Cleanup", "Maintenance", …).
-    /// Empty label = no section header (the Dashboard band).
     @ViewBuilder
     private func section(_ rows: [(label: String, routes: [Route])],
                          bandGap: CGFloat) -> some View {
@@ -109,17 +82,13 @@ struct SidebarPanel: View {
             VStack(alignment: .leading, spacing: 0) {
                 if !row.label.isEmpty {
                     Text(row.label)
-                        .font(Airi.sidebarSectionFont)
-                        .tracking(Self.headerTracking(row.label))
-                        .foregroundStyle(Airi.sidebarSectionLabel)
-                        .textCase(.uppercase)
-                        // Aligns with the icon column, not the pill edge —
-                        // the label belongs to the rows' content, not to the
-                        // selection chrome.
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(contrast == .increased ? PrototypeShell.ink : PrototypeShell.muted)
                         .padding(.leading, Airi.sidebarRowPadding)
-                        .padding(.bottom, 4)
+                        .padding(.bottom, Airi.space1)
+                        .accessibilityAddTraits(.isHeader)
                 }
-                VStack(alignment: .leading, spacing: Airi.sidebarRowGap) {
+                VStack(spacing: Airi.sidebarRowGap) {
                     ForEach(row.routes) { item in
                         rowView(item)
                     }
@@ -129,36 +98,39 @@ struct SidebarPanel: View {
         }
     }
 
+    private var assistantRow: some View {
+        let isProbe = MoppetApp.isOffscreenRenderProbe || ProbeRendering.enabled
+        return SidebarRowButton(
+            icon: "bubble.left.and.bubble.right",
+            prototypeIcon: .chat,
+            title: PrototypeShell.text("AI Assistant", "智能助手"),
+            isActive: false
+        ) {
+            guard !isProbe else { return }
+            WindowRouter.shared.showChat()
+        }
+        .disabled(isProbe)
+    }
+
     private func rowView(_ item: Route) -> some View {
-        SidebarRowButton(item: item, isActive: route == item) {
+        let shortcut = RootView.routeShortcut(item).map { " · ⌘\($0.key.character)" } ?? ""
+        return SidebarRowButton(icon: item.icon, prototypeIcon: item.prototypeIcon,
+                                title: item.shellTitle,
+                                isActive: route == item, shortcutHint: shortcut) {
             route = item
         }
-        .keyboardShortcut(RootView.routeShortcut(item))
     }
-
-    /// Letter-spacing is a Latin typographic device: applied to CJK it reads as
-    /// "空 间 清 理" — a row of isolated characters. Latin uppercase gets a
-    /// touch of tracking; anything containing CJK gets none.
-    private static func headerTracking(_ label: String) -> CGFloat {
-        let hasCJK = label.unicodeScalars.contains { scalar in
-            (0x3400...0x9FFF).contains(scalar.value)      // CJK ideographs
-                || (0x3000...0x303F).contains(scalar.value) // CJK punctuation
-        }
-        return hasCJK ? 0 : 0.6
-    }
-
-    // MARK: - Footer
 
     private var footer: some View {
-        HStack(spacing: 7) {
-            // Outline paw: the filled glyph was the heaviest mark in the whole
-            // panel and read as a stray sticker next to 1.5pt line icons.
+        let isPetVisible = PetPanelVisibilityFlag.shared.visible
+        let toggleTitle = isPetVisible
+            ? PrototypeShell.text("Hide desktop pet", "隐藏桌宠")
+            : PrototypeShell.text("Show desktop pet", "显示桌宠")
+
+        return HStack(spacing: 7) {
             Image(systemName: "pawprint")
-                .font(.system(size: 12, weight: .regular))
-                .foregroundStyle(Airi.neutral500)
+                .accessibilityHidden(true)
             Text(String(format: L("%@ · desktop pet"), PetIdentity.name))
-                .font(Airi.footnoteFont)
-                .foregroundStyle(Airi.neutral500)
                 .lineLimit(1)
             Spacer(minLength: 0)
             Button {
@@ -166,97 +138,113 @@ struct SidebarPanel: View {
                     ? PetPanelController.shared.hide()
                     : PetPanelController.shared.show()
             } label: {
-                Image(systemName: PetPanelVisibilityFlag.shared.visible
-                      ? "eye" : "eye.slash")
-                    .font(.system(size: 12, weight: .regular))
-                    .foregroundStyle(Airi.neutral500)
-                    .frame(width: 22, height: 22)
+                Image(systemName: isPetVisible ? "eye" : "eye.slash")
+                    .frame(width: 26, height: 26)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help(L("Show / hide the pet"))
+            .accessibilityLabel(Text(toggleTitle))
+            .help(toggleTitle)
         }
+        .font(.system(size: 11))
+        .foregroundStyle(contrast == .increased ? PrototypeShell.ink : PrototypeShell.muted)
         .padding(.horizontal, Airi.sidebarEdgeInset)
-        .padding(.vertical, 9)
-        // A full-bleed 1px rule under the list read as a hard seam. The footer
-        // is an extension of the panel, so the only separation left is a
-        // hairline that fades out at both ends.
+        .padding(.vertical, 5)
         .overlay(alignment: .top) {
-            LinearGradient(colors: [Airi.hairline.opacity(0),
-                                    Airi.hairline,
-                                    Airi.hairline,
-                                    Airi.hairline.opacity(0)],
-                           startPoint: .leading, endPoint: .trailing)
+            Rectangle()
+                .fill(PrototypeShell.separator(increasedContrast: contrast == .increased))
                 .frame(height: 1)
-                .padding(.horizontal, Airi.space2)
+                .allowsHitTesting(false)
         }
     }
 }
 
-/// Sidebar row: 32pt target, 8pt continuous pill, accent wash instead of a
-/// saturated fill.
-///
-/// The selected state deliberately stays quiet — macOS System Settings uses a
-/// low-alpha accent tint plus accent text, not a glowing capsule. A shadow and
-/// a semibold title on top of that made the row shout.
+/// Prototype (runtime.js) icon per route — the same glyphs the HTML
+/// reference's sidebar draws, so native navigation reads identical to it.
+extension Route {
+    var prototypeIcon: PrototypeIconName {
+        switch self {
+        case .dashboard: .grid
+        case .clean: .brush
+        case .uninstall: .trash
+        case .orphans: .box
+        case .purge: .code
+        case .largeFiles: .file
+        case .slim: .scissors
+        case .hogs: .drive
+        case .optimize: .wand
+        case .startup: .power
+        case .status: .cpu
+        case .analyze: .chart
+        case .history: .clock
+        case .skillsMcp: .box
+        case .settings: .settings
+        }
+    }
+}
+
 private struct SidebarRowButton: View {
-    let item: Route
+    let icon: String
+    /// Prototype artwork override; SF Symbol when nil.
+    var prototypeIcon: PrototypeIconName? = nil
+    let title: String
     let isActive: Bool
+    /// Trailing hint shown in the tooltip (e.g. " · ⌘3"); routes derive it
+    /// in `rowView`, non-route rows (assistant) pass their own or none.
+    var shortcutHint: String = ""
     let action: () -> Void
 
     @State private var hovering = false
-    @State private var pressed = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var contrast
 
     private var fill: Color {
-        if isActive { return Airi.sidebarSelectionFill }
-        return hovering ? Airi.sidebarHoverFill : .clear
+        if isActive {
+            return contrast == .increased ? Color.accentColor.opacity(0.27) : PrototypeShell.selection
+        }
+        return hovering ? PrototypeShell.hover : .clear
     }
 
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: Airi.sidebarRowRadius, style: .continuous)
+        let shortcut = shortcutHint
+
         Button(action: action) {
-            HStack(spacing: 9) {
-                Image(systemName: item.icon)
-                    // One stroke weight for every glyph: SF Symbols inherit
-                    // weight from the font, so a single .medium 13pt font is
-                    // what keeps 14 different symbols looking like one set.
-                    .font(.system(size: 13, weight: .medium))
-                    .symbolRenderingMode(.monochrome)
-                    .foregroundStyle(isActive ? Airi.primary : Airi.neutral500)
-                    .frame(width: 18, height: 18)
-                    // The icon bounces whenever its row BECOMES active —
-                    // the selection change reads as an event, not a repaint.
-                    .symbolEffect(.bounce, value: isActive)
-                Text(item.title)
+            HStack(spacing: Airi.space2) {
+                Group {
+                    if let prototypeIcon {
+                        PrototypeIcon(name: prototypeIcon, size: 15)
+                            .foregroundStyle(isActive ? Color.accentColor : PrototypeShell.muted)
+                    } else {
+                        Image(systemName: icon)
+                            .font(.system(size: 13, weight: .medium))
+                            .symbolRenderingMode(.monochrome)
+                            .foregroundStyle(isActive ? Color.accentColor : PrototypeShell.muted)
+                    }
+                }
+                .frame(width: 18, height: 18)
+                .accessibilityHidden(true)
+                Text(title)
                     .font(isActive ? Airi.sidebarRowActiveFont : Airi.sidebarRowFont)
-                    .foregroundStyle(isActive ? Airi.primary : Airi.neutral800)
+                    .foregroundStyle(isActive || hovering || contrast == .increased
+                                     ? PrototypeShell.ink : PrototypeShell.muted)
                     .lineLimit(1)
-                Spacer(minLength: 0)
             }
             .padding(.horizontal, Airi.sidebarRowPadding)
-            .frame(maxWidth: .infinity, minHeight: Airi.sidebarRowHeight,
-                   alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: Airi.sidebarRowRadius, style: .continuous)
-                    .fill(fill)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: Airi.sidebarRowRadius,
-                                           style: .continuous))
-            .scaleEffect(pressed ? 0.985 : 1)
+            .frame(maxWidth: .infinity, minHeight: Airi.sidebarRowHeight, alignment: .leading)
+            .background(fill, in: shape)
+            .overlay {
+                shape.strokeBorder(isActive
+                                   ? Color.accentColor.opacity(contrast == .increased ? 0.65 : 0.22)
+                                   : .clear, lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
+            .contentShape(shape)
         }
         .buttonStyle(.plain)
-        // macOS 26 paints a blue keyboard-focus ring on the first focusable
-        // sidebar row at launch, so the *inactive* Dashboard row looked
-        // "selected" right next to the real active pill. Selection is already
-        // conveyed by the pill + ⌘1–9, so suppress the focus effect here.
-        .focusEffectDisabled()
+        .accessibilityAddTraits(isActive ? .isSelected : [])
+        .help(title + shortcut)
         .onHover { hovering = $0 }
-        .animation(Airi.hoverAnimation, value: hovering)
-        .animation(Airi.hoverAnimation, value: isActive)
-        .animation(Airi.hoverAnimation, value: pressed)
-        .simultaneousGesture(
-            DragGesture(minimumDistance: 0)
-                .onChanged { _ in pressed = true }
-                .onEnded { _ in pressed = false }
-        )
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: hovering)
     }
 }

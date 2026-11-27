@@ -26,6 +26,7 @@ final class ChatSessionStore {
     /// capped recent window, NOT the total (with 60+ rollouts the footer
     /// read as "delete doesn't work" because it never moved off the cap).
     private(set) var totalSessions = 0
+    @ObservationIgnored private var refreshGeneration = 0
     /// The live agent for the active conversation. Swapped on switch/new.
     private(set) var brain: BrainAgent
     private(set) var currentSessionID: String?
@@ -33,7 +34,17 @@ final class ChatSessionStore {
     /// 由本 store 重绑。
     private(set) var scheduler = BrainTaskScheduler()
 
-    init() {
+    init(isolatedForPreview: Bool = false) {
+        #if DEBUG
+        if isolatedForPreview {
+            brain = BrainAgent(model: ScriptedModel(scripted: []), settings: AISettings())
+            scheduler = BrainTaskScheduler()
+            wireAgent(brain)
+            scheduler.mainAgent = brain
+            return
+        }
+        #endif
+
         brain = ChatSessionStore.makeAgent()
         wireAgent(brain)
         scheduler.mainAgent = brain
@@ -58,7 +69,10 @@ final class ChatSessionStore {
 
     private static func makeAgent(resuming sessionID: String? = nil) -> BrainAgent {
         let agent = BrainAgent()
-        if let sessionID {
+        if let sessionID,
+           let session = BrainRollout.load(sessionID: sessionID),
+           session.meta.originator != BrainRollout.workCodingOriginator {
+            // Work must only be restored by its runtime, which reapplies scope.
             agent.resume(sessionID: sessionID)
         }
         return agent
@@ -94,6 +108,8 @@ final class ChatSessionStore {
     // MARK: - Session list
 
     func refresh() {
+        refreshGeneration += 1
+        let generation = refreshGeneration
         // Rollout enumeration reads every session file (some carry base64
         // images) — that walk used to run synchronously on the main thread
         // on every window open / send / delete.
@@ -109,6 +125,7 @@ final class ChatSessionStore {
                 )
             }
             await MainActor.run {
+                guard self.refreshGeneration == generation else { return }
                 self.totalSessions = total
                 self.sessions = infos
             }
@@ -135,12 +152,16 @@ final class ChatSessionStore {
 
     /// Switch to (resume) an existing rollout session.
     func resume(_ info: SessionInfo) {
+        // A stale/direct SessionInfo can bypass the filtered history list.
+        // Reject Work before cancelling or replacing the current Chat agent.
+        guard let session = BrainRollout.load(sessionID: info.id),
+              session.meta.originator != BrainRollout.workCodingOriginator else { return }
         scheduler.resumeTasksAcrossSessions()
         if brain.isRunning { brain.cancel() }
         brain = ChatSessionStore.makeAgent(resuming: info.id)
         wireAgent(brain)
         scheduler.mainAgent = brain
-        currentSessionID = info.id
+        currentSessionID = brain.sessionID
     }
 
     /// Delete a rollout from disk; if it is the active session start a new one.

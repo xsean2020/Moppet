@@ -1,5 +1,109 @@
 import SwiftUI
 
+/// Cleanup-page-only copy for rule-library strings and controls that have not
+/// yet been added to the app-wide catalog. Existing catalog translations win.
+private enum CleanViewCopy {
+    private static let chinese: [String: String] = [
+        "Choose scope": "选择范围", "Scan & review": "扫描与复查",
+        "Confirm clean": "确认清理", "Results": "处理结果",
+        "Scan scope": "扫描范围", "This scan checks": "本次扫描检查",
+        "No categories selected": "尚未选择扫描类别",
+        "Search items or paths": "搜索项目或路径", "All categories": "全部类别",
+        "Sort by size": "按体积排序", "Sort by name": "按名称排序",
+        "Largest first": "体积从大到小", "Name A to Z": "名称排序",
+        "Showing %lld of %lld items": "显示 %1$lld/%2$lld 项",
+        "Selected paths": "已选路径", "Selected size": "已选体积",
+        "Permanent removal": "永久删除", "Move to Trash": "移入废纸篓",
+        "Scanned categories · rules": "已扫描类别 · 规则",
+        "%lld categories · %lld rules": "%1$lld 个类别 · %2$lld 条规则",
+        "%lld selected · %@": "已选 %lld 项 · %@",
+        "Clean %lld · %@": "清理 %lld 项 · %@",
+        "No matching results": "没有匹配结果",
+        "Try another search or category, or clear the filters.": "请更换搜索词或类别，也可以清除筛选条件。",
+        "Clear search and filters": "清除搜索与筛选",
+        "%lld selected paths are hidden by the current filters.": "当前筛选条件隐藏了 %lld 个已选路径。",
+        "Scanned scope": "已扫描范围", "No locations selected": "未选择位置",
+        "Scanning %@…": "正在扫描 %@…", "Scanned %@ · %lld paths": "已扫描 %@ · %lld 个路径",
+        "%lld of %lld locations": "%1$lld/%2$lld 个位置",
+        "%lld paths · %@": "%lld 个路径 · %@",
+        "%lld processed · %lld failed": "已处理 %1$lld 项 · %2$lld 项失败",
+        "%lld of %lld paths": "%1$lld/%2$lld 个路径",
+        "%1$@ (%2$lld/%3$lld)": "%1$@（%2$lld/%3$lld）",
+        "%1$lld of %2$lld rules selected": "已选 %1$lld/%2$lld 条规则",
+        "%1$lld of %2$lld categories selected": "已选 %1$lld/%2$lld 个类别",
+        "Sort findings": "排序方式",
+        "Path name": "路径名称", "Select all %lld matching paths": "选择全部 %lld 个匹配路径",
+        "Keep all %lld matching paths": "全部保留 %lld 个匹配路径",
+        "No findings match these filters": "没有符合筛选条件的结果",
+        "Adjust the search or category. Existing selections stay unchanged.": "请调整搜索词或类别；当前选择保持不变。",
+        "Clear filters": "清除筛选", "Scope": "范围", "Scanned": "已扫描",
+        "Path": "路径", "Size": "体积", "Count": "数量",
+        "Permanently remove": "永久删除", "Move to Trash · %@": "移入废纸篓 · %@",
+        "Review all paths": "核对全部路径", "Search filters do not change your selection.": "搜索和筛选不会改变已选内容。",
+        "Moved to Trash · %@ recoverable": "已移入废纸篓 · %@ 可恢复",
+        "Permanently removed · %@ freed": "已永久删除 · 释放 %@",
+        "%lld items succeeded · %lld failed": "%1$lld 项成功 · %2$lld 项失败",
+        "No items were cleaned": "没有项目完成清理",
+        "Some items could not be cleaned": "部分项目未能清理",
+        "All selected paths were processed": "已处理全部已选路径",
+        "Retry means a fresh scan and a new confirmation.": "重试会重新扫描并再次显示确认清单。",
+        "Rescan remaining paths": "重新扫描剩余路径", "Return to scope": "返回范围选择",
+        "Actual space freed: %@": "实际释放空间：%@",
+        "One or more outcomes are incomplete.": "仍有部分项目未完成。",
+        "This item was selected, but no scanned paths currently match.": "已选中此类别，但当前扫描未发现匹配路径。",
+        "System & User": "系统与用户", "User Caches": "用户缓存",
+        "User Logs": "用户日志", "Developer": "开发",
+        "Xcode DerivedData": "Xcode 构建缓存", "iOS Device Support": "iOS 设备支持",
+        "Xcode Archives": "Xcode 归档", "Simulator Caches": "模拟器缓存",
+        "npm Cache": "npm 缓存", "pnpm Store": "pnpm 存储",
+        "Yarn Cache": "Yarn 缓存", "Gradle Cache": "Gradle 缓存",
+        "Cargo Registry Cache": "Cargo 注册缓存", "pip Cache": "pip 缓存",
+        "uv Cache": "uv 缓存", "Go Build Cache": "Go 构建缓存",
+        "Homebrew Cache": "Homebrew 缓存", "Browsers": "浏览器",
+        "Safari Cache": "Safari 缓存", "Chrome Cache": "Chrome 缓存",
+        "Edge Cache": "Edge 缓存", "Brave Cache": "Brave 缓存",
+        "Arc Cache": "Arc 缓存", "Installers": "安装包",
+        "DMG Images": "DMG 映像", "Packages": "安装包", "ISO Images": "ISO 映像",
+        "User caches, logs and the Trash": "用户缓存、日志与废纸篓",
+        "Build artifacts, toolchains and package caches": "构建产物、工具链与软件包缓存",
+        "Cache subtrees only — history, cookies and profiles stay": "仅扫描缓存目录——保留历史记录、Cookie 与个人资料",
+        "Leftover disk images & packages in Downloads": "下载目录中的遗留磁盘映像与安装包",
+        "Regenerable app caches in ~/Library/Caches": "~/Library/Caches 中可重新生成的应用缓存",
+        "Rotated logs in ~/Library/Logs": "~/Library/Logs 中轮换保存的日志",
+        "Everything currently in the Trash": "当前废纸篓中的所有内容",
+        "Build products & index — rebuilt on next build": "构建产物与索引——下次构建时重新生成",
+        "Symbol files for devices you no longer connect": "不再连接的设备所用符号文件",
+        "Archived builds (.xcarchive)": "归档构建（.xcarchive）",
+        "CoreSimulator caches (simulators themselves untouched)": "CoreSimulator 缓存（不触碰模拟器本身）",
+        "~/.npm download cache": "~/.npm 下载缓存",
+        "Content-addressable store (~/Library/pnpm/store)": "内容寻址存储（~/Library/pnpm/store）",
+        "Yarn package cache": "Yarn 软件包缓存",
+        "~/.gradle/caches artifacts & transforms": "~/.gradle/caches 中的产物与转换缓存",
+        "Downloaded .crate archives only": "仅已下载的 .crate 归档",
+        "Pip wheel cache": "Pip wheel 缓存", "Astral uv wheel cache": "Astral uv wheel 缓存",
+        "Compiled package cache (go clean -cache equivalent)": "已编译软件包缓存（相当于 go clean -cache）",
+        "Downloaded bottles & source tarballs": "已下载的二进制包与源码压缩包",
+        "com.apple.Safari caches (no history/cookies)": "com.apple.Safari 缓存（不含历史记录或 Cookie）",
+        "Google Chrome caches": "Google Chrome 缓存", "Microsoft Edge caches": "Microsoft Edge 缓存",
+        "Brave caches": "Brave 缓存", "Arc caches": "Arc 缓存",
+        "~/**/*.dmg (whole home, protected dirs skipped)": "~/**/*.dmg（扫描主目录并跳过受保护目录）",
+        "~/**/*.pkg (whole home, protected dirs skipped)": "~/**/*.pkg（扫描主目录并跳过受保护目录）",
+        "~/**/*.iso (whole home, protected dirs skipped)": "~/**/*.iso（扫描主目录并跳过受保护目录）",
+        "PERMANENTLY empties the Trash — anything you parked there \"just in case\" is unrecoverable.": "永久清空废纸篓——其中内容无法恢复。",
+        "Moved to Trash — recover it if you still ship these builds.": "移入废纸篓；如果仍需发布这些构建，请先恢复。",
+        "Projects will re-download dependencies on next install.": "项目下次安装时将重新下载依赖。",
+        "Deep-scans the whole home folder — the first scan may take a while.": "深度扫描整个主目录——首次扫描可能需要一些时间。"
+    ]
+
+    static func text(_ key: String) -> String {
+        let catalogValue = L(key)
+        guard catalogValue == key, L10n.locale.identifier.hasPrefix("zh") else {
+            return catalogValue
+        }
+        return chinese[key] ?? key
+    }
+}
+
 /// One-shot hand-off from the dashboard: "Scan for cleanable items" navigates
 /// to Clean and asks it to start the read-only scan immediately. A persisted
 /// flag survives the route swap (the view is rebuilt after navigation).
@@ -22,9 +126,20 @@ enum CleanLaunch {
 /// choose sections → scan (preview) → review findings → confirm → clean.
 struct CleanView: View {
     var onClose: (() -> Void)?
+    private let isDebugFixture: Bool
 
-    @State private var viewModel = CleanViewModel()
+    @State private var viewModel: CleanViewModel
     @State private var showConfirmation = false
+    @State private var showConfirmationReview = false
+    @State private var confirmationFindings: [Finding] = []
+    /// The frozen set handed to the executor. Filter/selection changes after
+    /// the confirmation dialog cannot widen what actually gets cleaned.
+    @State private var confirmedFindings: [Finding] = []
+    @State private var pendingCleanFindings: [Finding] = []
+    @State private var browserQuitFailed = false
+    @State private var reviewQuery = ""
+    @State private var reviewSectionFilter = "all"
+    @State private var reviewSort: ReviewSort = .size
     /// Review-tree cap: findings beyond the first 30 per item are hidden
     /// until expanded — but they stay SELECTED, so the cap must be visibly
     /// disclosed (see the "show N more" row), never silent.
@@ -32,15 +147,66 @@ struct CleanView: View {
     /// Per-item "findings visible" (the row disclosure). Kept separate from
     /// `expandedItems`, which lifts the 30-path cap once the row is open.
     @State private var openItems: Set<String> = []
-    /// Running browsers that hold the caches we're about to clean — quitting
-    /// them first is required for the clean to actually take effect.
     @State private var browsersToQuit: [BrowserProcesses.Browser] = []
     @State private var showBrowserPrompt = false
+
+    init(onClose: (() -> Void)? = nil) {
+        self.onClose = onClose
+        self.isDebugFixture = false
+        _viewModel = State(initialValue: CleanViewModel())
+    }
+
+    private init(debugFixture: Bool) {
+        self.onClose = nil
+        self.isDebugFixture = debugFixture
+        _viewModel = State(initialValue: Self.makeDebugFixtureViewModel())
+    }
+
+    #if DEBUG
+    /// Deterministic review-stage render fixture. It uses synthetic paths and
+    /// never consumes the dashboard's pending scan request or touches disk.
+    static func debugFixture() -> CleanView {
+        CleanView(debugFixture: true)
+    }
+    #endif
+
+    private static func makeDebugFixtureViewModel() -> CleanViewModel {
+        let model = CleanViewModel()
+        let section = CleanSection(
+            id: "debug-clean-review",
+            title: "System & User",
+            subtitle: "Synthetic review preview — no disk scan",
+            icon: "paintbrush",
+            items: [
+                CleanItem(id: "debug-clean-cache", name: "Example app cache",
+                          detail: "Synthetic fixture path · not a real file",
+                          pattern: "/Example/Cache/*", mode: .permanent),
+                CleanItem(id: "debug-clean-installer", name: "Example installer",
+                          detail: "Synthetic fixture path · not a real file",
+                          pattern: "/Example/Downloads/*", mode: .trash)
+            ])
+        let state = CleanViewModel.SectionState(section: section)
+        for (index, itemState) in state.items.enumerated() {
+            itemState.result = ItemScanResult(item: itemState.item, findings: [
+                Finding(id: "debug-clean-finding-\(index)",
+                        url: URL(fileURLWithPath: index == 0
+                            ? "/Example/Library/Caches/app/cache.bin"
+                            : "/Example/Downloads/installer.dmg"),
+                        bytes: index == 0 ? 1_250_000 : 8_400_000,
+                        fileCount: index == 0 ? 12 : 1,
+                        itemID: itemState.id)
+            ])
+        }
+        model.sections = [state]
+        model.phase = .review
+        return model
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             PageHeader(title: title, subtitle: subtitle, onBack: onClose)
             Divider().overlay(Airi.neutral200.opacity(0.5))
+            workflowStrip
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 // Phase swaps cross-fade instead of hard-cutting. Cheap:
@@ -49,33 +215,28 @@ struct CleanView: View {
         }
         .background(Airi.pageBackground.opacity(0.001))
         .confirmationDialog(
-            Text(String(format: L("Remove %lld items (%@)?"),
-                        viewModel.reviewCount, viewModel.reviewBytes.bytesFormatted)),
+            Text(String(format: CleanViewCopy.text("Remove %lld items (%@)?"),
+                        confirmationFindings.count,
+                        confirmationFindings.reduce(Int64(0)) { $0 + $1.bytes }.bytesFormatted)),
             isPresented: $showConfirmation,
             titleVisibility: .visible
         ) {
-            Button(L("Clean"), role: .destructive) {
-                // A running browser keeps rewriting / locking its cache, so a
-                // clean would be incomplete. Ask before quitting it.
-                let itemIDs = Set(viewModel.selectedFindings.map(\.itemID))
-                let running = BrowserProcesses.running(for: itemIDs)
-                if running.isEmpty {
-                    Task { await viewModel.clean() }
-                } else {
-                    browsersToQuit = running
-                    // Let the confirm dialog dismiss before the alert presents.
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-                        showBrowserPrompt = true
-                    }
-                }
+            Button(L("Review all paths")) {
+                showConfirmationReview = true
             }
+            .disabled(confirmationFindings.isEmpty)
+            Button(L("Clean"), role: .destructive) {
+                beginConfirmedClean(confirmationFindings)
+            }
+            .disabled(confirmationFindings.isEmpty)
             Button(L("Cancel"), role: .cancel) {}
         } message: {
-            // Scope summary: the dialog must state WHAT is being cleaned, or
-            // a section that was left selected by default reads as "it cleaned
-            // everything I never chose".
-            Text(selectionSummary + "\n" + trashNotice)
+            Text(selectionSummary(for: confirmationFindings) + "\n" + trashNotice(for: confirmationFindings))
         }
+        .sheet(isPresented: $showConfirmationReview) {
+            confirmationReviewSheet
+        }
+
         .alert(
             Text(String(format: L("Quit %@ first?"),
                         browsersToQuit.map(\.name).joined(separator: ", "))),
@@ -83,9 +244,10 @@ struct CleanView: View {
         ) {
             Button(L("Quit & Clean"), role: .destructive) {
                 let browsers = browsersToQuit
+                let frozen = confirmedFindings
                 Task {
                     await BrowserProcesses.quit(browsers)
-                    await viewModel.clean()
+                    await viewModel.clean(findings: frozen)
                 }
             }
             Button(L("Cancel"), role: .cancel) {}
@@ -100,13 +262,105 @@ struct CleanView: View {
             }
             // Dashboard CTA: start the same scan the page's Scan button runs,
             // but only when there is a selection to measure.
-            guard CleanLaunch.consumeScanRequest(),
+            guard !isDebugFixture,
+                  CleanLaunch.consumeScanRequest(),
                   !viewModel.selectedItems.isEmpty else { return }
             viewModel.startScan()
         }
         .onChange(of: viewModel.phase) { _, phase in
             if phase == .done { UXFeedback.success() }
         }
+    }
+
+    /// Resolve a finding's owning clean item — the deletion mode lives on
+    /// the item (rule), not on the finding.
+    private func cleanItem(for itemID: String) -> CleanItem? {
+        for section in viewModel.sections {
+            for state in section.items where state.id == itemID { return state.item }
+        }
+        return nil
+    }
+
+    /// Freeze the confirmed set, quit blocking browsers if any selected item
+    /// needs one closed, then run. `CleanViewModel.clean(findings:)` executes
+    /// exactly this snapshot — later UI state cannot widen the confirmed list.
+    private func beginConfirmedClean(_ findings: [Finding]) {
+        guard !findings.isEmpty else { return }
+        confirmedFindings = findings
+        let browsers = BrowserProcesses.running(for: Set(findings.map(\.itemID)))
+        if browsers.isEmpty {
+            Task { await viewModel.clean(findings: findings) }
+        } else {
+            browsersToQuit = browsers
+            showBrowserPrompt = true
+        }
+    }
+
+    /// Full-path review of the confirmed list before the destructive step.
+    /// Every path scrolls; nothing is summarized away.
+    private var confirmationReviewSheet: some View {
+        VStack(spacing: 0) {
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(L("Review all paths")).font(Airi.titleFont).foregroundStyle(Airi.neutral950)
+                    Text(selectionSummary(for: confirmationFindings))
+                        .font(Airi.captionFont)
+                        .foregroundStyle(Airi.neutral500)
+                }
+                Spacer(minLength: 0)
+                CircleIconButton(icon: "xmark") { showConfirmationReview = false }
+            }
+            .padding(Airi.space4)
+            Divider().overlay(Airi.neutral200.opacity(0.5))
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(confirmationFindings) { finding in
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: cleanItem(for: finding.itemID)?.mode == .trash
+                                    ? "trash" : "folder.badge.minus")
+                                .font(Airi.footnoteFont)
+                                .foregroundStyle(cleanItem(for: finding.itemID)?.mode == .trash
+                                        ? Airi.warning : Airi.neutral500)
+                                .frame(width: 16)
+                                .accessibilityHidden(true)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(finding.url.path)
+                                    .font(Airi.monoCaption2Font)
+                                    .foregroundStyle(Airi.neutral800)
+                                    .lineLimit(2)
+                                    .truncationMode(.middle)
+                                    .textSelection(.enabled)
+                                Text(finding.bytes.bytesFormatted)
+                                    .font(Airi.caption2Font)
+                                    .foregroundStyle(Airi.neutral500)
+                                    .monospacedDigit()
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.vertical, 6)
+                        Divider().overlay(Airi.hairline)
+                    }
+                }
+                .padding(.horizontal, Airi.space4)
+                .padding(.vertical, Airi.space2)
+            }
+            Divider().overlay(Airi.neutral200.opacity(0.5))
+            HStack(spacing: Airi.space2) {
+                Text(trashNotice(for: confirmationFindings))
+                    .font(Airi.captionFont)
+                    .foregroundStyle(Airi.neutral500)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                AiriButton(title: L("Cancel")) { showConfirmationReview = false }
+                AiriButton(title: L("Clean"), icon: "trash", variant: .destructive) {
+                    showConfirmationReview = false
+                    beginConfirmedClean(confirmationFindings)
+                }
+                .disabled(confirmationFindings.isEmpty)
+            }
+            .padding(Airi.space3)
+        }
+        .frame(width: 640, height: 520)
+        .background(Airi.pageBackground)
     }
 
     private var title: String {
@@ -128,29 +382,147 @@ struct CleanView: View {
         }
     }
 
-    /// Section names covered by the pending clean — the user-visible answer
-    /// to "what exactly will this remove?".
-    private var selectionSummary: String {
-        String(format: L("Cleaning scope: %@"), viewModel.reviewSections
-            .map(\.section.title).joined(separator: ", "))
+    private var workflowStrip: some View {
+        let step = workflowStep
+        return HStack(spacing: 8) {
+            ForEach(Array(workflowLabels.enumerated()), id: \.offset) { index, label in
+                HStack(spacing: 6) {
+                    Image(systemName: index < step ? "checkmark.circle.fill" : "\(index + 1).circle")
+                        .font(.system(size: 13, weight: .medium))
+                    Text(label)
+                        .font(Airi.caption2Font.weight(index == step ? .semibold : .regular))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(index == step ? Airi.primary : index < step ? Airi.successStrong : Airi.neutral500)
+                .accessibilityAddTraits(index == step ? .isSelected : [])
+                if index < workflowLabels.count - 1 {
+                    Rectangle().fill(Airi.neutral200).frame(height: 1).frame(maxWidth: 22)
+                }
+            }
+            Spacer(minLength: 0)
+            Text(workflowStatus)
+                .font(Airi.caption2Font)
+                .foregroundStyle(Airi.neutral500)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, Airi.space4)
+        .padding(.vertical, 9)
+        .background(Airi.neutral100.opacity(0.42))
+        .overlay(alignment: .bottom) { Rectangle().fill(Airi.hairline).frame(height: 1) }
     }
 
-    /// Ids whose findings are moved to the Trash rather than unlinked.
-    /// Computed once: the notice used to flatten the ENTIRE rule library
-    /// (every section × every item) for every finding on every body pass,
-    /// and short-circuiting `contains` is enough — the sentence only needs
-    /// to know whether ANY of the selected findings is a Trash-mode item.
-    private static let trashItemIDs: Set<String> = Set(
-        RuleLibrary.sections.flatMap(\.items).filter { $0.mode == .trash }.map(\.id))
+    private var workflowLabels: [String] {
+        [CleanViewCopy.text("Choose scope"), CleanViewCopy.text("Scan & review"),
+         CleanViewCopy.text("Confirm clean"), CleanViewCopy.text("Results")]
+    }
 
-    private var trashNotice: String {
-        let hasTrashItem = viewModel.selectedFindings.contains {
-            Self.trashItemIDs.contains($0.itemID)
+    private var workflowStep: Int {
+        switch viewModel.phase {
+        case .configure, .scanning: 0
+        case .review: 1
+        case .cleaning: 2
+        case .done: 3
         }
+    }
+
+    private var workflowStatus: String {
+        switch viewModel.phase {
+        case .configure:
+            String(format: CleanViewCopy.text("%lld categories · %lld rules"),
+                   viewModel.sections.filter { $0.items.contains(where: \.selected) }.count,
+                   viewModel.selectedItems.count)
+        case .scanning:
+            String(format: CleanViewCopy.text("%lld of %lld locations"),
+                   viewModel.completedItems, viewModel.totalItems)
+        case .review:
+            String(format: CleanViewCopy.text("%lld paths · %@"),
+                   viewModel.reviewCount, viewModel.reviewBytes.bytesFormatted)
+        case .cleaning:
+            String(format: CleanViewCopy.text("%lld of %lld paths"),
+                   viewModel.cleanProgressDone, viewModel.cleanProgressTotal)
+        case .done:
+            String(format: CleanViewCopy.text("%lld processed · %lld failed"),
+                   viewModel.outcomes.count, viewModel.failureCount)
+        }
+    }
+
+    /// Section names covered by the pending clean — the user-visible answer
+    /// to "what exactly will this remove?".
+    private enum ReviewSort: String {
+        case size
+        case name
+    }
+
+    private var selectedReviewSectionIDs: Set<String> {
+        let selectedItemIDs = Set(viewModel.selectedFindings.map(\.itemID))
+        return Set(viewModel.sections.compactMap { section in
+            section.items.contains(where: { selectedItemIDs.contains($0.id) }) ? section.id : nil
+        })
+    }
+
+    private var visibleReviewSections: [CleanViewModel.SectionState] {
+        viewModel.reviewSections
+            .filter { reviewSectionFilter == "all" || $0.id == reviewSectionFilter }
+            .filter { !visibleReviewItems(in: $0).isEmpty }
+    }
+
+    private func visibleReviewItems(in section: CleanViewModel.SectionState)
+        -> [(item: CleanViewModel.ItemState, findings: [Finding])] {
+        section.items.compactMap { itemState in
+            guard itemState.selected, itemState.findingCount > 0 else { return nil }
+            let query = reviewQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+            let allFindings = itemState.result?.findings ?? []
+            let itemMatches = query.isEmpty
+                || [itemState.item.name, itemState.item.detail, itemState.item.pattern]
+                    .contains { $0.localizedCaseInsensitiveContains(query) }
+            var findings = itemMatches || query.isEmpty
+                ? allFindings
+                : allFindings.filter {
+                    $0.lastPathComponent.localizedCaseInsensitiveContains(query)
+                        || $0.url.path.localizedCaseInsensitiveContains(query)
+                }
+            switch reviewSort {
+            case .size:
+                findings.sort { $0.bytes > $1.bytes }
+            case .name:
+                findings.sort { $0.url.path.localizedStandardCompare($1.url.path) == .orderedAscending }
+            }
+            return findings.isEmpty ? nil : (itemState, findings)
+        }
+    }
+
+    private var visibleReviewFindingIDs: Set<String> {
+        Set(visibleReviewSections.flatMap { visibleReviewItems(in: $0).flatMap(\.findings) }.map(\.id))
+    }
+
+    private var hiddenSelectedFindingCount: Int {
+        let visible = visibleReviewFindingIDs
+        return viewModel.selectedFindings.filter { !visible.contains($0.id) }.count
+    }
+
+    /// Dialog/sheet summary for a CONFIRMED list — the distinct item names
+    /// about to be acted on, not the whole rule library.
+    private func selectionSummary(for findings: [Finding]) -> String {
+        var seen: Set<String> = []
+        let names = findings.compactMap { finding -> String? in
+            guard let item = cleanItem(for: finding.itemID),
+                  seen.insert(item.name).inserted else { return nil }
+            return item.name
+        }
+        let scope = names.isEmpty
+            ? viewModel.reviewSections.map(\.section.title).joined(separator: ", ")
+            : names.joined(separator: ", ")
+        return String(format: L("Cleaning scope: %@"), scope)
+    }
+
+    private func trashNotice(for findings: [Finding]) -> String {
+        let hasTrashItem = findings.contains { cleanItem(for: $0.itemID)?.mode == .trash }
         return hasTrashItem
             ? L("Installers and archives go to the Trash (recoverable); caches and logs are removed permanently.")
             : L("Caches and logs are removed permanently. This cannot be undone.")
     }
+
+    private var trashNotice: String { trashNotice(for: viewModel.selectedFindings) }
 
     @ViewBuilder
     private var content: some View {
@@ -213,23 +585,48 @@ struct CleanView: View {
                              valueText: "\(Int((fraction * 100).rounded()))%",
                              valueFontSize: 10)
                     .frame(width: 40, height: 40)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(String(format: L("%1$lld of %2$lld rules selected"),
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(CleanViewCopy.text("Scan scope"))
+                        .font(Airi.caption2Font.weight(.medium))
+                        .foregroundStyle(Airi.neutral500)
+                    Text(String(format: CleanViewCopy.text("%lld of %lld rules selected"),
                                 pickedRules, totalRules))
                         .font(Airi.emphasisFont)
                         .foregroundStyle(Airi.neutral950)
                         .monospacedDigit()
-                    Text(String(format: L("%1$lld of %2$lld categories selected"),
+                    Text(String(format: CleanViewCopy.text("%lld of %lld categories selected"),
                                 pickedSections, viewModel.sections.count))
                         .font(Airi.captionFont)
                         .foregroundStyle(Airi.neutral500)
                         .monospacedDigit()
                 }
                 Spacer(minLength: Airi.space2)
-                // Global select-all / clear-all — the section tri-state only
-                // acted on one section, so "scan everything" needed N taps.
-                bulkChip(L("Select all"), tint: Airi.primary) { viewModel.selectAll() }
-                bulkChip(L("Deselect all"), tint: Airi.neutral500) { viewModel.deselectAll() }
+                VStack(alignment: .trailing, spacing: 5) {
+                    bulkChip(L("Select all"), tint: Airi.primary) { viewModel.selectAll() }
+                    bulkChip(L("Deselect all"), tint: Airi.neutral500) { viewModel.deselectAll() }
+                }
+            }
+            if pickedRules > 0 {
+                Divider().overlay(Airi.hairline)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(CleanViewCopy.text("This scan checks"))
+                        .font(Airi.caption2Font.weight(.medium))
+                        .foregroundStyle(Airi.neutral500)
+                    ForEach(viewModel.sections.filter { $0.items.contains(where: \.selected) }) { section in
+                        let selected = section.items.filter(\.selected)
+                        Text("\(CleanViewCopy.text(section.section.title)) · " +
+                             selected.map { CleanViewCopy.text($0.item.name) }.joined(separator: ", "))
+                            .font(Airi.caption2Font)
+                            .foregroundStyle(Airi.neutral700)
+                            .lineLimit(2)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+            } else {
+                Divider().overlay(Airi.hairline)
+                Label(CleanViewCopy.text("No categories selected"), systemImage: "minus.circle")
+                    .font(Airi.captionFont)
+                    .foregroundStyle(Airi.neutral500)
             }
         }
     }
@@ -286,14 +683,14 @@ struct CleanView: View {
                                     .fill(Airi.primary.opacity(0.12))
                             )
                         VStack(alignment: .leading, spacing: 1) {
-                            Text(section.section.title)
+                            Text(CleanViewCopy.text(section.section.title))
                                 .font(Airi.cardTitleFont)
                                 .foregroundStyle(Airi.neutral950)
                                 .lineLimit(1)
-                            Text(section.section.subtitle)
+                            Text(CleanViewCopy.text(section.section.subtitle))
                                 .font(Airi.captionFont)
                                 .foregroundStyle(Airi.neutral500)
-                                .lineLimit(1)
+                                .lineLimit(2)
                                 .truncationMode(.tail)
                         }
                         Spacer(minLength: Airi.space2)
@@ -368,14 +765,14 @@ struct CleanView: View {
             .controlSize(.small)
             .labelsHidden()
             VStack(alignment: .leading, spacing: 1) {
-                Text(itemState.item.name)
+                Text(CleanViewCopy.text(itemState.item.name))
                     .font(Airi.captionFont)
                     .foregroundStyle(Airi.neutral900)
                     .lineLimit(1)
-                Text(itemState.item.detail)
+                Text(CleanViewCopy.text(itemState.item.detail))
                     .font(Airi.caption2Font)
                     .foregroundStyle(Airi.neutral500)
-                    .lineLimit(1)
+                    .lineLimit(2)
                     .truncationMode(.tail)
             }
             Spacer(minLength: Airi.space2)
@@ -396,47 +793,60 @@ struct CleanView: View {
 
     // MARK: Configure — action bar
 
-    /// Scope chips on the left (what Scan covers), one primary action on the
-    /// right. The bulk actions moved up into the summary card so this bar
-    /// holds exactly one decision.
     private var configureBar: some View {
-        HStack(spacing: Airi.space2) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(viewModel.sections.filter { $0.items.contains(where: \.selected) }) { section in
-                        HStack(spacing: 4) {
-                            Image(systemName: section.section.icon)
-                                .font(.system(size: 9, weight: .medium))
-                            Text(String(format: L("%1$@ (%2$lld/%3$lld)"),
-                                        section.section.title,
-                                        section.items.filter(\.selected).count,
-                                        section.items.count))
-                                .font(Airi.caption2Font)
-                                .lineLimit(1)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: Airi.space2) {
+                Image(systemName: "scope")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(Airi.neutral500)
+                Text(String(format: CleanViewCopy.text("%lld categories · %lld rules"),
+                            viewModel.sections.filter { $0.items.contains(where: \.selected) }.count,
+                            viewModel.selectedItems.count))
+                    .font(Airi.captionFont)
+                    .foregroundStyle(Airi.neutral700)
+                    .monospacedDigit()
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+                AiriButton(title: scanButtonTitle, icon: "magnifyingglass") {
+                    viewModel.startScan()
+                }
+                .disabled(viewModel.selectedItems.isEmpty)
+            }
+            if viewModel.selectedItems.isEmpty {
+                Text(CleanViewCopy.text("No categories selected"))
+                    .font(Airi.caption2Font)
+                    .foregroundStyle(Airi.neutral500)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(viewModel.sections.filter { $0.items.contains(where: \.selected) }) { section in
+                            HStack(spacing: 4) {
+                                Image(systemName: section.section.icon)
+                                    .font(.system(size: 9, weight: .medium))
+                                Text(String(format: CleanViewCopy.text("%1$@ (%2$lld/%3$lld)"),
+                                            CleanViewCopy.text(section.section.title),
+                                            section.items.filter(\.selected).count,
+                                            section.items.count))
+                                    .font(Airi.caption2Font)
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(Airi.neutral700)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Capsule().fill(Airi.neutral100.opacity(0.8)))
+                            .overlay(Capsule().strokeBorder(Airi.neutral200.opacity(0.7), lineWidth: 1))
                         }
-                        .foregroundStyle(Airi.neutral700)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(Capsule().fill(Airi.neutral100.opacity(0.8)))
-                        .overlay(Capsule().strokeBorder(Airi.neutral200.opacity(0.7), lineWidth: 1))
                     }
                 }
-                .padding(.vertical, 1)
+                .accessibilityLabel(CleanViewCopy.text("This scan checks"))
             }
-            Spacer(minLength: Airi.space2)
-            AiriButton(title: scanButtonTitle, icon: "magnifyingglass") {
-                viewModel.startScan()
-            }
-            .disabled(viewModel.selectedItems.isEmpty)
         }
         .padding(.horizontal, Airi.space4)
-        .padding(.vertical, 12)
+        .padding(.vertical, 10)
         .background(.ultraThinMaterial)
-        .overlay(alignment: .top) { Divider().overlay(Airi.neutral200.opacity(0.5)) }
+        .overlay(alignment: .top) { Rectangle().fill(Airi.hairline).frame(height: 1) }
     }
 
-    /// Count in the action label: "Scan 12 rules" tells the user the scope of
-    /// the click without reading the chips first.
     private var scanButtonTitle: String {
         let count = viewModel.selectedItems.count
         return count == 0 ? L("Scan") : String(format: L("Scan %lld rules"), count)
@@ -575,37 +985,174 @@ struct CleanView: View {
         VStack(spacing: 0) {
             ScrollView {
                 VStack(spacing: Airi.space3) {
-                    if viewModel.reviewSections.isEmpty {
-                        EmptyStateCard(icon: "sparkles",
-                                       title: L("Nothing to clean"),
-                                       hint: L("The scan found no reclaimable space in the selected sections."),
-                                       actionTitle: L("Adjust selection")) { viewModel.reset() }
-                            .padding(.top, Airi.space4)
+                    totalBanner
+                    reviewToolbar
+                    if !reviewQuery.isEmpty || reviewSectionFilter != "all" {
+                        reviewFilterStatus
+                    }
+                    if visibleReviewSections.isEmpty {
+                        EmptyStateCard(
+                            icon: "line.3.horizontal.decrease.circle",
+                            title: CleanViewCopy.text("No findings match these filters"),
+                            hint: CleanViewCopy.text("Adjust the search or category. Existing selections stay unchanged."),
+                            actionTitle: CleanViewCopy.text("Clear filters")) {
+                                clearReviewFilters()
+                            }
                     } else {
-                        totalBanner
-                        ForEach(viewModel.reviewSections) { section in
-                            reviewSection(section)
+                        ForEach(visibleReviewSections) { section in
+                            reviewSection(section, items: visibleReviewItems(in: section))
                         }
                     }
                 }
                 .padding(Airi.space4)
-                .frame(maxWidth: 720)
+                .frame(maxWidth: 840)
                 .frame(maxWidth: .infinity)
             }
-            bottomBar {
-                AiriButton(title: L("Rescan"), icon: "arrow.clockwise", variant: .secondary) {
-                    expandedItems = []
-                    openItems = []
-                    viewModel.startScan()
+            reviewBottomBar
+        }
+    }
+
+    private var reviewToolbar: some View {
+        SettingsCard(padding: 12) {
+            HStack(spacing: Airi.space2) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(Airi.neutral500)
+                TextField(CleanViewCopy.text("Search names or paths"), text: $reviewQuery)
+                    .textFieldStyle(.plain)
+                    .font(Airi.bodyFont)
+                    .accessibilityLabel(CleanViewCopy.text("Search names or paths"))
+                if !reviewQuery.isEmpty {
+                    Button {
+                        reviewQuery = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(Airi.neutral500)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(L("Clear"))
                 }
-                AiriButton(title: String(format: L("Clean %@"), viewModel.reviewBytes.bytesFormatted),
-                           icon: "trash",
-                           variant: .destructive) {
-                    showConfirmation = true
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(Airi.neutral100.opacity(0.72), in: RoundedRectangle(cornerRadius: 8))
+            HStack(spacing: Airi.space2) {
+                Picker(CleanViewCopy.text("All categories"), selection: $reviewSectionFilter) {
+                    Text(CleanViewCopy.text("All categories")).tag("all")
+                    ForEach(viewModel.reviewSections.filter { selectedReviewSectionIDs.contains($0.id) }) { section in
+                        Text(CleanViewCopy.text(section.section.title)).tag(section.id)
+                    }
                 }
-                .disabled(viewModel.reviewCount == 0)
+                .labelsHidden()
+                .frame(maxWidth: 220)
+                .accessibilityLabel(CleanViewCopy.text("All categories"))
+
+                Picker(CleanViewCopy.text("Sort findings"), selection: $reviewSort) {
+                    Text(CleanViewCopy.text("Largest first")).tag(ReviewSort.size)
+                    Text(CleanViewCopy.text("Path name")).tag(ReviewSort.name)
+                }
+                .labelsHidden()
+                .frame(maxWidth: 170)
+                .accessibilityLabel(CleanViewCopy.text("Sort findings"))
+                Spacer(minLength: 0)
+                Button {
+                    setVisibleFindingsSelected(true)
+                } label: {
+                    Label(L("Select all"), systemImage: "checkmark.circle")
+                }
+                .buttonStyle(.borderless)
+                .disabled(visibleReviewFindingIDs.isEmpty)
+                Button {
+                    setVisibleFindingsSelected(false)
+                } label: {
+                    Label(L("Deselect all"), systemImage: "circle")
+                }
+                .buttonStyle(.borderless)
+                .disabled(visibleReviewFindingIDs.isEmpty)
+            }
+            .font(Airi.caption2Font)
+        }
+    }
+
+    private var reviewFilterStatus: some View {
+        HStack(spacing: Airi.space2) {
+            Image(systemName: "info.circle")
+            Text(String(format: CleanViewCopy.text("Showing %lld of %lld items"),
+                        visibleReviewFindingIDs.count, viewModel.reviewCount))
+                .monospacedDigit()
+            Spacer(minLength: 0)
+            Text(CleanViewCopy.text("Search filters do not change your selection."))
+                .lineLimit(1)
+        }
+        .font(Airi.caption2Font)
+        .foregroundStyle(Airi.neutral500)
+        .padding(.horizontal, 4)
+    }
+
+    private func clearReviewFilters() {
+        reviewQuery = ""
+        reviewSectionFilter = "all"
+    }
+
+    private func setVisibleFindingsSelected(_ selected: Bool) {
+        for section in visibleReviewSections {
+            for (itemState, findings) in visibleReviewItems(in: section) {
+                let visibleIDs = Set(findings.map(\.id))
+                if selected {
+                    itemState.excludedFindings.subtract(visibleIDs)
+                } else {
+                    itemState.excludedFindings.formUnion(visibleIDs)
+                }
             }
         }
+    }
+
+    private var reviewBottomBar: some View {
+        let findings = viewModel.selectedFindings
+        let permanent = findings.filter { cleanItem(for: $0.itemID)?.mode == .permanent }
+        let trash = findings.filter { cleanItem(for: $0.itemID)?.mode == .trash }
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: Airi.space3) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(String(format: CleanViewCopy.text("%lld selected · %@"),
+                                findings.count, findings.reduce(Int64(0)) { $0 + $1.bytes }.bytesFormatted))
+                        .font(Airi.emphasisFont)
+                        .foregroundStyle(Airi.neutral950)
+                        .monospacedDigit()
+                    HStack(spacing: 10) {
+                        if !permanent.isEmpty {
+                            Text(String(format: CleanViewCopy.text("Permanently remove · %@"),
+                                        permanent.reduce(Int64(0)) { $0 + $1.bytes }.bytesFormatted))
+                                .foregroundStyle(Airi.danger)
+                        }
+                        if !trash.isEmpty {
+                            Text(String(format: CleanViewCopy.text("Move to Trash · %@"),
+                                        trash.reduce(Int64(0)) { $0 + $1.bytes }.bytesFormatted))
+                                .foregroundStyle(Airi.neutral700)
+                        }
+                    }
+                    .font(Airi.caption2Font)
+                }
+                Spacer(minLength: Airi.space2)
+                AiriButton(title: String(format: CleanViewCopy.text("Clean %lld · %@"),
+                                         findings.count,
+                                         findings.reduce(Int64(0)) { $0 + $1.bytes }.bytesFormatted),
+                           icon: "trash", variant: .destructive) {
+                    confirmationFindings = findings
+                    showConfirmation = true
+                }
+                .disabled(findings.isEmpty)
+            }
+            if hiddenSelectedFindingCount > 0 {
+                Label(String(format: CleanViewCopy.text("%lld selected paths are hidden by the current filters."),
+                             hiddenSelectedFindingCount), systemImage: "line.3.horizontal.decrease.circle")
+                    .font(Airi.caption2Font)
+                    .foregroundStyle(Airi.neutral500)
+                    .accessibilityElement(children: .combine)
+            }
+        }
+        .padding(.horizontal, Airi.space4)
+        .padding(.vertical, 10)
+        .background(.ultraThinMaterial)
+        .overlay(alignment: .top) { Rectangle().fill(Airi.hairline).frame(height: 1) }
     }
 
     private var totalBanner: some View {
@@ -629,10 +1176,12 @@ struct CleanView: View {
     }
 
     /// Review tree: OutlineGroup over item → findings, with per-finding
-    /// checkboxes (unchecking keeps that path).
-    private func reviewSection(_ section: CleanViewModel.SectionState) -> some View {
-        let activePaths = section.items.filter(\.selected)
-            .reduce(0) { $0 + $1.activeFindings.count }
+    /// checkboxes (unchecking keeps that path). `items` is the FILTERED pair
+    /// list — the search/category filters change what the card lists without
+    /// ever touching the underlying selection.
+    private func reviewSection(_ section: CleanViewModel.SectionState,
+                               items: [(item: CleanViewModel.ItemState, findings: [Finding])]) -> some View {
+        let activePaths = items.reduce(0) { $0 + $1.findings.count }
         return SettingsCard {
             HStack(spacing: Airi.space3) {
                 Image(systemName: section.section.icon)
@@ -641,11 +1190,9 @@ struct CleanView: View {
                     .foregroundStyle(Airi.primary)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(section.section.title).font(Airi.cardTitleFont).foregroundStyle(Airi.neutral950)
-                    // Counts must read off the selected items' active
-                    // findings — `section.selected` is an allSatisfy, so a
-                    // partially-selected section would otherwise label its
-                    // listed paths "0 paths" (looks broken, invites
-                    // toggle-mashing to "fix" it).
+                    // Counts must read off the listed findings — a partially-
+                    // selected section would otherwise label its listed paths
+                    // "0 paths" (looks broken, invites toggle-mashing).
                     Text(String(format: L("%@ across %lld paths"),
                                 section.scannedBytes.bytesFormatted, activePaths))
                         .font(Airi.captionFont).foregroundStyle(Airi.neutral500)
@@ -657,8 +1204,8 @@ struct CleanView: View {
                 // restarting the flow — a mis-tap silently shrank the clean.
             }
 
-            ForEach(section.items.filter { $0.selected && $0.findingCount > 0 }) { itemState in
-                itemTree(itemState)
+            ForEach(items, id: \.item.id) { pair in
+                itemTree(pair.item, findingsOverride: pair.findings)
             }
         }
     }
@@ -667,8 +1214,9 @@ struct CleanView: View {
     /// the findings; a full-width "Show all N paths" lifts the 30-path cap.
     /// Replaces the old OutlineGroup, where the parent could stay collapsed
     /// while a tiny 10pt "Show all" did nothing visible and was hard to hit.
-    private func itemTree(_ itemState: CleanViewModel.ItemState) -> some View {
-        let findings = itemState.result?.findings ?? []
+    private func itemTree(_ itemState: CleanViewModel.ItemState,
+                          findingsOverride: [Finding]? = nil) -> some View {
+        let findings = findingsOverride ?? (itemState.result?.findings ?? [])
         let total = findings.count
         let cap = Self.findingCap
         let isOpen = openItems.contains(itemState.id)

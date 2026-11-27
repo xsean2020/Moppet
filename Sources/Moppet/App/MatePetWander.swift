@@ -1,5 +1,5 @@
 import AppKit
-import MatePet
+import Pet
 
 /// Mate-Engine-style desktop locomotion. The avatar animation lives in the
 /// MatePet module; moving the NSPanel is a host concern, so this controller

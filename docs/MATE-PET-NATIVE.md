@@ -74,14 +74,14 @@ private lazy var engine: any MatePetRendering = {
 ## §3 模块结构
 
 ```
-Sources/MatePet/
-  MatePetRendering.swift          ← 双后端协议
-  MatePetEngine.swift             ← WebView 后端（macOS 14 回退）
-  MatePetNativeEngine.swift       ← RealityKit 后端（macOS 15+）
-  MatePetNativeSceneView.swift    ← RealityView 承载 + 加载 spinner
-  MatePetSceneView.swift          ← 按 engine 类型选择宿主
-  MatePetInteractionView.swift    ← AppKit 指针/拖拽/点击（后端无关）
-  MatePetState.swift              ← 状态/动作/事件/偏好
+Sources/Moppet/Pet/
+  PetRendering.swift          ← 双后端协议
+  PetEngine.swift             ← WebView 后端（macOS 14 回退）
+  PetNativeEngine.swift       ← RealityKit 后端（macOS 15+）
+  PetNativeSceneView.swift    ← RealityView 承载 + 加载 spinner
+  PetSceneView.swift          ← 按 engine 类型选择宿主
+  PetInteractionView.swift    ← AppKit 指针/拖拽/点击（后端无关）
+  PetState.swift              ← 状态/动作/事件/偏好
   Resources/Zome.vrm              ← 同一份 Mate-Engine 模型
 ```
 
@@ -91,7 +91,7 @@ Sources/MatePet/
 .package(url: "https://github.com/tattn/VRMKit.git", from: "0.11.0")
 ```
 
-`MatePet` target 依赖 `VRMKit` + `VRMRealityKit`；`VRMRealityKit` 自带 `VRMKit_VRMRealityKit.bundle`（MToon metallibs），打包时必须一起复制。
+`Pet` target 依赖 `VRMKit` + `VRMRealityKit`；`VRMRealityKit` 自带 `VRMKit_VRMRealityKit.bundle`（MToon metallibs），打包时必须一起复制。
 
 ---
 
@@ -139,7 +139,7 @@ renderRoot.addChild(entity)
 | 输入 | Mate-Engine 的 `Zome.prefab` + Humanoid `.anim` |
 | 采样 | Animator + `AnimationClipPlayable`，60fps，`PlayableGraph.Evaluate(0)` |
 | 导出 | `UniVRM10.VrmAnimationExporter` → `VRMC_vrm_animation` GLB |
-| 输出 | `Sources/MatePet/Resources/Animations/*.vrma` |
+| 输出 | `Sources/Moppet/Pet/Resources/Animations/*.vrma` |
 | 修过的坑 | 末帧 `clip.length` 与 `i/fps` 浮点四舍五入到同一时间，导致 VRMKit 拒绝 `input times must be strictly increasing`；脚本只添加严格递增的时间 |
 
 烘焙命令（需要 Unity 2022.3，且先移出缺少第三方包的脚本目录）：
@@ -362,7 +362,7 @@ done
 
 | bundle | 内容 |
 | --- | --- |
-| `Moppet_MatePet.bundle` | `Resources/Zome.vrm`、`mate-pet.html`、vendor |
+| `Moppet_Pet.bundle` | `Resources/Zome.vrm`、`mate-pet.html`、vendor |
 | `Moppet_Moppet.bundle` | 贴纸、brand |
 | `VRMKit_VRMRealityKit.bundle` | MToon metallibs 等 |
 

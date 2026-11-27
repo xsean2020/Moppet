@@ -26,5 +26,5 @@ It is included because the user's Mate-Engine reference copy contains it and
 the pet is currently a local/private build. **Do not redistribute a public
 binary that contains this model without replacing it with a VRM whose license
 allows redistribution.** The renderer is model-agnostic: drop any VRM 0.x/1.0
-file at `Sources/MatePet/Resources/` and update the `./Zome.vrm` path in
+file at `Sources/Moppet/Pet/Resources/` and update the `./Zome.vrm` path in
 `mate-pet.html`.

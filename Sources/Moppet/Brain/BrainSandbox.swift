@@ -161,6 +161,11 @@ enum BrainSandbox {
         let errPipe = Pipe()
         proc.standardOutput = outPipe
         proc.standardError = errPipe
+        // Install before launch: even an immediately exiting child must wake
+        // the waiter exactly once, before or after it starts waiting.
+        let terminated = DispatchGroup()
+        terminated.enter()
+        proc.terminationHandler = { _ in terminated.leave() }
 
         do {
             try proc.run()
@@ -182,13 +187,25 @@ enum BrainSandbox {
         }
         let timedOut = TerminationCause()
         let cancelledByUser = TerminationCause()
+        let terminateDirectChild: @Sendable () -> Void = {
+            guard proc.isRunning else { return }
+            let pid = proc.processIdentifier
+            proc.terminate()
+            // Bound TERM-ignoring direct children. This intentionally makes
+            // no process-tree guarantee; inherited output gets its own grace.
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 3) {
+                guard proc.isRunning else { return }
+                kill(pid, SIGKILL)
+            }
+        }
         let timer = DispatchWorkItem {
             if proc.isRunning {
                 timedOut.set()
-                proc.terminate()
+                terminateDirectChild()
             }
         }
         DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: timer)
+        defer { timer.cancel() }
 
         // Drain pipes concurrently: reading only AFTER termination deadlocks
         // on any command whose output exceeds the ~64KB pipe buffer (the
@@ -213,17 +230,17 @@ enum BrainSandbox {
             group.addTask { (false, await drainPipe(errPipe.fileHandleForReading)) }
             await withTaskCancellationHandler {
                 await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                    proc.terminationHandler = { _ in
-                        timer.cancel()
+                    terminated.notify(queue: .global(qos: .utility)) {
                         continuation.resume()
                     }
                 }
+                timer.cancel()
             } onCancel: {
                 // Turn cancellation must not leave the child running (it keeps
                 // writing files / the network after the user pressed Stop).
                 cancelledByUser.set()
                 timer.cancel()
-                if proc.isRunning { proc.terminate() }
+                terminateDirectChild()
             }
             // The direct child is dead. Normal commands reach EOF right here
             // (every write end closed) and pay nothing; only a grandchild

@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 /// Resumable exec sessions — Swift port of codex `unified_exec`
 /// (`exec_command` + `write_stdin`): start a command, yield after a grace
@@ -7,8 +8,8 @@ import Foundation
 /// stdout and stderr are interleaved into one buffer, and `chars` written
 /// via write_stdin go to the process stdin verbatim (send "\n" for Enter).
 ///
-/// Mutable state is confined behind a single lock; the process output
-/// handlers only append under it.
+/// Process/output state is lock-guarded. Stdin has its own serialization
+/// lock so a backpressured write cannot delay termination.
 final class BrainExecSession: @unchecked Sendable {
 
     struct Snapshot: Equatable {
@@ -24,7 +25,13 @@ final class BrainExecSession: @unchecked Sendable {
     let command: String
     private let process: Process
     private let stdinHandle: FileHandle
+    private let stdinWriteLock = NSLock()
     private let lock = NSLock()
+    private var stdinClosing = false
+    private let outputEOFGroup = DispatchGroup()
+    private var outputEOF = false
+    private var terminationStatus: Int32?
+    private var terminationWaiters: [CheckedContinuation<Int32, Never>] = []
     private var pendingOutput = ""
     private var totalBytes = 0
     /// Soft cap on retained-but-unread output — a chatty process must not
@@ -48,19 +55,88 @@ final class BrainExecSession: @unchecked Sendable {
         process.standardOutput = outPipe
         process.standardError = outPipe   // merged stream (no PTY)
         stdinHandle = stdinPipe.fileHandleForWriting
+        outputEOFGroup.enter()
         outPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let chunk = handle.availableData
             guard !chunk.isEmpty else {
                 handle.readabilityHandler = nil
+                self?.markOutputEOF()
                 return
             }
             self?.append(chunk)
         }
+        // Install before run: Process may exit immediately. If the handler runs
+        // before the first waiter arrives, the locked terminal status below
+        // still makes the async wait return without a lost wakeup.
+        process.terminationHandler = { [weak self] process in
+            self?.markTerminated(process.terminationStatus)
+        }
         do {
             try process.run()
         } catch {
+            process.terminationHandler = nil
+            markOutputEOF()
             return nil
         }
+    }
+
+    /// Waits for direct-process termination without observing Swift task
+    /// cancellation, then waits briefly for buffered output to reach EOF.
+    /// The EOF grace is only an output-capture bound: a descendant may inherit
+    /// the pipe, so EOF is not evidence that the process tree has terminated.
+    func waitForTerminationAndOutput() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Int32, Never>) in
+            lock.lock()
+            if let terminationStatus {
+                lock.unlock()
+                continuation.resume(returning: terminationStatus)
+                return
+            }
+            if !process.isRunning {
+                let status = process.terminationStatus
+                terminationStatus = status
+                let waiters = terminationWaiters
+                terminationWaiters.removeAll()
+                lock.unlock()
+                continuation.resume(returning: status)
+                waiters.forEach { $0.resume(returning: status) }
+                return
+            }
+            terminationWaiters.append(continuation)
+            lock.unlock()
+        }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            DispatchQueue.global(qos: .utility).async { [outputEOFGroup] in
+                _ = outputEOFGroup.wait(timeout: .now() + 0.5)
+                continuation.resume()
+            }
+        }
+    }
+
+    private func markTerminated(_ status: Int32) {
+        lock.lock()
+        guard terminationStatus == nil else {
+            lock.unlock()
+            return
+        }
+        terminationStatus = status
+        stdinClosing = true
+        let waiters = terminationWaiters
+        terminationWaiters.removeAll()
+        lock.unlock()
+        closeStdin()
+        waiters.forEach { $0.resume(returning: status) }
+    }
+
+    private func markOutputEOF() {
+        lock.lock()
+        guard !outputEOF else {
+            lock.unlock()
+            return
+        }
+        outputEOF = true
+        lock.unlock()
+        outputEOFGroup.leave()
     }
 
     private func append(_ chunk: Data) {
@@ -129,24 +205,55 @@ final class BrainExecSession: @unchecked Sendable {
     /// Writes `chars` to the process stdin (empty = poll only).
     func write(_ chars: String) {
         guard !chars.isEmpty else { return }
-        lock.lock()
-        let targetRunning = process.isRunning
-        defer { lock.unlock() }
-        // Writing to a dead child's stdin is a no-op (the process consumed
-        // what it needed); the global SIGPIPE ignore covers any race where
-        // it exits between the check and the write.
-        guard targetRunning else { return }
-        try? stdinHandle.write(contentsOf: Data(chars.utf8))
+        stdinWriteLock.lock()
+        defer { stdinWriteLock.unlock() }
+        guard lock.withLock({ !stdinClosing && process.isRunning }) else { return }
+        let fd = stdinHandle.fileDescriptor
+        let flags = fcntl(fd, F_GETFL)
+        guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) != -1 else { return }
+        // Serialize writers without holding the lifecycle lock. Nonblocking
+        // writes plus bounded polling also let closure interrupt a full pipe
+        // even if another process inherited the child's read end.
+        Data(chars.utf8).withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+            guard let base = bytes.baseAddress else { return }
+            var offset = 0
+            while offset < bytes.count {
+                guard lock.withLock({ !stdinClosing && process.isRunning }) else { return }
+                var descriptor = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                let ready = poll(&descriptor, 1, 100)
+                if ready == 0 { continue }
+                if ready < 0 {
+                    if errno == EINTR { continue }
+                    return
+                }
+                guard descriptor.revents & Int16(POLLERR | POLLHUP | POLLNVAL) == 0 else { return }
+                let count = Darwin.write(fd, base.advanced(by: offset), min(16 * 1024, bytes.count - offset))
+                if count > 0 {
+                    offset += count
+                } else if count < 0, errno == EAGAIN || errno == EINTR {
+                    continue
+                } else {
+                    return   // Includes the dead-child race; SIGPIPE is ignored by the app.
+                }
+            }
+        }
+    }
+
+    private func closeStdin() {
+        stdinWriteLock.withLock { try? stdinHandle.close() }
     }
 
     func terminate() {
-        lock.lock()
-        let running = process.isRunning
-        let pid = process.processIdentifier
-        lock.unlock()
+        let (running, pid) = lock.withLock {
+            stdinClosing = true
+            return (process.isRunning, process.processIdentifier)
+        }
+        // Never wait for a writer here. It observes stdinClosing within one
+        // poll round; closing under its own lock prevents descriptor reuse.
+        DispatchQueue.global(qos: .utility).async { self.closeStdin() }
         guard running else { return }
         process.terminate()
-        // SIGTERM-ignoring children must not outlive the session limit.
+        // SIGTERM-ignoring direct children must not outlive the session limit.
         DispatchQueue.global().asyncAfter(deadline: .now() + 3) { [weak self] in
             guard let self, self.process.isRunning else { return }
             kill(pid, SIGKILL)
@@ -170,6 +277,9 @@ final class BrainExecSessionRegistry: @unchecked Sendable {
 
     private let lock = NSLock()
     private var sessions: [String: BrainExecSession] = [:]
+    private var shutdownStarted = false
+    private var inFlightStarts = 0
+    private var startWaiters: [CheckedContinuation<Void, Never>] = []
     /// Hard lifetime cap per session, mirroring codex
     /// background_terminal_max_timeout (default 300s).
     static let maxLifetime: TimeInterval = 300
@@ -178,20 +288,73 @@ final class BrainExecSessionRegistry: @unchecked Sendable {
     func start(command: String, cwd: String, mode: BrainSandboxMode,
                workspaceRoot: String, networkAccess: Bool,
                writableRoots: [String]) -> BrainExecSession? {
+        lock.lock()
+        guard !shutdownStarted else {
+            lock.unlock()
+            return nil
+        }
+        inFlightStarts += 1
+        lock.unlock()
+
         let id = UUID().uuidString.prefix(8).lowercased().description
-        guard let session = BrainExecSession(
+        let session = BrainExecSession(
             id: id, command: command, cwd: cwd, mode: mode,
             workspaceRoot: workspaceRoot, networkAccess: networkAccess,
-            writableRoots: writableRoots) else { return nil }
+            writableRoots: writableRoots)
+
         lock.lock()
-        sessions[id] = session
+        if let session { sessions[id] = session }
+        inFlightStarts -= 1
+        let waiters = inFlightStarts == 0 ? startWaiters : []
+        if inFlightStarts == 0 { startWaiters.removeAll() }
+        let shouldStop = session != nil && shutdownStarted
         lock.unlock()
+        waiters.forEach { $0.resume() }
+
+        guard let session else { return nil }
+        if shouldStop { session.terminate() }
         // Lifetime cap: reap quietly when the budget runs out.
         Task.detached { [weak session] in
             try? await Task.sleep(nanoseconds: UInt64(Self.maxLifetime * 1_000_000_000))
             session?.terminate()
         }
         return session
+    }
+
+    /// Prevents any new starts while preserving legacy synchronous stop
+    /// behavior for non-Work callers. Starts reserved before this gate closes
+    /// still register, are terminated if necessary, and remain drainable.
+    func beginShutdown() {
+        lock.lock()
+        shutdownStarted = true
+        let targets = Array(sessions.values)
+        lock.unlock()
+        targets.forEach { $0.terminate() }
+    }
+
+    /// Seals this registry, terminates every registered direct child, and waits
+    /// for all starts reserved before the seal before draining the final set.
+    /// A launch whose Process.run completes after the seal is registered, killed
+    /// and included in this wait. This does not signal descendants as a tree.
+    func stopExecSessionsAndWait() async {
+        beginShutdown()
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            lock.lock()
+            if inFlightStarts == 0 {
+                lock.unlock()
+                continuation.resume()
+            } else {
+                startWaiters.append(continuation)
+                lock.unlock()
+            }
+        }
+        let targets = lock.withLock { Array(sessions.values) }
+        targets.forEach { $0.terminate() }
+        await withTaskGroup(of: Void.self) { group in
+            for session in targets {
+                group.addTask { await session.waitForTerminationAndOutput() }
+            }
+        }
     }
 
     func session(id: String) -> BrainExecSession? {

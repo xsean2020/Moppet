@@ -1,6 +1,24 @@
 import SwiftUI
 import AppKit
 
+/// AnalyzeView-only copy so its new controls stay bilingual without changing
+/// the shared localization catalog or other screens.
+private func analyzeText(_ english: String, chinese: String) -> String {
+    switch L10n.current {
+    case .english: return english
+    case .chinese: return chinese
+    case .system:
+        return Locale.preferredLanguages.first?.hasPrefix("zh") == true ? chinese : english
+    }
+}
+
+private enum AnalyzeNodeSelection: Equatable {
+    case none
+    case selected
+    case contains(Int)
+    case included
+}
+
 /// Disk usage explorer — `mo analyze` as the two-pane reference layout:
 /// LEFT a per-level list (select circle · icon · name · item count · size ·
 /// open chevron), RIGHT a bubble map where each bubble's area matches its
@@ -78,6 +96,12 @@ struct AnalyzeView: View {
     @State private var confirmingTrash = false
     /// Task handle so a running scan can be cancelled from the UI.
     @State private var scanTask: Task<Void, Never>?
+    /// Ignore late phase-two results after a cancel or a newer rescan.
+    @State private var scanGeneration = UUID()
+    @State private var scanPaused = false
+    @State private var drillTasks: [String: Task<Void, Never>] = [:]
+    /// Instance-local probe mode: synthetic state must never start I/O or deletion.
+    private var isFixture = false
     /// (completed, total) entries measured — drives the progress bar.
     @State private var progress: (done: Int, total: Int)? = nil
     /// Progress of the running delete batch — drives the center overlay ring.
@@ -89,21 +113,138 @@ struct AnalyzeView: View {
     /// Drill-down path; empty = the home root. The visible layer is the
     /// last node's loaded children (or the root list).
     @State private var path: [FileNode] = []
+    @State private var searchText = ""
+    @State private var entryFilter: EntryFilter = .all
+    @State private var sortOrder: EntrySortOrder = .largestFirst
+    /// A non-nil report is presented after a confirmed delete attempt. Failed
+    /// and safety-blocked paths remain selected so the UI never implies they
+    /// were removed.
+    @State private var deletionReport: String?
+
+    private enum EntryFilter: String, CaseIterable, Identifiable, Hashable {
+        case all, folders, files
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .all: analyzeText("All items", chinese: "全部项目")
+            case .folders: analyzeText("Folders", chinese: "文件夹")
+            case .files: analyzeText("Files", chinese: "文件")
+            }
+        }
+    }
+
+    private enum EntrySortOrder: String, CaseIterable, Identifiable, Hashable {
+        case largestFirst, smallestFirst, nameAscending, nameDescending
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .largestFirst: analyzeText("Largest first", chinese: "大小：从大到小")
+            case .smallestFirst: analyzeText("Smallest first", chinese: "大小：从小到大")
+            case .nameAscending: analyzeText("Name A–Z", chinese: "名称：A–Z")
+            case .nameDescending: analyzeText("Name Z–A", chinese: "名称：Z–A")
+            }
+        }
+    }
 
     /// Loading state for the layer the user is drilling INTO (before the
     /// node is pushed onto the path). Without this the UI showed no feedback
     /// during a slow load — the user clicked a big folder and nothing happened.
     @State private var pendingDrillDown: FileNode?
 
-    var currentChildren: [FileNode] { path.last?.children ?? rootChildren }
-    var currentLayerLoading: Bool { path.last?.loadingChildren ?? false }
+    private var currentChildren: [FileNode] { path.last?.children ?? rootChildren }
+    private var currentLayerLoading: Bool { path.last?.loadingChildren ?? false }
+
+    /// Search, kind filtering and ordering are a presentation of the current
+    /// layer only; the underlying scan tree and selections remain untouched.
+    var visibleChildren: [FileNode] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let filtered = currentChildren.filter { node in
+            let matchesKind: Bool
+            switch entryFilter {
+            case .all: matchesKind = true
+            case .folders: matchesKind = node.isDirectory
+            case .files: matchesKind = !node.isDirectory
+            }
+            guard matchesKind else { return false }
+            guard !query.isEmpty else { return true }
+            return node.label.localizedStandardContains(query)
+                || node.url.path.localizedStandardContains(query)
+        }
+        return filtered.sorted { lhs, rhs in
+            switch sortOrder {
+            case .largestFirst:
+                if lhs.bytes != rhs.bytes { return lhs.bytes > rhs.bytes }
+            case .smallestFirst:
+                if lhs.bytes != rhs.bytes { return lhs.bytes < rhs.bytes }
+            case .nameAscending:
+                let order = lhs.label.localizedStandardCompare(rhs.label)
+                if order != .orderedSame { return order == .orderedAscending }
+            case .nameDescending:
+                let order = lhs.label.localizedStandardCompare(rhs.label)
+                if order != .orderedSame { return order == .orderedDescending }
+            }
+            return lhs.url.path.localizedStandardCompare(rhs.url.path) == .orderedAscending
+        }
+    }
+
+    /// Parent + child can both be ticked while exploring. Their displayed
+    /// total counts the selected disk space once, matching the deletion summary.
+    var selectedBytes: Int64 {
+        let nodes = Array(selected.values)
+        return nodes.filter { node in
+            !nodes.contains { other in
+                other !== node && node.url.path.hasPrefix(other.url.path + "/")
+            }
+        }.reduce(0) { $0 + $1.bytes }
+    }
 
     /// Ticked nodes, sorted by path so the audit record the deletion writes
     /// is stable across runs (dictionary order is not).
     var selectedNodes: [FileNode] {
         selected.values.sorted { $0.url.path < $1.url.path }
     }
-    var selectedBytes: Int64 { selected.values.reduce(0) { $0 + $1.bytes } }
+
+    private func selectionState(for node: FileNode) -> AnalyzeNodeSelection {
+        if selected[node.id] != nil { return .selected }
+        let descendantCount = selected.values.reduce(into: 0) { count, chosen in
+            if chosen.url.path.hasPrefix(node.url.path + "/") { count += 1 }
+        }
+        if descendantCount > 0 { return .contains(descendantCount) }
+        if selected.values.contains(where: { node.url.path.hasPrefix($0.url.path + "/") }) {
+            return .included
+        }
+        return .none
+    }
+
+    private var allVisibleChildrenSelected: Bool {
+        !visibleChildren.isEmpty && visibleChildren.allSatisfy { selected[$0.id] != nil }
+    }
+
+    private var selectedIDs: Set<String> { Set(selected.keys) }
+    private var visibleSelectionStates: [String: AnalyzeNodeSelection] {
+        Dictionary(uniqueKeysWithValues: currentChildren.map { ($0.id, selectionState(for: $0)) })
+    }
+
+    private func toggleSelection(for node: FileNode) {
+        if selected[node.id] != nil {
+            selected[node.id] = nil
+        } else {
+            selected[node.id] = node
+        }
+    }
+
+    private func toggleVisibleSelection() {
+        if allVisibleChildrenSelected {
+            for node in visibleChildren { selected[node.id] = nil }
+        } else {
+            for node in visibleChildren { selected[node.id] = node }
+        }
+    }
+
+    private func clearResultFilters() {
+        searchText = ""
+        entryFilter = .all
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -127,7 +268,11 @@ struct AnalyzeView: View {
             }
         }
         .animation(Airi.controlAnimation, value: deleteProgress == nil)
-        .task { startScan() }
+        .disabled(isFixture)
+        .task {
+            guard !isFixture else { return }
+            startScan()
+        }
     }
 
     /// Debug hook (`--probe-analyze`): a synthetic in-flight batch so the
@@ -135,11 +280,75 @@ struct AnalyzeView: View {
     nonisolated(unsafe) static var debugSeed: (done: Int, total: Int)? =
         CommandLine.arguments.contains("--probe-analyze") ? (7, 12) : nil
 
+    init(onClose: (() -> Void)? = nil) {
+        self.onClose = onClose
+        self.isFixture = false
+    }
+
+    #if DEBUG
+    /// Render the real Analyze page with synthetic nodes. The fixture uses the
+    /// same body, filters, rows, bubble chart, and footer, but never scans,
+    /// deletes, or touches the size cache.
+    static func debugFixture(scenario: String = "results") -> some View {
+        AnalyzeView(fixtureScenario: scenario)
+    }
+
+    private init(fixtureScenario: String) {
+        let root = Self.makeFixtureRoot()
+        self.onClose = nil
+        self.isFixture = true
+        _rootChildren = State(initialValue: [root])
+        _path = State(initialValue: [root])
+        _selected = State(initialValue: fixtureScenario == "results"
+            ? [root.children[1].id: root.children[1]] : [root.children[0].id: root.children[0]])
+        _scanning = State(initialValue: false)
+        _scanPaused = State(initialValue: false)
+        _progress = State(initialValue: nil)
+        _deleteProgress = State(initialValue: fixtureScenario == "deleting"
+            ? BatchProgress(title: L("Deleting…"), done: 7, total: 12) : nil)
+    }
+
+    private static func makeFixtureRoot() -> FileNode {
+        let rootURL = URL(fileURLWithPath: "/Preview/Library/Caches", isDirectory: true)
+        let entries: [(String, Int64, Bool, Int)] = [
+            ("com.example.Renderer", 18_600_000_000, true, 842),
+            ("Browser Cache", 7_400_000_000, true, 1204),
+            ("Model Downloads", 4_200_000_000, true, 31),
+            ("com.example.Editor", 2_800_000_000, true, 216),
+            ("TextureCache.data", 1_450_000_000, false, 1),
+            ("Logs", 820_000_000, true, 94),
+            ("thumbnail.db", 312_000_000, false, 1),
+            ("WebKit", 126_000_000, true, 28),
+        ]
+        let root = FileNode(url: rootURL, bytes: entries.reduce(0) { $0 + $1.1 },
+                            isDirectory: true, fileCount: entries.reduce(0) { $0 + $1.3 },
+                            displayName: "~/Library/Caches")
+        root.loaded = true
+        root.children = entries.map { name, bytes, isDirectory, fileCount in
+            let node = FileNode(url: rootURL.appendingPathComponent(name, isDirectory: isDirectory),
+                                bytes: bytes, isDirectory: isDirectory, fileCount: fileCount)
+            node.loaded = isDirectory
+            if name == "com.example.Renderer" {
+                node.children = [
+                    FileNode(url: node.url.appendingPathComponent("Shaders", isDirectory: true),
+                             bytes: 11_200_000_000, isDirectory: true, fileCount: 510),
+                    FileNode(url: node.url.appendingPathComponent("PipelineCache.bin"),
+                             bytes: 7_400_000_000, isDirectory: false, fileCount: 1),
+                ]
+            }
+            return node
+        }
+        return root
+    }
+    #endif
+
     // MARK: - Explorer (breadcrumb + list + bubble map)
 
     private var explorerPane: some View {
         VStack(spacing: 0) {
             breadcrumbBar
+            Divider().overlay(Airi.neutral200.opacity(0.5))
+            resultToolbar
             Divider().overlay(Airi.neutral200.opacity(0.5))
             HStack(spacing: 0) {
                 entryList
@@ -158,9 +367,9 @@ struct AnalyzeView: View {
                             }
                         }
                     } else {
-                        BubbleChart(nodes: currentChildren) { node in
-                            drillDown(node)
-                        }
+                        BubbleChart(nodes: visibleChildren, selectionStates: visibleSelectionStates,
+                                    onOpen: { drillDown($0) },
+                                    onToggleSelection: { toggleSelection(for: $0) })
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -170,21 +379,26 @@ struct AnalyzeView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    /// Root chip + `Library › Caches` — the chip jumps back to the top
-    /// source layer; any segment click jumps back to it.
+    /// Breadcrumb from the scan roots through the actual selected source path.
+    private func breadcrumbLabel(for node: FileNode, at index: Int) -> String {
+        index == 0 ? (node.displayName ?? node.url.lastPathComponent) : node.url.lastPathComponent
+    }
+
     private var breadcrumbBar: some View {
         HStack(spacing: 6) {
             CircleIconButton(icon: "chevron.left") { goUp() }
                 .disabled(path.isEmpty)
                 .opacity(path.isEmpty ? 0.35 : 1)
+                .help(analyzeText("Go to parent", chinese: "返回上一级"))
             Button {
                 withAnimation(Airi.controlAnimation) { path = [] }
             } label: {
-                Label(L("Analyze"), systemImage: "scope")
+                Label(analyzeText("Scan locations", chinese: "扫描位置"), systemImage: "scope")
                     .font(Airi.footnoteFont.weight(.medium))
                     .foregroundStyle(path.isEmpty ? Airi.primary : Airi.neutral700)
             }
             .buttonStyle(.plain)
+            .help(analyzeText("Return to the source list", chinese: "返回扫描位置列表"))
             ForEach(Array(path.enumerated()), id: \.element.id) { index, node in
                 Image(systemName: "chevron.right")
                     .font(.system(size: 8, weight: .semibold))
@@ -192,15 +406,16 @@ struct AnalyzeView: View {
                 Button {
                     withAnimation(Airi.controlAnimation) { path = Array(path[...index]) }
                 } label: {
-                    Text(node.url.lastPathComponent)
+                    Text(breadcrumbLabel(for: node, at: index))
                         .font(Airi.footnoteFont.weight(.medium))
                         .foregroundStyle(index == path.count - 1 ? Airi.primary : Airi.neutral700)
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
                 .buttonStyle(.plain)
+                .help(node.url.path)
             }
-            Spacer()
+            Spacer(minLength: 8)
             Text(String(format: L("%@ total"), currentChildren.reduce(0) { $0 + $1.bytes }.bytesFormatted))
                 .font(Airi.captionFont)
                 .foregroundStyle(Airi.neutral500)
@@ -210,20 +425,102 @@ struct AnalyzeView: View {
         .padding(.vertical, 8)
     }
 
+    private var resultToolbar: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(Airi.neutral500)
+                TextField(analyzeText("Search name or path", chinese: "搜索名称或路径"), text: $searchText)
+                    .textFieldStyle(.plain)
+                    .accessibilityLabel(analyzeText("Search name or path", chinese: "搜索名称或路径"))
+                if !searchText.isEmpty {
+                    Button { searchText = "" } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(Airi.neutral500)
+                    }
+                    .buttonStyle(.plain)
+                    .help(analyzeText("Clear search", chinese: "清除搜索"))
+                }
+            }
+            .padding(.horizontal, 9)
+            .frame(minHeight: 30)
+            .background(Airi.neutral50)
+            .clipShape(RoundedRectangle(cornerRadius: Airi.radiusControl))
+            .overlay(RoundedRectangle(cornerRadius: Airi.radiusControl)
+                .stroke(Airi.neutral200, lineWidth: 1))
+
+            Picker(analyzeText("Item type", chinese: "项目类型"), selection: $entryFilter) {
+                ForEach(EntryFilter.allCases) { filter in
+                    Text(filter.title).tag(filter)
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.menu)
+            .frame(minWidth: 105)
+            .help(analyzeText("Filter this layer by item type", chinese: "按项目类型筛选当前层"))
+
+            Picker(analyzeText("Sort results", chinese: "排序结果"), selection: $sortOrder) {
+                ForEach(EntrySortOrder.allCases) { order in
+                    Text(order.title).tag(order)
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.menu)
+            .frame(minWidth: 145)
+            .help(analyzeText("Sort visible results", chinese: "排列当前可见结果"))
+
+            Button(action: toggleVisibleSelection) {
+                Label(allVisibleChildrenSelected
+                      ? analyzeText("Deselect visible", chinese: "取消选中可见项")
+                      : analyzeText("Select visible", chinese: "选中可见项"),
+                      systemImage: allVisibleChildrenSelected ? "checkmark.circle.fill" : "circle")
+                    .font(Airi.captionFont.weight(.medium))
+            }
+            .buttonStyle(.plain)
+            .disabled(visibleChildren.isEmpty || deleteProgress != nil)
+            .help(analyzeText("Selection applies only to the visible results; other layers stay selected.",
+                              chinese: "仅选择当前可见结果；其他层的选择会保留。"))
+
+            Text(String(format: analyzeText("%lld of %lld", chinese: "%lld / %lld"),
+                        visibleChildren.count, currentChildren.count))
+                .font(Airi.captionFont)
+                .foregroundStyle(Airi.neutral500)
+                .monospacedDigit()
+                .fixedSize()
+        }
+        .padding(.horizontal, Airi.space2)
+        .padding(.vertical, 7)
+    }
+
     private var entryList: some View {
         ScrollView {
             LazyVStack(spacing: 4) {
-                ForEach(currentChildren) { node in
-                    EntryRow(node: node,
-                             isSelected: selected[node.id] != nil,
-                             onToggle: {
-                                 if selected[node.id] != nil {
-                                     selected[node.id] = nil
-                                 } else {
-                                     selected[node.id] = node
-                                 }
-                             },
-                             onOpen: { drillDown(node) })
+                if visibleChildren.isEmpty {
+                    VStack(spacing: 8) {
+                        Image(systemName: currentChildren.isEmpty ? "folder" : "magnifyingglass")
+                            .font(.system(size: 22, weight: .light))
+                            .foregroundStyle(Airi.neutral400)
+                        Text(currentChildren.isEmpty
+                             ? analyzeText("No items in this location", chinese: "此位置没有项目")
+                             : analyzeText("No items match these filters", chinese: "没有符合条件的项目"))
+                            .font(Airi.captionFont)
+                            .foregroundStyle(Airi.neutral500)
+                        if !currentChildren.isEmpty && (!searchText.isEmpty || entryFilter != .all) {
+                            Button(analyzeText("Clear filters", chinese: "清除筛选"), action: clearResultFilters)
+                                .font(Airi.captionFont)
+                                .buttonStyle(.plain)
+                                .foregroundStyle(Airi.primary)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 140)
+                } else {
+                    ForEach(visibleChildren) { node in
+                        EntryRow(node: node,
+                                 selection: selectionState(for: node),
+                                 measurementPaused: scanPaused,
+                                 onToggle: { toggleSelection(for: node) },
+                                 onOpen: { drillDown(node) })
+                    }
                 }
             }
             .padding(Airi.space2)
@@ -267,18 +564,11 @@ struct AnalyzeView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+    private var scanActive: Bool { scanTask != nil || scanning }
+
     private var bottomBar: some View {
         HStack(spacing: Airi.space2) {
-            if scanning {
-                HStack(spacing: 6) {
-                    ProgressView().controlSize(.small)
-                    Text(L("Scanning…")).font(Airi.captionFont).foregroundStyle(Airi.neutral500)
-                }
-            }
-            // Two-phase scan heartbeat: phase 1 landed the tree (scanning is
-            // already false), phase 2 still streams sizes in — show the
-            // count instead of looking finished.
-            if !scanning, let progress, progress.done < progress.total {
+            if let progress, progress.done < progress.total {
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.small)
                     Text(String(format: L("Measuring %lld / %lld…"), progress.done, progress.total))
@@ -287,8 +577,14 @@ struct AnalyzeView: View {
                         .monospacedDigit()
                         .animation(.spring(response: 0.4, dampingFraction: 0.9), value: progress.done)
                 }
+            } else if scanning {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text(L("Scanning…")).font(Airi.captionFont).foregroundStyle(Airi.neutral500)
+                }
             }
-            Text("\(selected.count) selected · \(selectedBytes.bytesFormatted)")
+            Text(String(format: analyzeText("%lld selected · %@", chinese: "已选 %lld 项 · %@"),
+                        selected.count, selectedBytes.bytesFormatted))
                 .font(Airi.captionFont)
                 .foregroundStyle(Airi.neutral500)
                 .monospacedDigit()
@@ -298,8 +594,13 @@ struct AnalyzeView: View {
                 AiriButton(title: String(format: L("Delete %lld"), selected.count), icon: "trash.fill",
                            variant: .destructive) { confirmingTrash = true }
             }
-            AiriButton(title: scanning ? L("Scanning…") : L("Rescan"), icon: "arrow.clockwise",
-                       variant: .secondary, disabled: scanning || deleteProgress != nil) {
+            if scanActive && progress != nil {
+                AiriButton(title: L("Cancel"), icon: "xmark", variant: .secondary) {
+                    cancelScan()
+                }
+            }
+            AiriButton(title: scanActive ? L("Scanning…") : L("Rescan"), icon: "arrow.clockwise",
+                       variant: .secondary, disabled: scanActive || deleteProgress != nil) {
                 startScan()
             }
         }
@@ -315,6 +616,12 @@ struct AnalyzeView: View {
             Button(L("Cancel"), role: .cancel) {}
         } message: {
             Text(L("Items are deleted permanently. This cannot be undone."))
+        }
+        .alert(analyzeText("Deletion results", chinese: "删除结果"),
+               isPresented: Binding(get: { deletionReport != nil }, set: { if !$0 { deletionReport = nil } })) {
+            Button(L("Done"), role: .cancel) { deletionReport = nil }
+        } message: {
+            Text(deletionReport ?? "")
         }
     }
 
@@ -431,6 +738,8 @@ struct AnalyzeView: View {
 
     private func startScan() {
         guard scanTask == nil else { return }
+        let generation = UUID()
+        scanGeneration = generation
         progress = nil
         let sources = Self.scanSources
         scanning = true
@@ -458,7 +767,14 @@ struct AnalyzeView: View {
             }.value
             // A cancel during the listing must not land stale state over the
             // current tree — or over a newer Rescan's results.
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, scanGeneration == generation else {
+                if scanGeneration == generation {
+                    scanTask = nil
+                    scanning = false
+                    progress = nil
+                }
+                return
+            }
             let nodes = listed.map {
                 FileNode(url: $0.url, bytes: $0.bytes, isDirectory: $0.isDirectory,
                          fileCount: $0.fileCount,
@@ -479,6 +795,7 @@ struct AnalyzeView: View {
             // the continuation.
             let pending = nodes.filter { $0.sizePending }
             guard !pending.isEmpty else {
+                scanTask = nil
                 celebrateScan(nodes)
                 return
             }
@@ -512,14 +829,22 @@ struct AnalyzeView: View {
                 // Rows re-sort at most ~7×/s while sizes stream in.
                 await drainSizeStream(stream, nodesByPath: nodesByPath,
                                       onEntry: { progress?.done += 1 }) {
+                    guard scanGeneration == generation, !Task.isCancelled else { return }
                     rootChildren.sort { $0.bytes > $1.bytes }
                 }
             }
-            // Clear state only for a healthy finish: a cancelled task
-            // reaching this point must not nil out a newer Rescan's handle
-            // (that would make its Cancel button a no-op) or its progress.
-            guard !Task.isCancelled else { return }
+            // A cancelled old scan must neither clear a newer task handle nor
+            // leave stale progress visible; only its own generation may settle.
+            guard !Task.isCancelled, scanGeneration == generation else {
+                if scanGeneration == generation {
+                    scanTask = nil
+                    scanning = false
+                    progress = nil
+                }
+                return
+            }
             scanTask = nil
+            scanning = false
             progress = nil
             // Zero-byte entries never stream an update — settle the flags.
             rootChildren.forEach { $0.sizePending = false }
@@ -565,6 +890,10 @@ struct AnalyzeView: View {
             }
         }
         guard !deletable.isEmpty else {
+            let message = String(format: analyzeText(
+                "Nothing was deleted. %lld selected path(s) were blocked by the safety checks; your selection is still intact.",
+                chinese: "没有删除任何内容。%lld 个所选路径被安全检查拦截；选择已保留。"), blocked.count)
+            deletionReport = message
             PetBus.shared.say(L("Those paths are protected — nothing was deleted."), state: .sad)
             return
         }
@@ -782,11 +1111,14 @@ final class FileNode: Identifiable, Equatable {
 
 private struct EntryRow: View {
     let node: FileNode
-    let isSelected: Bool
+    let selection: AnalyzeNodeSelection
+    let measurementPaused: Bool
     var onToggle: () -> Void
     var onOpen: () -> Void
 
     @State private var hovering = false
+
+    private var isSelected: Bool { selection == .selected }
 
     /// `NSWorkspace.icon(forFile:)` stats the path and builds a fresh image
     /// on EVERY call — and row bodies re-evaluate on every streaming size
@@ -866,7 +1198,11 @@ private struct EntryRow: View {
 
 private struct BubbleChart: View {
     let nodes: [FileNode]
+    /// Same source as the list checkboxes — the map and the list must agree.
+    var selectionStates: [String: AnalyzeNodeSelection] = [:]
     var onOpen: (FileNode) -> Void
+    /// Files toggle selection from the bubble; directories drill down.
+    var onToggleSelection: ((FileNode) -> Void)? = nil
 
     struct Bubble: Identifiable {
         let id: String
@@ -927,9 +1263,10 @@ private struct BubbleChart: View {
                     y: (geo.size.height - bbox.h * scale) / 2)
                 ZStack {
                     ForEach(bubbles) { bubble in
-                        BubbleView(bubble: bubble, scale: scale) {
-                            onOpen(bubble.node)
-                        }
+                        BubbleView(bubble: bubble, scale: scale,
+                                   selection: selectionStates[bubble.node.id],
+                                   onOpen: { onOpen(bubble.node) },
+                                   onToggleSelection: { onToggleSelection?(bubble.node) })
                         .position(
                             x: offset.x + (bubble.x - bbox.minX) * scale,
                             y: offset.y + (bubble.y - bbox.minY) * scale)
@@ -945,9 +1282,19 @@ private struct BubbleChart: View {
     private struct BubbleView: View {
         let bubble: Bubble
         let scale: Double
+        var selection: AnalyzeNodeSelection? = nil
         var onOpen: () -> Void
+        var onToggleSelection: () -> Void = {}
 
         @State private var hovering = false
+
+        /// Selected nodes carry a solid white ring — same vocabulary as the
+        /// list's filled check circle, so the two panes read as one state.
+        private var isSelected: Bool { selection == .selected }
+        private var carriesSelection: Bool {
+            if case .contains = selection { return true }
+            return false
+        }
 
         var body: some View {
             let d = max(8, bubble.r * 2 * scale)
@@ -981,7 +1328,11 @@ private struct BubbleChart: View {
                                             Airi.primary600.opacity(hovering ? 0.95 : 0.8)],
                                    startPoint: .topLeading, endPoint: .bottomTrailing)
                 )
-                .overlay(Circle().strokeBorder(.white.opacity(0.15), lineWidth: 1))
+                .overlay(Circle().strokeBorder(
+                    isSelected ? Color.white.opacity(0.95)
+                        : carriesSelection ? Color.white.opacity(0.55)
+                        : Color.white.opacity(0.15),
+                    lineWidth: isSelected ? 2.5 : carriesSelection ? 1.5 : 1))
                 .shadow(color: Airi.primary.opacity(hovering ? 0.3 : 0.12),
                         radius: hovering ? 10 : 5, y: 3)
             )
@@ -990,7 +1341,7 @@ private struct BubbleChart: View {
             .onHover { hovering = $0 }
             .animation(Airi.controlAnimation, value: hovering)
             .onTapGesture {
-                if bubble.node.isDirectory { onOpen() }
+                if bubble.node.isDirectory { onOpen() } else { onToggleSelection() }
             }
             .help("\(bubble.node.url.lastPathComponent) · \(bubble.node.bytes.bytesFormatted)\(bubble.node.isDirectory ? " — \(L("Click to enter"))" : "")")
         }

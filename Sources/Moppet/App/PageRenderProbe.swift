@@ -44,8 +44,11 @@ struct ProbeSwitch: View {
     }
 }
 
-/// `--probe-render <page> <png> [light|dark] [expanded]`: renders a page into
-/// a PNG offscreen. Pages: `clean`, `optimize`, `status`, `spacehogs`, `startup`, `settings`.
+/// `--probe-render <page> <png> [light|dark] [expanded] [h=N] [w=N]`: renders a
+/// page into a PNG offscreen. Existing home/cleanup/status probes are kept;
+/// DEBUG builds also support `chat` (`assistant`) and `analyze` fixtures.
+/// `expanded` selects a conversation or an in-flight delete respectively;
+/// `chat-conversation` and `analyze-deleting` select those states explicitly.
 ///
 /// Same rationale as `AnalyzeRenderProbe`: a terminal-launched binary often
 /// lacks screen-recording permission, so `screencapture` fails. Rendering the
@@ -55,11 +58,37 @@ struct ProbeSwitch: View {
 @MainActor
 enum PageRenderProbe {
 
+    static let supportedPages = "home|dashboard|chat|assistant|assistant-sidebar-check|assistant-separation-check|assistant-work-empty|assistant-workspace|assistant-directory|assistant-inspector|assistant-capabilities|skillsmcp|chat-conversation|assistant-conversation|assistant-thinking|assistant-stopped|analyze|analyze-deleting|clean|optimize|status|spacehogs|startup|settings"
+
+    /// Chat is a separate 900pt window in MoppetApp, not a sidebar route.
+    static func isAssistantPage(_ page: String) -> Bool {
+        switch page {
+        case "chat", "assistant", "chat-conversation", "assistant-conversation",
+             "assistant-thinking", "assistant-stopped", "assistant-work-empty", "assistant-workspace", "assistant-directory",
+             "assistant-inspector", "assistant-capabilities": true
+        default: false
+        }
+    }
+
     static func run(page: String, outputPath: String, appearance: String = "dark",
-                    expandFirst: Bool = false, height: CGFloat = 860) {
+                    expandFirst: Bool = false, height: CGFloat = 860, width: CGFloat? = nil) {
+        #if DEBUG
+        if page == "assistant-sidebar-check" {
+            Task { await AssistantSidebarProbe.run(outputPath: outputPath) }
+            return
+        }
+        if page == "assistant-separation-check" {
+            Task { await AssistantSeparationProbe.run(outputPath: outputPath) }
+            return
+        }
+        #endif
         let root = makeRoot(page: page, expandFirst: expandFirst)
+        // Keep the default canvas; w=N also exercises narrower assistant layouts.
+        let defaultWidth: CGFloat = isAssistantPage(page) ? 1240 : 1180
+        let renderWidth = width.flatMap { $0.isFinite && $0 > 0 ? max(600, $0) : nil }
+            ?? defaultWidth
         render(root, outputPath: outputPath, appearance: appearance,
-               width: 1180, height: max(600, height))
+               width: renderWidth, height: max(600, height))
     }
 
     /// Shared page builder: `--probe-render` (bare page) and `--probe-window`
@@ -73,9 +102,78 @@ enum PageRenderProbe {
             HomeView.debugSeed = true
             HomeView.debugUserName = "Alex"
             return AnyView(HomeView(navigate: { _ in }, openChat: {}))
+        case "chat", "assistant":
+            #if DEBUG
+            // Isolate screenshot data before initializing any Assistant services.
+            let root = AssistantPreviewFixtures.prepareIsolatedStores()
+            return AnyView(AssistantView(preview: AssistantPreviewSnapshot(items: []),
+                isolatedWorkspaceStore: AssistantPreviewFixtures.makeWorkspaceStore(in: root)))
+            #else
+            unavailableFixture(page)
+            #endif
+        case "chat-conversation", "assistant-conversation", "assistant-thinking", "assistant-stopped":
+            #if DEBUG
+            let root = AssistantPreviewFixtures.prepareIsolatedStores()
+            let snapshot: AssistantPreviewSnapshot
+            switch page {
+            case "assistant-thinking": snapshot = .thinking
+            case "assistant-stopped": snapshot = .stopped
+            default: snapshot = .conversation
+            }
+            return AnyView(AssistantView(preview: snapshot,
+                isolatedWorkspaceStore: AssistantPreviewFixtures.makeWorkspaceStore(in: root)))
+            #else
+            unavailableFixture(page)
+            #endif
+        case "skillsmcp":
+            return AnyView(CapabilitiesView())
+        case "assistant-work-empty", "assistant-workspace", "assistant-directory", "assistant-inspector",
+             "assistant-capabilities":
+            #if DEBUG
+            let root = AssistantPreviewFixtures.prepareIsolatedStores()
+            let workspace = AssistantPreviewFixtures.makeWorkspaceStore(in: root)
+            AssistantView.debugForceWorkspace = page != "assistant-capabilities"
+            AssistantView.debugForceCapabilities = page == "assistant-capabilities"
+            AssistantView.debugSeedWorkspaceTasks = false
+            AssistantView.debugOpenDirectoryManager = page == "assistant-directory"
+            AssistantView.debugInspectorTabOverride = page == "assistant-inspector" ? "terminal" : nil
+            if ["assistant-workspace", "assistant-directory", "assistant-inspector"].contains(page) {
+                do {
+                    let directory = try AssistantPreviewFixtures.prepareProjectDirectory(named: "Offline-Work", in: root)
+                    _ = try workspace.openProject(at: directory, named: "Offline Work")
+                } catch {
+                    FileHandle.standardError.write(Data("probe-render: Work fixture failed — \(error)\n".utf8))
+                    exit(1)
+                }
+            }
+            if page == "assistant-capabilities" {
+                CapabilitiesView.debugForceMCPTab = true
+                CapabilitiesView.debugSeedServers = true
+            }
+            return AnyView(AssistantView(preview: AssistantPreviewSnapshot(items: []),
+                isolatedWorkspaceStore: workspace))
+            #else
+            unavailableFixture(page)
+            #endif
+        case "analyze", "analyze-deleting":
+            #if DEBUG
+            let scenario = expandFirst || page == "analyze-deleting"
+                ? "deleting" : "results"
+            // The legacy progress seed alone still runs the real scan.
+            // This fixture seeds the actual explorer and skips scan/SizeCache.
+            return AnyView(AnalyzeView.debugFixture(scenario: scenario))
+            #else
+            unavailableFixture(page)
+            #endif
         case "clean":
+            // Synthetic review stage: never consumes the dashboard's pending
+            // scan request, reads no user selection, touches no disk.
+            #if DEBUG
             if expandFirst { CleanView.debugExpandFirstSection = true }
-            return AnyView(CleanView())
+            return AnyView(CleanView.debugFixture())
+            #else
+            unavailableFixture(page)
+            #endif
         case "optimize":
             return AnyView(OptimizeView())
         case "status":
@@ -94,9 +192,15 @@ enum PageRenderProbe {
             return AnyView(SettingsView())
         default:
             FileHandle.standardError.write(
-                Data("probe-render: unknown page '\(page)' — use clean|optimize|status|spacehogs|startup|settings\n".utf8))
+                Data("probe-render: unknown page '\(page)' — use \(supportedPages)\n".utf8))
             exit(2)
         }
+    }
+
+    private static func unavailableFixture(_ page: String) -> Never {
+        FileHandle.standardError.write(
+            Data("probe-render: page '\(page)' requires a DEBUG build for its isolated fixture\n".utf8))
+        exit(2)
     }
 
     /// Offscreen window + bitmap + PNG write, shared by both probes.
@@ -152,8 +256,10 @@ enum PageRenderProbe {
     }
 }
 
-/// `--probe-window <page> <png> [light|dark] [h=N]`: renders the complete
+/// `--probe-window <page> <png> [light|dark] [h=N] [w=N]`: renders the complete
 /// window — sidebar navigation beside the page — into a PNG offscreen.
+/// Chat pages render their standalone assistant window without a sidebar;
+/// use `h=640` to match its default content height.
 ///
 /// `NavigationSplitView` never lays out its sidebar column offscreen (see
 /// SidebarRenderProbe for that investigation), so the window is assembled by
@@ -164,25 +270,35 @@ enum PageRenderProbe {
 enum WindowRenderProbe {
 
     static func run(page: String, outputPath: String, appearance: String = "light",
-                    height: CGFloat = 820, expandFirst: Bool = false) {
+                    height: CGFloat = 820, expandFirst: Bool = false, width: CGFloat? = nil) {
+        if PageRenderProbe.isAssistantPage(page) {
+            PageRenderProbe.run(page: page, outputPath: outputPath, appearance: appearance,
+                                expandFirst: expandFirst, height: height, width: width)
+            return
+        }
+
         let route: Route
         switch page {
         case "home", "dashboard": route = .dashboard
+        case "analyze", "analyze-deleting": route = .analyze
         case "clean": route = .clean
         case "optimize": route = .optimize
         case "status": route = .status
         case "spacehogs": route = .hogs
         case "startup": route = .startup
         case "settings": route = .settings
+        case "skillsmcp": route = .skillsMcp
         default:
             FileHandle.standardError.write(
-                Data("probe-window: unknown page '\(page)' — use clean|optimize|status|spacehogs|startup|settings\n".utf8))
+                Data("probe-window: unknown page '\(page)' — use \(PageRenderProbe.supportedPages)\n".utf8))
             exit(2)
         }
 
         let root = PageRenderProbe.makeRoot(page: page, expandFirst: expandFirst)
         let sidebarWidth: CGFloat = 224
         let contentWidth: CGFloat = 960
+        let totalWidth = width.flatMap { $0.isFinite && $0 > 0 ? max(600, $0) : nil }
+            ?? (sidebarWidth + contentWidth)
         let totalHeight = max(600, height)
         PageRenderProbe.render(
             AnyView(
@@ -196,9 +312,9 @@ enum WindowRenderProbe {
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                .frame(width: sidebarWidth + contentWidth, height: totalHeight)
+                .frame(width: totalWidth, height: totalHeight)
             ),
             outputPath: outputPath, appearance: appearance,
-            width: sidebarWidth + contentWidth, height: totalHeight)
+            width: totalWidth, height: totalHeight)
     }
 }

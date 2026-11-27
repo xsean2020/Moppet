@@ -1,7 +1,7 @@
 import Foundation
 import AppKit
 import SwiftUI
-import MatePet
+import Pet
 
 /// Headless self-test invoked with `Moppet --smoke`.
 /// Exercises the safety layer and scan engine against the real filesystem
@@ -953,9 +953,10 @@ enum SmokeTest {
                 }
                 try? Data(utf16LE).write(to: wlFile2)
                 let undecodable = SafetyGuard.loadWhitelistPatterns(from: wlFile2)
+                let absoluteCandidate = "/tmp/moppet-whitelist-probe/child"
                 expect("bug_safetyguard-whitelist-undecodable-fails-open: an existing but undecodable whitelist file must not be silently treated as zero patterns",
-                       !undecodable.isEmpty,
-                       "file exists on disk with UTF-16(BOM) bytes but loadWhitelistPatterns returned \(undecodable.count) patterns — the decode failure was conflated with file-absent and cached as an authoritative empty protection set")
+                       undecodable == ["*"] && SafetyGuard.globMatchesPathOrAncestor(undecodable[0], absoluteCandidate),
+                       "file exists on disk with UTF-16(BOM) bytes but its fail-closed sentinel did not match an absolute candidate")
             }
 
             // apply_patch guards: workspace root is never a valid target and
@@ -5323,6 +5324,136 @@ enum SmokeTest {
             try? FileManager.default.removeItem(at: sizeCacheCanaryDir)
         }
 
+        // Skills and MCP persistence are exercised entirely under a temporary
+        // root; restoring an override must never rewrite the user's config.
+        do {
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("moppet-smoke-capabilities-\(UUID().uuidString.prefix(6))")
+            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+            let skillsFile = tempDir.appendingPathComponent("skills.json")
+            let httpFile = tempDir.appendingPathComponent("mcp-http.json")
+            let stdioFile = tempDir.appendingPathComponent("mcp.json")
+            let skillsOverride = SkillsStore.storeFileOverride
+            let httpOverride = MCPCapabilityCenter.httpConfigFileOverride
+            let stdioOverride = BrainMCPClient.configFileOverride
+            SkillsStore.storeFileOverride = skillsFile
+            MCPCapabilityCenter.httpConfigFileOverride = httpFile
+            BrainMCPClient.configFileOverride = stdioFile
+            defer {
+                SkillsStore.storeFileOverride = skillsOverride
+                MCPCapabilityCenter.httpConfigFileOverride = httpOverride
+                BrainMCPClient.configFileOverride = stdioOverride
+                try? FileManager.default.removeItem(at: tempDir)
+            }
+            MainActor.assumeIsolated {
+                // 1) Skills：内置种子 4 条 + 启停持久化 + 范围门禁 + 快照来源。
+                let skills = SkillsStore.shared
+                skills.reload()
+                expect("capabilities: skill store seeds the four built-in skills",
+                       skills.skills.count == 4
+                           && skills.skill("clear-writing") != nil
+                           && skills.skill("project-review")?.isWorkspaceOnly == true,
+                       "got \(skills.skills.count) skills after reload from \(skillsFile.path)")
+                expect("capabilities: workspace-only skill is barred from normal chat",
+                       skills.skill("project-review")?.allowed(inWorkspace: false) == false
+                           && skills.skill("project-review")?.allowed(inWorkspace: true) == true
+                           && skills.skill("release-notes")?.allowed(inWorkspace: false) == false,
+                       "scope gate must mirror the prototype skillAllowed")
+                let pendingBackup = skills.pendingSkillID
+                defer { skills.pendingSkillID = pendingBackup }
+                skills.pendingSkillID = ""
+                skills.queuePendingSkill("clear-writing")
+                let firstPending = skills.takePendingSkill()
+                let secondPending = skills.takePendingSkill()
+                expect("capabilities: Skill handoff is consumed exactly once",
+                       firstPending == "clear-writing"
+                           && secondPending == nil
+                           && skills.pendingSkillID.isEmpty,
+                       "first=\(firstPending ?? "nil"), second=\(secondPending ?? "nil")")
+
+                final class ChatNavigationBox: @unchecked Sendable {
+                    private let lock = NSLock()
+                    private(set) var notified = false
+                    func mark() {
+                        lock.lock()
+                        notified = true
+                        lock.unlock()
+                    }
+                }
+                let navigation = ChatNavigationBox()
+                let observer = NotificationCenter.default.addObserver(
+                    forName: .moppetNavigateChat, object: nil, queue: nil) { _ in
+                        navigation.mark()
+                    }
+                let oldChatHandler = WindowRouter.shared.openChatHandler
+                defer {
+                    NotificationCenter.default.removeObserver(observer)
+                    WindowRouter.shared.openChatHandler = oldChatHandler
+                }
+                WindowRouter.shared.openChatHandler = {}
+                WindowRouter.shared.showChat()
+                expect("capabilities: returning to assistant broadcasts chat navigation",
+                       navigation.notified,
+                       "showChat did not publish .moppetNavigateChat")
+
+                for (name, passed) in runAssistantNavigationDrive() {
+                    expect("capabilities: mounted \(name)", passed,
+                           "hosted Back/Use navigation did not reach the expected page/selection")
+                }
+
+                let toggled = skills.setEnabled("release-notes", true)
+                let persisted = (try? Data(contentsOf: skillsFile))
+                    .flatMap { try? JSONDecoder().decode([AssistantSkill].self, from: $0) }
+                expect("capabilities: toggling a skill persists to skills.json",
+                       toggled?.enabled == true
+                           && persisted?.first(where: { $0.id == "release-notes" })?.enabled == true,
+                       "toggle returned \(toggled?.enabled ?? false), on-disk entry "
+                           + "\(persisted?.first(where: { $0.id == "release-notes" })?.enabled ?? false)")
+                let snapshot = CapabilitySnapshot(
+                    modeIsWorkspace: true, skill: skills.skill("clear-writing"),
+                    tools: [.init(id: "search_docs", name: "搜索演示文档", serverName: "演示文档")])
+                expect("capabilities: snapshot provenance names skill and tool",
+                       snapshot.provenance.contains("Skill：清晰表达")
+                           && snapshot.provenance.contains("MCP：演示文档/search_docs"),
+                       "provenance = \(snapshot.provenance)")
+                // 2) MCP 配置中心：保存 stdio/http 落到对应文件、移除即删。
+                let mcp = MCPCapabilityCenter.shared
+                mcp.reload()
+                let stdioKey = mcp.save(id: nil, name: "demo-stdio", transport: .stdio,
+                                        command: "/bin/echo", args: ["hi"], endpoint: "")
+                let httpKey = mcp.save(id: nil, name: "demo-http", transport: .http,
+                                       command: "", args: [], endpoint: "https://docs.example.test/mcp")
+                let stdioWritten = (try? Data(contentsOf: stdioFile))
+                    .flatMap { try? JSONDecoder().decode([String: BrainMCPClient.ServerConfig].self, from: $0) }
+                let httpWritten = (try? Data(contentsOf: httpFile))
+                    .flatMap { try? JSONDecoder().decode([String: MCPCapabilityCenter.HTTPEndpoint].self, from: $0) }
+                expect("capabilities: stdio save lands in mcp.json, http in mcp-http.json",
+                       stdioWritten?["demo-stdio"]?.command == "/bin/echo"
+                           && httpWritten?["demo-http"]?.url == "https://docs.example.test/mcp",
+                       "stdio file: \(stdioWritten?.keys.joined(separator: ",").count ?? -1) keys, "
+                           + "http file: \(httpWritten?.keys.count ?? -1) keys")
+                expect("capabilities: save returns the selection key and preserves state",
+                       stdioKey == "demo-stdio"
+                           && mcp.servers.contains { $0.id == "demo-http" && $0.state == .disconnected },
+                       "key=\(stdioKey), entries=\(mcp.servers.map(\.id).joined(separator: ","))")
+                mcp.remove(id: httpKey)
+                let httpAfterRemove = (try? Data(contentsOf: httpFile))
+                    .flatMap { try? JSONDecoder().decode([String: MCPCapabilityCenter.HTTPEndpoint].self, from: $0) }
+                expect("capabilities: removing a server deletes it from config",
+                       httpAfterRemove?["demo-http"] == nil
+                           && !mcp.servers.contains { $0.id == "demo-http" },
+                       "http keys after remove: \(httpAfterRemove?.keys.joined(separator: ",") ?? "")")
+            }
+        } catch {
+            expect("capabilities: capability smoke block runs on the main actor", false, "\(error)")
+        }
+
+        // Production Work starts empty. The dedicated suite builds explicit
+        // projects, sessions and scripted runs under its own temporary root.
+        let workSmokeFailures = awaitMainActorSmoke { await AssistantWorkSmoke.run() }
+        expect("workspace: isolated persistence and runtime smoke",
+               workSmokeFailures.isEmpty, workSmokeFailures.joined(separator: " | "))
+
         // if/else rather than a ternary: the ternary form made the compiler
         // claim the failure branch was unreachable (it cannot see `failures`
         // mutate through the nested `expect` closure), and a permanent warning
@@ -5381,6 +5512,133 @@ enum SmokeTest {
             if let last = colors.last { return last }
         }
         return nil
+    }
+
+    /// Drive the closures registered by real mounted Back/Use buttons. Ordinary
+    /// previews remain inert; this opt-in host never starts chat services.
+    @MainActor
+    private static func runAssistantNavigationDrive() -> [(String, Bool)] {
+        let overrides = (
+            rollout: BrainRollout.rootOverride,
+            growth: GrowthPaths.rootOverride,
+            harness: HarnessStore.rootOverride,
+            growthEnabled: GrowthSettings.enabledOverride,
+            growthEvolve: GrowthSettings.evolveOverride,
+            work: AssistantWorkspaceStore.rootOverride,
+            chatPresentation: AssistantChatPresentationStore.fileURLOverride,
+            mcp: BrainMCPClient.configFileOverride,
+            skills: SkillsStore.storeFileOverride,
+            mcpHTTP: MCPCapabilityCenter.httpConfigFileOverride)
+        let root = AssistantPreviewFixtures.prepareIsolatedStores()
+        defer {
+            // The host and Work store are torn down before restoring any paths.
+            // Restore values directly: reloading singletons could rewrite files.
+            BrainRollout.rootOverride = overrides.rollout
+            GrowthPaths.rootOverride = overrides.growth
+            HarnessStore.rootOverride = overrides.harness
+            GrowthSettings.enabledOverride = overrides.growthEnabled
+            GrowthSettings.evolveOverride = overrides.growthEvolve
+            AssistantWorkspaceStore.rootOverride = overrides.work
+            AssistantChatPresentationStore.fileURLOverride = overrides.chatPresentation
+            BrainMCPClient.configFileOverride = overrides.mcp
+            SkillsStore.storeFileOverride = overrides.skills
+            MCPCapabilityCenter.httpConfigFileOverride = overrides.mcpHTTP
+            try? FileManager.default.removeItem(at: root)
+        }
+        let workspace = AssistantPreviewFixtures.makeWorkspaceStore(in: root)
+        defer { workspace.closeWork() }
+        let skills = SkillsStore.shared
+        let pending = skills.pendingSkillID
+        let flags = (AssistantView.debugForceCapabilities, AssistantView.debugForceWorkspace,
+                     AssistantView.debugSeedWorkspaceTasks, AssistantView.debugOpenDirectoryManager,
+                     AssistantView.debugInspectorTabOverride, CapabilitiesView.debugForceMCPTab,
+                     CapabilitiesView.debugSeedServers)
+        let handler = WindowRouter.shared.openChatHandler
+        let probe = AssistantNavigationProbe()
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 800),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer {
+            window.contentView = nil
+            probe.actions.removeAll()
+            probe.openCapabilities = nil
+            window.close()
+            skills.pendingSkillID = pending
+            AssistantView.debugForceCapabilities = flags.0
+            AssistantView.debugForceWorkspace = flags.1
+            AssistantView.debugSeedWorkspaceTasks = flags.2
+            AssistantView.debugOpenDirectoryManager = flags.3
+            AssistantView.debugInspectorTabOverride = flags.4
+            CapabilitiesView.debugForceMCPTab = flags.5
+            CapabilitiesView.debugSeedServers = flags.6
+            WindowRouter.shared.openChatHandler = handler
+        }
+        AssistantView.debugForceCapabilities = false
+        AssistantView.debugForceWorkspace = false
+        AssistantView.debugSeedWorkspaceTasks = false
+        AssistantView.debugOpenDirectoryManager = false
+        AssistantView.debugInspectorTabOverride = nil
+        CapabilitiesView.debugForceMCPTab = false
+        CapabilitiesView.debugSeedServers = false
+        skills.pendingSkillID = ""
+        WindowRouter.shared.openChatHandler = {}
+
+        func settle() {
+            window.contentView?.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+        }
+        func mount() {
+            let host = NSHostingView(rootView: AssistantView(
+                preview: AssistantPreviewSnapshot(items: []), navigationProbe: probe,
+                isolatedWorkspaceStore: workspace))
+            host.frame = NSRect(x: 0, y: 0, width: 1100, height: 800)
+            window.contentView = host
+            settle()
+        }
+        func open() -> Bool {
+            probe.openCapabilities?()
+            settle()
+            return probe.page == "capabilities" && probe.actions["capabilities.back"] != nil
+        }
+        var results: [(String, Bool)] = []
+        mount()
+        let openedSkills = open()
+        let skillsBack = probe.press("capabilities.back")
+        settle()
+        results.append(("Skills Back returns to chat", openedSkills && skillsBack && probe.page == "chat"))
+
+        let openedMCP = open()
+        let mcpTab = probe.press("capabilities.tab.mcp")
+        settle()
+        let onMCP = probe.tab == "mcp"
+        let mcpBack = probe.press("capabilities.back")
+        settle()
+        results.append(("MCP Back returns to chat", openedMCP && mcpTab && onMCP && mcpBack && probe.page == "chat"))
+
+        let openedUse = open()
+        let used = probe.press("capabilities.use")
+        settle()
+        results.append(("Use selects the skill and clears handoff", openedUse && used
+                        && probe.page == "chat" && probe.selectedSkillID == "clear-writing"
+                        && skills.pendingSkillID.isEmpty))
+
+        let openedExternal = open()
+        WindowRouter.shared.showChat()
+        settle()
+        results.append(("external showChat leaves capabilities", openedExternal && probe.page == "chat"))
+        results.append(("page navigation preserves the mounted lifecycle", probe.disappearances == 0))
+
+        window.contentView = nil
+        settle()
+        probe.actions.removeAll()
+        probe.openCapabilities = nil
+        probe.page = ""
+        probe.selectedSkillID = ""
+        skills.queuePendingSkill("daily-plan")
+        mount()
+        results.append(("new host consumes pending skill on appearance", probe.page == "chat"
+                        && probe.selectedSkillID == "daily-plan" && skills.pendingSkillID.isEmpty))
+        return results
     }
 
     /// Orphan candidates for the trash drives: both sit in .pet-protected
@@ -5533,6 +5791,24 @@ enum SmokeTest {
         }
         semaphore.wait()
         return output
+    }
+
+    /// Keep the main actor schedulable while a hosted Work suite is running.
+    private static func awaitMainActorSmoke<T>(_ work: @escaping @MainActor () async -> T) -> T {
+        let done = DispatchSemaphore(value: 0)
+        var result: T?
+        Task { @MainActor in
+            result = await work()
+            done.signal()
+        }
+        if Thread.isMainThread {
+            while done.wait(timeout: .now()) == .timedOut {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            }
+        } else {
+            done.wait()
+        }
+        return result!
     }
 
     /// Runs an async operation from the synchronous smoke body.

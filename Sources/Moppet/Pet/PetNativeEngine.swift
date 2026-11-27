@@ -12,11 +12,9 @@ import VRMRealityKit
 ///
 /// Design notes:
 /// - VRMRealityKit owns skinning, MToon materials, expressions, look-at and
-///   spring bones; we only write humanoid bone rotations once per frame from
-///   `setUpdateHandler(_:at: .afterAnimation)`.
-/// - Bones are posed through their entity transforms, which VRMKit adopts at
-///   the next update. Rest rotations are captured after load and every pose is
-///   `rest * delta`, never an absolute overwrite.
+///   spring bones; we drive its update after writing procedural joint transforms.
+/// - Rest rotations are captured after load and every pose is `rest * delta`.
+///   Manual joint changes invalidate the skin pose before the next update.
 /// - The camera sits on -Z because VRM 0.x faces -Z (`VRM.forwardDirection`);
 ///   this frames Zome's face without a 180° model rotation.
 @available(macOS 15.0, *)
@@ -53,6 +51,14 @@ public final class MatePetNativeEngine: NSObject, MatePetRendering {
     private var springResetPending = false
 
     private var headNode: Entity?
+    private var headRestScale = SIMD3<Float>(repeating: 1)
+    private var hairRootRest: [(node: Entity, scale: SIMD3<Float>)] = []
+    /// 每条发链的第一个子节点（发尾起点）：chibi 时只缩它的 scale，
+    /// 整段发尾等比缩小，发帽仍保持头部尺度。
+    private var hairTailRest: [(node: Entity, scale: SIMD3<Float>)] = []
+    /// 羽翼骨（挂在 Spine 上、非弹簧非动画）的 rest 旋转；applyWingFold 每帧
+    /// 在其上乘收折角，让羽翼像披风一样贴背而不是水平外翻。
+    private var wingRest: [(node: Entity, base: simd_quatf)] = []
     private var leftLegNode: Entity?
     private var rightLegNode: Entity?
     private var baseScale = SIMD3<Float>(repeating: 1)
@@ -200,16 +206,30 @@ public final class MatePetNativeEngine: NSObject, MatePetRendering {
             rightLegNode = entity.humanoid.node(for: .rightUpperLeg)
             let mirrorProbe = entity.humanoid.node(for: .leftUpperArm)
             poseMirror = (mirrorProbe?.position.x ?? 0) < 0
-            // Zome 烘焙的弹簧 gravityPower=0（无重力）——腿部碰撞胶囊扫过裙摆
-            // 后关节不会回落（stiffness 只沿骨轴推）→ 裙布永久外翻。VRMKit 的
-            // 每关节 gravity 不可变，但 nConfiguration.externalForce 是全局
-            // 重力标度的外力：等效恢复 (0,-1,0) 重力（gravityDir 模型里已写好）。
-            entity.springBoneConfiguration.externalForce = SIMD3<Float>(0, -1, 0)
+            // Zome 的弹簧配置已烘焙进共享资产（repair-matepet-spring-config.py）：
+            // Hair/Skirt 组 gravityPower=1——腿部碰撞胶囊扫过裙摆在行走后
+            // 能靠重力回落，不再永久外翻；Sleeve/饰品组保持 0——全局外力会把
+            // 袖口环拽下垂、整条筒袖拉变形。不要再用 externalForce 全局加
+            // 重力，它对所有弹簧组无差别生效。
+
+            // Wing 骨已从弹簧组摘除（弹簧解算每帧覆写会顶掉收折姿态；VRMKit
+            // 没有摘除 API，所以在资产里摘除）。收折姿态由 applyWingFold 接管。
+            wingRest = ["Wing_A1_l", "Wing_A2_l", "Wing_A3_l",
+                        "Wing_A1_r", "Wing_A2_r", "Wing_A3_r"].compactMap { name in
+                entity.findEntity(named: name).map { (node: $0, base: $0.transform.rotation) }
+            }
 
             // Chibi grows the head joint alone; RealityKit's visualBounds()
             // reports the static bind pose, so it never sees that growth. Keep
             // the rest head position/radius and derive the chibi silhouette.
             if let head = headNode {
+                headRestScale = head.transform.scale
+                hairRootRest = findHairRoots(under: head).map { ($0, $0.transform.scale) }
+                hairTailRest = hairRootRest.compactMap { root in
+                    guard let tail = root.node.children.first(where: { $0.name.hasPrefix("Hair") })
+                    else { return nil }
+                    return (node: tail, scale: tail.transform.scale)
+                }
                 let headY = head.position(relativeTo: renderRoot).y
                 headRestY = max(0.4, headY)
                 headRadius = max(0.08, scaled.max.y + groundOffset - headRestY)
@@ -526,21 +546,14 @@ public final class MatePetNativeEngine: NSObject, MatePetRendering {
             applyPoke(t)
             applyPet(t)
             applyWalk(t)
-            applyPose()
-        } else {
-            // A baked VRMA owns the skeleton. Only expression/look-at/chibi
-            // layering runs; reset the procedural offset table so a later
-            // fallback starts clean.
-            applyLook(t)
-            applyTalking(t)
-            applyBlink(t)
-            applyStateExpressions()
         }
-        if procedural {
-            applyLook(t)
-            applyTalking(t)
-            applyBlink(t)
-        }
+        // Accumulate cursor-driven offsets before committing the procedural pose.
+        // With a baked VRMA, applyLook only drives the model's look-at target.
+        applyLook(t)
+        if procedural { applyPose() }
+        applyTalking(t)
+        applyBlink(t)
+        if !procedural { applyStateExpressions() }
 
         if state == .idle, mode == nil, animationController != nil,
            currentClip?.hasPrefix("idle_") == true, time >= nextIdleSwitch {
@@ -550,7 +563,11 @@ public final class MatePetNativeEngine: NSObject, MatePetRendering {
         }
 
         applyExpressions()
-        applyChibi(delta)
+        applyWingFold()
+        let chibiChanged = applyChibi(delta)
+        // 手动写过的骨骼（程序化姿态、chibi 缩放、羽翼收折）都要让蒙皮失效，
+        // 否则 VRMKit 沿用上一帧的关节矩阵，网格停在旧姿态。
+        if procedural || chibiChanged || !wingRest.isEmpty { model.invalidateSkinPose() }
         model.transform.translation.y = groundOffset + jump + modeY
 
         if let mode, time >= modeUntil {
@@ -814,9 +831,15 @@ public final class MatePetNativeEngine: NSObject, MatePetRendering {
             add(.head, -0.14 * s, 0, 0)
             target(.relaxed, CGFloat(0.55 * s))
         case .wave:
+            // Keep the upper-arm raise inside the sleeve-skinning safe range:
+            // the web procedural wave is capped at 0.75 rad for the same
+            // reason (>~1.2 rad pulls the sleeve off the armpit), and the old
+            // 1.75 rad here opened the underarm gap. The hand follows the
+            // forearm so the cuff does not detach from the wrist.
             let wave = Float(sin(p * .pi * 6)) * 0.22
-            add(.rightUpperArm, -0.35, 0.3, 1.75)
-            add(.rightLowerArm, 0, 0.1, -0.95 + wave)
+            add(.rightUpperArm, -0.2, 0.15, 0.9)
+            add(.rightLowerArm, 0, 0.08, -0.7 + wave)
+            add(.rightHand, 0, 0.08, -0.7 + wave)
             add(.head, -0.03, 0.08, 0.08)
             target(.happy, 0.7)
         default:
@@ -962,17 +985,65 @@ public final class MatePetNativeEngine: NSObject, MatePetRendering {
 
     // MARK: - Chibi / camera
 
-    private func applyChibi(_ delta: TimeInterval) {
-        guard let model else { return }
+    /// 把 T-pose 水平展开的羽翼向下收折 ~92°（与网页路径 applyWingFold 的
+    /// 1.6 rad 一致），贴背如披风。羽翼不在任何弹簧组/动画轨道里，每帧
+    /// 重写同一 rest*fold 是幂等的。
+    private func applyWingFold() {
+        for wing in wingRest {
+            let side: Float = wing.node.name.hasSuffix("_l") ? 1 : -1
+            let fold = simd_quatf(angle: side * 1.6, axis: SIMD3<Float>(0, 0, 1))
+            wing.node.transform.rotation = wing.base * fold
+        }
+    }
+
+    private func findHairRoots(under node: Entity) -> [Entity] {
+        var roots: [Entity] = []
+        for child in node.children {
+            if child.name.hasPrefix("Hair") {
+                // Every joint in this chain inherits the root's compensation.
+                roots.append(child)
+            } else {
+                roots.append(contentsOf: findHairRoots(under: child))
+            }
+        }
+        return roots
+    }
+
+    private func applyChibi(_ delta: TimeInterval) -> Bool {
+        guard let model else { return false }
         chibi += (chibiTarget - chibi) * 0.18
-        // Mate-Engine's ChibiToggle 缩 root ×0.3 + 头 ×2.7 + 腿 ×0.6——但
-        // VRMKit 的弹簧碰撞半径不是缩放感知的（SpringBoneCollider.world(in:)
-        // 只变换 head/tail 位置，radius 原样），根缩放 ×0.3 后 0.07 的大腿
-        // 胶囊相对 chibi 裙骨间距成了巨石，裙子被顶到腰上收成一团（three-vrm
-        // 同病；页面侧靠 JS 直接改 shape.radius 修了，Swift 侧 struct let
-        // 不可变）。因此原生 chibi 只放大头：裙/袖/发碰撞体全在未缩放骨骼
-        // 上，物理与常身一致。
-        headNode?.transform.scale = SIMD3<Float>(repeating: 1 + 1.7 * chibi)
+        // Keep the body at its normal scale: spring collider radii do not scale
+        // with the model, so shrinking the body pushes the skirt out of place.
+        // Let hair roots follow the larger head at their attachment points,
+        // while keeping the inherited scale of each hair chain at rest size.
+        let headGrowth = 1 + 1.7 * chibi
+        var changed = false
+        if let head = headNode {
+            let scale = headRestScale * headGrowth
+            if head.transform.scale != scale {
+                head.transform.scale = scale
+                changed = true
+            }
+        }
+        for (node, restScale) in hairRootRest {
+            // 发根保持头部尺度：贴头皮的「发帽」随头放大，才能盖住放大的
+            // 头骨（按 1/headGrowth 缩会让发丝整体变小，头顶/鬓角露头皮，
+            // 而发饰仍随头放大，比例对不上）。
+            if node.transform.scale != restScale {
+                node.transform.scale = restScale
+                changed = true
+            }
+        }
+        // 发尾等比缩小：只改每条链第一个子节点的 scale，以下整段发尾跟着
+        // 缩（蒙皮等比不失真），长发才不会拖到脚以下。
+        let tail = 1 - 0.62 * chibi
+        for (node, restScale) in hairTailRest {
+            let scale = restScale * tail
+            if node.transform.scale != scale {
+                node.transform.scale = scale
+                changed = true
+            }
+        }
 
         // Refit while the mix moves, and once more when it settles: the damped
         // mix never lands exactly on the target, so a pure 0.015 threshold
@@ -997,6 +1068,7 @@ public final class MatePetNativeEngine: NSObject, MatePetRendering {
             model.transform.translation.y = savedY
             refitCamera()
         }
+        return changed
     }
 
     private func refitCamera() {
@@ -1014,12 +1086,16 @@ public final class MatePetNativeEngine: NSObject, MatePetRendering {
         let height = max(0.30, max(measuredH.isFinite ? measuredH : baseHeight, headTop))
         let width = max(0.24, max(measuredW.isFinite ? measuredW : baseWidth, baseWidth))
         let bottom = bounds.min.y
-        let center = SIMD3<Float>(0, bottom + height * 0.5, 0)
         // Fit BOTH axes: the VRM's T-pose/hair bounds are wide, and dance
         // clips go wider still; height-only framing clipped the hands.
         let distance = max(height * 1.9, width * 2.4) + 0.3
-        cameraGoalLook = center
-        cameraGoalPosition = center + SIMD3<Float>(0, height * 0.03, -distance)
+        // 取景钉住「脚底」：视口下缘对准 bottom（只留一点影子空间），
+        // 缩放时脚不动。垂直居中会让面板一变小人物的脚往上飘。
+        let fov = Float(cameraNode.camera.fieldOfViewInDegrees) * .pi / 180
+        let halfVisible = tan(fov / 2) * distance
+        let lookY = bottom + halfVisible - height * 0.05
+        cameraGoalLook = SIMD3<Float>(0, lookY, 0)
+        cameraGoalPosition = SIMD3<Float>(0, lookY, -distance)
         if verbose {
             FileHandle.standardError.write(Data(
                 "mate-pet-native: refit h=\(height) w=\(width) d=\(distance) chibi=\(chibi) bounds=\(bounds.min)-\(bounds.max)\n".utf8))

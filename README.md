@@ -203,7 +203,7 @@ swift build
 
 ## 桌宠：MatePet（独立模块）
 
-桌宠现在是独立 SwiftPM target **`MatePet`**：用 Mate-Engine 的 `Zome.vrm`（VRM 0.x，53 根人形骨骼、24 组 BlendShape、头发/裙摆 springBone）渲染。Mate-Engine 的 Unity Humanoid `.anim` 已用 Unity `VrmAnimationExporter` 离线烘焙成 **18 个标准 `.vrma`**（`Sources/MatePet/Resources/Animations/`），两套渲染器播放同一份烘焙动画。**macOS 15+ 默认走 RealityKit + VRMRealityKit 原生渲染**（MToon、骨骼、表情、springBone 全部由 VRMRealityKit 驱动）；**macOS 14 自动回退 WKWebView + three.js/three-vrm**。模型、表情、视线、骨骼动作都来自同一份 VRM；Brain 仍然是本项目的 `PetBus → QuickChat → BrainAgent`，桌宠只是它的表演层。
+桌宠现在是 Moppet 包内的独立 SwiftPM target **`Pet`**：用 Mate-Engine 的 `Zome.vrm`（VRM 0.x，53 根人形骨骼、24 组 BlendShape、头发/裙摆 springBone）渲染。Mate-Engine 的 Unity Humanoid `.anim` 已用 Unity `VrmAnimationExporter` 离线烘焙成 **18 个标准 `.vrma`**（`Sources/Moppet/Pet/Resources/Animations/`），两套渲染器播放同一份烘焙动画。**macOS 15+ 默认走 RealityKit + VRMRealityKit 原生渲染**（MToon、骨骼、表情、springBone 全部由 VRMRealityKit 驱动）；**macOS 14 自动回退 WKWebView + three.js/three-vrm**。模型、表情、视线、骨骼动作都来自同一份 VRM；Brain 仍然是本项目的 `PetBus → QuickChat → BrainAgent`，桌宠只是它的表演层。
 
 > 模块/WebView 回退规格见 [`docs/MATE-PET-MODULE.md`](docs/MATE-PET-MODULE.md)；原生 RealityKit 规格见 [`docs/MATE-PET-NATIVE.md`](docs/MATE-PET-NATIVE.md)。
 

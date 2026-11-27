@@ -163,12 +163,15 @@ final class ScriptedModel: BrainModel {
     private(set) var receivedUserTexts: [String] = []
     /// 每轮收到的 system prompt（工人模式附加块等 system 层断言用）。
     private(set) var receivedSystems: [String] = []
+    /// 每轮收到的 developer 消息（能力选择器 Skill 注入等 developer 层断言用）。
+    private(set) var receivedDevelopers: [String] = []
     init(scripted: [[BrainStreamEvent]]) { self.scripted = scripted }
 
     func streamTurn(system: String, developer: String,
                     history: [BrainResponseItem],
                     specs: [BrainTools.Spec]) async throws -> AsyncThrowingStream<BrainStreamEvent, Error> {
         receivedSystems.append(system)
+        receivedDevelopers.append(developer)
         if let lastUser = history.reversed().first(where: {
             if case .message("user", _) = $0 { return true }
             return false
@@ -227,6 +230,10 @@ final class BrainAgent {
     /// streamingDismissed 重置回 false（PetBus.say 的副作用）顶掉正在流式的
     /// 主对话气泡。主 agent / QuickChat / BrainExec 默认 true，零变化。
     var announcesToPet = true
+    /// 助手能力选择器（Skills）注入的当回合指令：追加到 developer 消息，
+    /// system prompt 逐字节不变。提交时由 UI 设置，runLoop 消费（不清零——
+    /// 每次提交都由调用方显式覆盖，nil = 不注入）。
+    var turnInstructions: String?
 
     // Live state
     private(set) var items: [BrainResponseItem] = []
@@ -261,10 +268,41 @@ final class BrainAgent {
     /// 本 agent 作为任务子 agent 的归属标签（§5.7）：ApprovalCenter /
     /// UserInputCenter 的「等待你」派生据此归属到任务；主 agent 为 nil。
     private(set) var taskSource: String?
+    /// Optional Work-only scope. Nil preserves the existing Chat/CLI behavior.
+    private var workCodingScope: WorkCodingScope?
+
+    var workCodingSource: String? { workCodingScope?.id }
+
+    /// Configures this otherwise ordinary BrainAgent for the isolated Work lane.
+    /// Called by WorkCodingRuntime only; no existing caller enables it implicitly.
+    func configureWorkCoding(scope: WorkCodingScope, sessionID: String?) {
+        workCodingScope = scope
+        originator = BrainRollout.workCodingOriginator
+        taskSource = scope.id
+        if let sessionID { self.sessionID = sessionID }
+    }
+
+    /// A lock-consistent snapshot for WorkCodingRuntime; no model/session state
+    /// is shared with another BrainAgent.
+    func workRuntimeSnapshot() -> BrainWorkRuntimeSnapshot {
+        itemsLock.lock()
+        let history = items
+        let currentPlan = plan
+        let live = stateLock.withLock { (streamingText, isRunning, lastError) }
+        itemsLock.unlock()
+        return BrainWorkRuntimeSnapshot(
+            sessionID: sessionID, items: history, plan: currentPlan,
+            streamingText: live.0, isRunning: live.1,
+            lastError: live.2, settings: settings,
+            roots: workCodingScope?.roots ?? [URL(fileURLWithPath: cwd)])
+    }
     /// 保护 isRunning / loopGeneration 的读写（§5.3）：submit 是非隔离 async
     /// （SE-0338 切到全局并发执行器），guard→占位之间含文件 I/O，两个并发
     /// 调用方可同时通过裸 guard——原子占位的前提是状态位自身受锁。
     private let stateLock = NSLock()
+    /// Work cancellation permanently closes admission under the claim lock.
+    /// Ordinary Chat agents remain reusable after Stop.
+    private var workRetired = false
 
     // MARK: Growth instrumentation (P2, design doc §5.6)
 
@@ -356,7 +394,8 @@ final class BrainAgent {
             // Without it, "this version performs worse" can only be guessed —
             // the per-turn outcome also carries the fingerprint, but the meta
             // is the authoritative anchor for a session's whole lifetime.
-            harnessFingerprint: GrowthLedger.shared.fingerprint(HarnessStore.load())
+            harnessFingerprint: workCodingScope == nil
+                ? GrowthLedger.shared.fingerprint(HarnessStore.load()) : nil
         )
         writer = BrainRollout.Writer(meta: meta)
         writer?.append(context: turnContext)
@@ -463,7 +502,8 @@ final class BrainAgent {
         // 句柄被下一次提交覆盖，形成双 runLoop 并发（streamingText 无锁交叉
         // 写、rollout 行交错，Stop 再也停不掉第一个 loop）。
         let generation = stateLock.withLock { () -> Int? in
-            guard !isRunning else { return nil }
+            guard !isRunning, !workRetired,
+                  workCodingScope == nil || !Task.isCancelled else { return nil }
             isRunning = true   // ← 在任何 await / 文件 I/O 之前完成占位
             loopGeneration += 1
             return loopGeneration
@@ -472,52 +512,42 @@ final class BrainAgent {
         // The user is here: any background self-improvement yields instantly.
         BrainActivity.touch()
         Evolver.shared.cancel()
-        // 惰性 beginSession 在 itemsLock 内判定+创建：submit 路径与 ingest
-        // 路径（scheduler @MainActor）都可能首建——两路并发不允许产出两个
-        // Writer 交错写同一 JSONL（§5.5 写-写竞态治理）。
-        itemsLock.withLock {
+        // Commit the claim's context/input as one batch, serialized with
+        // cancel. Lock order remains itemsLock -> short stateLock; beginSession
+        // and rollout writes run after the stateLock epoch check has released.
+        let persisted = itemsLock.withLock { () -> Bool in
+            guard ownsLoop(generation) else { return false }
             if writer == nil { beginSession() }
+            writer?.append(context: turnContext)
+            beginTurn(prompt: text)
+            let inputItems: [BrainResponseItem] = [.message(role: "user", content: text)]
+                + images.map { .imageItem(callID: "user", dataURL: $0) }
+            items.append(contentsOf: inputItems)
+            for item in inputItems { writer?.append(item: item) }
+            return true
         }
-        // codex persists a turn_context per turn — /cd and mid-session
-        // toggles survive restarts (they used to roll back on resume).
-        writer?.append(context: turnContext)
-
-        beginTurn(prompt: text)
-
-        itemsLock.withLock {
-            items.append(.message(role: "user", content: text))
-            for dataURL in images {
-                items.append(.imageItem(callID: "user", dataURL: dataURL))
-            }
-        }
-        writer?.append(item: .message(role: "user", content: text))
-        for dataURL in images {
-            writer?.append(item: .imageItem(callID: "user", dataURL: dataURL))
-        }
+        guard persisted else { return false }
         // Never echo the user's question into the pet bubble — it's their
         // own words; show agent-side state instead (hideAfter 0 keeps the
         // bubble until the first delta/tool event replaces it).
+        guard ownsLoop(generation) else { return false }
         if announcesToPet {
             PetBus.shared.say(L("Thinking…"), state: .thinking, hideAfter: 0)
         }
 
-        lastError = nil
+        guard updateLoopState(generation, { lastError = nil }),
+              ownsLoop(generation) else { return false }
         emit(.turnStarted)
 
-        // 启动前校验 + runTask 赋值同一临界区（校验→赋值窗口零宽）：generation
-        // 已被 cancel()/compactNow defer 在占位窗口内 bump → 本次 turn 放弃
-        // 启动。isRunning 不在此回滚——cancel 已清位；若已被 compactNow 或
-        // 更新的 claim 持有，代清会踩他人占位。仅恢复 lastError（占位窗口内
-        // 上面的 nil 可能抹掉了 cancel 的写入；与后写者的竞争窗口是 µs 级
-        // 赋值对 ms 级 beginSession 文件 I/O，实际不可达，与既有锁粒度一致）。
-        let start = stateLock.withLock { () -> Bool in
-            guard loopGeneration == generation else { return false }
-            runTask = Task {
-                await runLoop()
+        // 启动前校验与句柄安装同一临界区。失去 claim 的旧 submit 直接
+        // 放弃，不回写 lastError，不清除新 claim 的 flag/句柄。
+        let handle = stateLock.withLock { () -> Task<Void, Never>? in
+            guard loopGeneration == generation, !workRetired else { return nil }
+            let task = Task {
+                await runLoop(generation: generation)
                 // Only the CURRENT loop owns the flag/handle — a cancelled-but-
                 // still-unwinding stale loop must not clobber a newer submit's
                 // state (that's how double runLoops used to interleave).
-                guard generation == self.loopGeneration else { return }
                 // 锁内复查 generation：杜绝「compare 通过 → cancel/新 claim
                 // 落入 → 清掉他人句柄/flag」的窄窗（句柄覆盖是缺陷⑤形态）。
                 let settled = self.stateLock.withLock { () -> Bool in
@@ -530,18 +560,20 @@ final class BrainAgent {
                 // 续发唯一驱动源。stale loop（generation 不匹配）不 emit。
                 if settled { self.emit(.turnSettled) }
             }
-            return true
+            runTask = task
+            // Retain this exact installed task under the same lock. cancel()
+            // may clear runTask immediately after unlock, but cannot erase
+            // the caller's obligation to await the executor it just started.
+            return task
         }
-        guard start else {
-            lastError = "cancelled"
+        guard let handle else {
             // 补一发空闲信号：cancel()/compactNow 自身的 .turnSettled 发出时，
             // 在途 flush 还挂在占位 await 上——没有这一发，被放弃 turn 涉及
             // 的队列要等下一次无关事件才续发。
             emit(.turnSettled)
             return false
         }
-        let handle = stateLock.withLock { runTask }
-        await handle?.value
+        await handle.value
         return true
     }
 
@@ -551,19 +583,50 @@ final class BrainAgent {
     private var loopGeneration = 0
 
     func cancel() {
-        // 单临界区：generation bump（使占位窗口内的 claim 失效——双 runLoop
-        // 修复的另一半）+ flag 清位 + runTask 句柄原子摘除。句柄在锁外
-        // cancel()：Task.cancel 非阻塞，且此刻 generation 已递增，被取消 loop
-        // 的收尾闭包必然 stale、不会清写他人状态。
-        let handle = stateLock.withLock { () -> Task<Void, Never>? in
-            loopGeneration += 1
-            isRunning = false
-            let task = runTask
-            runTask = nil
+        // Work retires this agent on cancellation. Seal only its exec registry
+        // before taking transcript locks so a concurrent launch is either
+        // refused or registered for termination and the later async drain.
+        // Chat keeps its reusable registry and ordinary synchronous stopAll().
+        if workCodingScope != nil {
+            // Close admission before waiting for transcript I/O. A submit
+            // either claimed earlier (and loses its epoch below) or is refused.
+            stateLock.withLock { workRetired = true }
+            execSessions.beginShutdown()
+        }
+        // Serialize cancellation with transcript commits. Lock order is
+        // itemsLock -> short stateLock; no I/O or callbacks under stateLock.
+        let handle = itemsLock.withLock { () -> Task<Void, Never>? in
+            let task = stateLock.withLock { () -> Task<Void, Never>? in
+                loopGeneration += 1
+                isRunning = false
+                let task = runTask
+                runTask = nil
+                streamingText = ""
+                lastToolLine = nil
+                lastError = "cancelled"
+                return task
+            }
+            // Close only unpaired calls, once, before a new loop can snapshot
+            // history. Already committed real results remain intact. The old
+            // group will fail the epoch check and cannot append a duplicate.
+            var openCalls: [String] = []
+            for item in items {
+                switch item {
+                case .functionCall(let id, _, _): openCalls.append(id)
+                case .functionCallOutput(let id, _): openCalls.removeAll { $0 == id }
+                default: break
+                }
+            }
+            for id in Set(openCalls).sorted() {
+                let item = BrainResponseItem.functionCallOutput(
+                    callID: id,
+                    output: "error: task cancelled; tool execution may have started; verify effects before retrying")
+                items.append(item)
+                writer?.append(item: item)
+            }
             return task
         }
         handle?.cancel()
-        lastError = "cancelled"
         execSessions.stopAll()
         if announcesToPet {
             PetBus.shared.settle()
@@ -571,6 +634,15 @@ final class BrainAgent {
         // 清 flag 后同步 emit（§5.3 三个清 flag 点之二）：Stop 后人车道若还有
         // 排队消息由此续发（stopEverything 会先清队列，续发为 no-op）。
         emit(.turnSettled)
+    }
+
+    /// Work-only direct-process fence, called after stopping/awaiting the model
+    /// executor. Cancellation of the calling Swift task does not bypass it.
+    /// This does not promise descendant-process termination or complete late
+    /// tool output: cancelled loops intentionally discard transcript commits.
+    func awaitWorkExecutionDrain() async {
+        guard workCodingScope != nil else { return }
+        await execSessions.stopExecSessionsAndWait()
     }
 
     deinit {
@@ -865,7 +937,7 @@ final class BrainAgent {
     /// Lessons that matched this intent and this wording. Empty when growth is
     /// off — an opted-out user's prompt must stay byte-identical to before.
     private func growthDeveloperBlock(intent: IntentClass) -> String {
-        guard GrowthSettings.enabled else { return "" }
+        guard workCodingScope == nil, GrowthSettings.enabled else { return "" }
         let block = LessonLibrary.injectedBlock(intent: intent, query: turnPrompt)
         return block.isEmpty ? "" : "\n\n" + block
     }
@@ -882,7 +954,8 @@ final class BrainAgent {
         // gating it on the growth switch would leave resumed sessions with a
         // silently incomplete record.
         writer?.append(.turnOutcome(outcome))
-        guard GrowthSettings.enabled else { return }
+        // Work retains its own rollout record, without shared growth accounting.
+        guard workCodingScope == nil, GrowthSettings.enabled else { return }
         TurnOutcomeLog.append(outcome)
         guard outcome.deservesReflection else { return }
         scheduleReflection(for: outcome)
@@ -925,7 +998,36 @@ final class BrainAgent {
         return markers.contains { lowered.contains($0) }
     }
 
-    private func runLoop() async {
+    /// Only short live-state assignments belong here; never call emit or take
+    /// itemsLock while holding stateLock.
+    @discardableResult
+    private func updateLoopState(_ generation: Int, _ update: () -> Void) -> Bool {
+        stateLock.withLock {
+            guard loopGeneration == generation else { return false }
+            update()
+            return true
+        }
+    }
+
+    private func ownsLoop(_ generation: Int) -> Bool {
+        stateLock.withLock { loopGeneration == generation }
+    }
+
+    /// Transcript commits and cancel share itemsLock. Checking the epoch
+    /// inside this lock closes the check/append race without holding stateLock
+    /// across file writes, or introducing the inverse stateLock -> itemsLock.
+    @discardableResult
+    private func persistLoopItems(_ newItems: [BrainResponseItem], generation: Int) -> Bool {
+        itemsLock.withLock {
+            guard ownsLoop(generation), !Task.isCancelled else { return false }
+            items.append(contentsOf: newItems)
+            for item in newItems { writer?.append(item: item) }
+            return true
+        }
+    }
+
+    private func runLoop(generation: Int) async {
+        guard ownsLoop(generation), !Task.isCancelled else { return }
         // Approval decisions land in the growth log through this latch — the
         // closure fires from parallel tool children, hence the lock.
         let denied = FlagBox()
@@ -934,23 +1036,46 @@ final class BrainAgent {
             if !event.approved { denied.set() }
             self?.appendApproval(event)
         }
-        var system = BrainInstructions.systemPrompt(
-            cwd: cwd, sandboxMode: sandboxMode, approvalPolicy: approvalPolicy,
-            networkAccess: networkAccess)
-        // 任务车道子 agent 追加工人模式契约（借鉴 Claude Code fork
-        // boilerplate）；主对话 agent 不追加——system prompt 逐字节不变。
-        if taskSource != nil {
-            system += "\n\n" + BrainInstructions.taskWorkerAddon
-        }
         let promptIntent = IntentClass.classify(text: turnPrompt, previous: previousIntent)
-        let developer = BrainInstructions.assembleDeveloperMessage(cwd: cwd)
-            + growthDeveloperBlock(intent: promptIntent)
+        var system: String
+        var developer = ""
+        if let scope = workCodingScope {
+            // Work uses only its own history and current execution configuration.
+            // The Chat harness includes shared memory/skills and can evolve.
+            system = """
+            You are a coding agent for this Work session. Complete the user's task using the available tools.
+            Stay within the selected project roots. Inspect before editing, use apply_patch for edits, respect sandbox and approval decisions, and verify results before reporting them.
+            Use exec_command and write_stdin for long-running commands. Keep the final response concise and state any unverified results.
+
+            \(PetHarness.environmentBlock(cwd: cwd, sandboxMode: sandboxMode,
+                                           approvalPolicy: approvalPolicy, networkAccess: networkAccess))
+            - project roots: \(scope.roots.map(\.path).joined(separator: ", "))
+            - sandbox escalation: disabled
+            """
+        } else {
+            system = BrainInstructions.systemPrompt(
+                cwd: cwd, sandboxMode: sandboxMode, approvalPolicy: approvalPolicy,
+                networkAccess: networkAccess)
+            // 任务车道子 agent 追加工人模式契约；主对话保持原有提示词。
+            if taskSource != nil {
+                system += "\n\n" + BrainInstructions.taskWorkerAddon
+            }
+            developer = BrainInstructions.assembleDeveloperMessage(cwd: cwd)
+                + growthDeveloperBlock(intent: promptIntent)
+            // 能力选择器（Skills）当回合注入：只进 Chat developer 通道。
+            if let instructions = turnInstructions, !instructions.isEmpty {
+                developer += "\n\n" + instructions
+            }
+        }
         let (mcpTools, mcpConnected) = mcpLock.withLock { (mcpToolInfos, !mcpClients.isEmpty) }
-        let specs = BrainTools.allSpecs(mcpTools: mcpTools, mcpConnected: mcpConnected)
+        let specs = BrainTools.allSpecs(mcpTools: mcpTools, mcpConnected: mcpConnected,
+                                        workScope: context.workScope)
 
         var outcome = TurnOutcome(sessionID: sessionID, turnIndex: turnIndex,
                                   intent: promptIntent, startedAt: turnStartedAt)
-        outcome.harnessFingerprint = GrowthLedger.shared.fingerprint(HarnessStore.load())
+        if workCodingScope == nil {
+            outcome.harnessFingerprint = GrowthLedger.shared.fingerprint(HarnessStore.load())
+        }
         outcome.reAskedWithin120s = reAskedThisTurn
         // Headless runs earn no verdict — they have no user to be right for.
         outcome.headless = ApprovalCenter.headlessAutoApprove || ApprovalCenter.headlessDeny
@@ -958,6 +1083,7 @@ final class BrainAgent {
         /// The one exit path. Every `return` below goes through it, so a new
         /// exit added later cannot silently skip accounting.
         func finish(_ text: String?, usage: BrainUsage?) {
+            guard ownsLoop(generation) else { return }
             outcome.wallSeconds = Date().timeIntervalSince(turnStartedAt)
             if let usage {
                 outcome.inputTokens = usage.inputTokens
@@ -977,7 +1103,7 @@ final class BrainAgent {
         compactHistoryIfNeeded()
 
         for _ in 0..<maxTurnsPerSubmit {
-            if Task.isCancelled {
+            if Task.isCancelled || !ownsLoop(generation) {
                 outcome.userCancelled = true
                 finish(nil, usage: nil)
                 return
@@ -986,7 +1112,8 @@ final class BrainAgent {
             var pendingCalls: [BrainToolCall] = []
             var turnFinal: String? = nil
             var usage: BrainUsage? = nil
-            streamingText = ""
+            var streamedText = ""
+            guard updateLoopState(generation, { streamingText = "" }) else { return }
 
             do {
                 // 历史锁内快照（§5.5）：model 拿到的是稳定副本，ingest/换血
@@ -997,14 +1124,15 @@ final class BrainAgent {
                     history: history, specs: specs
                 )
                 for try await event in stream {
-                    if Task.isCancelled {
+                    if Task.isCancelled || !ownsLoop(generation) {
                         outcome.userCancelled = true
                         finish(nil, usage: nil)
                         return
                     }
                     switch event {
                     case .textDelta(let delta):
-                        streamingText += delta
+                        streamedText += delta
+                        guard updateLoopState(generation, { streamingText = streamedText }) else { return }
                         if announcesToPet {
                             PetBus.shared.setState(.talking)
                         }
@@ -1016,8 +1144,11 @@ final class BrainAgent {
                     }
                 }
             } catch {
-                lastError = error.localizedDescription
-                streamingText = ""
+                guard !Task.isCancelled,
+                      updateLoopState(generation, {
+                          lastError = error.localizedDescription
+                          streamingText = ""
+                      }) else { return }
                 // Error announcement is single-path from the UI layers
                 // (QuickChat / ChatView onEvent) — this internal say used to
                 // double-broadcast over their localized bubbles.
@@ -1027,7 +1158,7 @@ final class BrainAgent {
             }
 
             if let usage {
-                lastUsage = usage
+                guard updateLoopState(generation, { lastUsage = usage }) else { return }
                 // Usage lives in lastUsage only — a fake reasoning item in
                 // the rollout got replayed on resume and the Responses API
                 // rejects non-model reasoning items with a 400.
@@ -1041,33 +1172,25 @@ final class BrainAgent {
             // 仅在 ≥80 项压缩时自愈。与流事件检查点同形：已取消即丢弃未持久
             // 化输出，且不再派发任何工具（dismissForSource 只扫已安装请求，
             // 派发前复查拦住未安装的审批/提问）。
-            if Task.isCancelled {
+            if Task.isCancelled || !ownsLoop(generation) {
                 outcome.userCancelled = true
                 finish(nil, usage: nil)
                 return
             }
 
-            // Persist the model's turn output (message and/or calls) — 追加
-            // 纳入 itemsLock（§5.5）：ingest 写点并行后无锁 append 是 UB。
-            if !streamingText.isEmpty {
-                itemsLock.withLock {
-                    items.append(.message(role: "assistant", content: streamingText))
-                }
-                writer?.append(item: .message(role: "assistant", content: streamingText))
+            var modelItems: [BrainResponseItem] = []
+            if !streamedText.isEmpty {
+                modelItems.append(.message(role: "assistant", content: streamedText))
             }
-            for call in pendingCalls {
-                itemsLock.withLock {
-                    items.append(.functionCall(callID: call.callID, name: call.name,
-                                               arguments: call.argumentsJSON))
-                }
-                writer?.append(item: .functionCall(callID: call.callID, name: call.name,
-                                                   arguments: call.argumentsJSON))
-            }
+            modelItems.append(contentsOf: pendingCalls.map {
+                .functionCall(callID: $0.callID, name: $0.name, arguments: $0.argumentsJSON)
+            })
+            guard persistLoopItems(modelItems, generation: generation) else { return }
 
             // No tool calls → the turn is complete.
             guard !pendingCalls.isEmpty else {
-                let streamed = streamingText
-                streamingText = ""
+                let streamed = streamedText
+                guard updateLoopState(generation, { streamingText = "" }) else { return }
                 let message: String? = turnFinal ?? (streamed.isEmpty ? nil : streamed)
                 if let finalText = message, !finalText.isEmpty, announcesToPet {
                     // Full answer, and it stays until the next turn replaces
@@ -1088,7 +1211,8 @@ final class BrainAgent {
 
             // Dispatch tool calls in parallel (codex runs tool calls concurrently).
             let notify: @Sendable (BrainEvent) -> Void = { [weak self] event in
-                self?.emit(event)
+                guard let self, self.ownsLoop(generation), !Task.isCancelled else { return }
+                self.emit(event)
             }
             let outputs: [BrainToolOutput] = await withTaskGroup(
                 of: BrainToolOutput.self
@@ -1099,7 +1223,7 @@ final class BrainAgent {
                         // Pose only — the old "→ tool" TEXT fought the bubble
                         // contract ("bubble shows results, not progress") in
                         // the QuickChat path; tool names live in the transcript.
-                        if self.announcesToPet {
+                        if self.announcesToPet, self.ownsLoop(generation), !Task.isCancelled {
                             PetBus.shared.setState(.scanning)
                         }
                         let output = await BrainTools.dispatch(call: call, context: context) { event in
@@ -1116,33 +1240,32 @@ final class BrainAgent {
                 return collected
             }
 
+            // The group may finish after cancel and a new submit. Cancel has
+            // already paired every outstanding call; stale results must not
+            // cross that boundary (including image attachments).
+            guard ownsLoop(generation), !Task.isCancelled else { return }
             outcome.toolErrors += outputs.filter(\.isError).count
 
+            var outputItems: [BrainResponseItem] = []
             for output in outputs.sorted(by: { a, b in a.callID < b.callID }) {
-                lastToolLine = "← \(output.output.prefix(120))"
                 if output.output.hasPrefix("image:data:image/") {
-                    // view_image result: a short text confirmation for chat-
-                    // completions vendors + the image itself as a first-class
-                    // conversation item (codex ImageViewItem). The sentinel is
-                    // the full "image:data:image/…" prefix so ordinary tool
-                    // output that merely starts with "image:" never matches.
                     let dataURL = String(output.output.dropFirst("image:".count))
-                    let summary = Self.imageSummary(dataURL)
-                    itemsLock.withLock {
-                        items.append(.functionCallOutput(callID: output.callID, output: summary))
-                        items.append(.imageItem(callID: output.callID, dataURL: dataURL))
-                    }
-                    writer?.append(item: .functionCallOutput(callID: output.callID, output: summary))
-                    writer?.append(item: .imageItem(callID: output.callID, dataURL: dataURL))
+                    outputItems.append(.functionCallOutput(callID: output.callID,
+                                                           output: Self.imageSummary(dataURL)))
+                    outputItems.append(.imageItem(callID: output.callID, dataURL: dataURL))
                 } else {
-                    itemsLock.withLock {
-                        items.append(.functionCallOutput(callID: output.callID, output: output.output))
-                    }
-                    writer?.append(item: .functionCallOutput(callID: output.callID, output: output.output))
+                    outputItems.append(.functionCallOutput(callID: output.callID, output: output.output))
                 }
             }
+            guard persistLoopItems(outputItems, generation: generation) else { return }
+            if let output = outputs.max(by: { $0.callID < $1.callID }) {
+                updateLoopState(generation) { lastToolLine = "← \(output.output.prefix(120))" }
+            }
         }
-        lastError = "reached max turns (\(maxTurnsPerSubmit))"
+        guard !Task.isCancelled,
+              updateLoopState(generation, {
+                  lastError = "reached max turns (\(maxTurnsPerSubmit))"
+              }) else { return }
         outcome.maxTurnsHit = true
         outcome.intent = IntentClass.classify(
             text: turnPrompt, tools: outcome.toolNames, previous: previousIntent)
@@ -1166,7 +1289,7 @@ final class BrainAgent {
     /// opted in.
     private func appendApproval(_ event: ApprovalEvent) {
         writer?.append(.approvalEvent(event))
-        guard GrowthSettings.enabled else { return }
+        guard workCodingScope == nil, GrowthSettings.enabled else { return }
         let url = GrowthPaths.session(sessionID).appendingPathComponent("approvals.jsonl")
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
@@ -1194,7 +1317,9 @@ final class BrainAgent {
             execSessions: execSessions,
             networkAccess: networkAccess,
             writableRoots: writableRoots,
-            source: taskSource
+            source: workCodingScope?.id ?? taskSource,
+            workScope: workCodingScope,
+            allowSandboxEscalation: workCodingScope == nil
         )
     }
 

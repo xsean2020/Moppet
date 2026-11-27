@@ -4,7 +4,7 @@ import Foundation
 ///
 /// `resources: [.copy("Resources")]` copies the folder verbatim, and on the
 /// current toolchain `Bundle.module.resourceURL` already points at that
-/// `…/Moppet_MatePet.bundle/Resources` directory. Appending another
+/// `…/Moppet_Pet.bundle/Resources` directory. Appending another
 /// `Resources/` produced `Resources/Resources/Zome.vrm`, which is why the
 /// native renderer failed with "The file “Zome.vrm” couldn't be opened
 /// because there is no such file."

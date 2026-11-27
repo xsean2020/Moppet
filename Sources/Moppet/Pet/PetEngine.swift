@@ -78,7 +78,8 @@ public final class MatePetEngine: NSObject, MatePetRendering {
                               probeNoArmCollide: Bool = false,
                               probeCapr: Double? = nil,
                               probeDedupe: Bool = false,
-                              probeReseed: Bool = false) {
+                              probeReseed: Bool = false,
+                              probeYaw: Double? = nil) {
         guard !didStart else { return }
         didStart = true
         debug("startIfNeeded")
@@ -117,6 +118,7 @@ public final class MatePetEngine: NSObject, MatePetRendering {
             if let probeCapr { query.append("capr=\(probeCapr)") }
             if probeDedupe { query.append("dedupe=1") }
             if probeReseed { query.append("reseed=1") }
+            if let probeYaw { query.append("yaw=\(probeYaw)") }
             if MatePetSettings.muted { query.append("muted=1") }
             let suffix = query.isEmpty ? "" : "?" + query.joined(separator: "&")
             guard let url = URL(string: "http://127.0.0.1:\(port)/mate-pet.html\(suffix)") else {

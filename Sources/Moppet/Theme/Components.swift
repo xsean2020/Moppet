@@ -82,10 +82,8 @@ struct AiriTitleBar: View {
         HStack(spacing: Airi.space2) {
             Color.clear.frame(width: 68) // room for traffic lights
             HStack(spacing: 6) {
-                Image(nsImage: MoppetBrandIcon.image)
-                    .resizable()
-                    .interpolation(.high)
-                    .frame(width: 14, height: 14)
+                MoppetLogo(size: 14)
+                    .foregroundStyle(Airi.neutral700)
                 Text("Moppet")
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(Airi.neutral700)
@@ -114,6 +112,8 @@ struct PageHeader: View {
     let subtitle: String
     var onBack: (() -> Void)?
 
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+
     @State private var appeared = false
 
     var body: some View {
@@ -124,10 +124,10 @@ struct PageHeader: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(subtitle)
                     .font(Airi.captionFont)
-                    .foregroundStyle(Airi.neutral500)
+                    .foregroundStyle(colorSchemeContrast == .increased ? .primary : .secondary)
                 Text(title)
                     .font(Airi.pageTitleFont)
-                    .foregroundStyle(Airi.neutral950)
+                    .foregroundStyle(.primary)
             }
             Spacer()
         }
@@ -141,39 +141,46 @@ struct PageHeader: View {
     }
 }
 
+private struct AiriPressFeedbackStyle: ButtonStyle {
+    var pressedOpacity: Double = 0.82
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .opacity(configuration.isPressed && isEnabled ? pressedOpacity : 1)
+            .animation(Airi.hoverAnimation, value: configuration.isPressed)
+    }
+}
+
 struct CircleIconButton: View {
     let icon: String
     var action: () -> Void
     @State private var hovering = false
-    @State private var pressed = false
-    @State private var presses = 0
+    @Environment(\.isEnabled) private var isEnabled
+
+    private var foreground: Color {
+        guard isEnabled else { return Airi.neutral400 }
+        return hovering ? Airi.primary : Airi.neutral700
+    }
 
     var body: some View {
-        Button(action: { presses += 1; action() }) {
+        Button(action: action) {
             Image(systemName: icon)
                 .font(.system(size: 13, weight: .medium))
-                .symbolEffect(.bounce, value: presses)
-                .foregroundStyle(hovering ? Airi.primary : Airi.neutral700)
+                .foregroundStyle(foreground)
                 .frame(width: 32, height: 32)
                 .background(
-                    Circle().fill(hovering ? Airi.neutral100 : Color.clear)
+                    Circle().fill(isEnabled && hovering ? Airi.neutral100 : Color.clear)
                 )
+                .contentShape(Circle())
         }
-        .buttonStyle(.plain)
-        .scaleEffect(pressed ? 0.95 : 1)
-        .animation(Airi.controlAnimation, value: pressed)
+        .buttonStyle(AiriPressFeedbackStyle(pressedOpacity: 0.72))
+        .onHover { hovering = $0 }
         .animation(Airi.controlAnimation, value: hovering)
-        .onHover { hovering = $0; if $0 { pressed = false } }
-        .onTapGesture {} // keep click on Button
-        .simultaneousGesture(
-            DragGesture(minimumDistance: 0)
-                .onChanged { _ in pressed = true }
-                .onEnded { _ in pressed = false }
-        )
     }
 }
 
-// MARK: - Buttons (borderless, soft surface, press scale 0.95)
+// MARK: - Buttons (borderless, soft surface, native press feedback)
 
 enum AiriButtonVariant { case primary, secondary, destructive }
 
@@ -185,38 +192,47 @@ struct AiriButton: View {
     var busy: Bool = false
     let action: () -> Void
 
-    @State private var pressed = false
+    @Environment(\.isEnabled) private var inheritedIsEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovering = false
-    @State private var presses = 0
+
+    private var isEffectivelyEnabled: Bool {
+        inheritedIsEnabled && !disabled && !busy
+    }
+
+    private var showsBusyState: Bool {
+        busy && inheritedIsEnabled
+    }
 
     private var surface: Color {
-        // Disabled reads as a grey control, not a faded coloured one. The old
-        // `opacity(0.5)` treatment turned a disabled destructive button into
-        // white-on-pale-pink — effectively invisible (worst in light mode).
-        // `busy` stays coloured: a spinner on a grey slab looked switched off.
-        if disabled && !busy { return Airi.neutral200.opacity(0.55) }
+        guard inheritedIsEnabled && (!disabled || showsBusyState) else {
+            return Airi.neutral200.opacity(0.55)
+        }
         switch variant {
-        case .primary: return Airi.primary.opacity(0.85)
+        case .primary: return Airi.actionBlue
         case .secondary: return Airi.neutral200.opacity(0.75)
-        case .destructive: return Airi.danger.opacity(0.85)
+        case .destructive: return Airi.actionRed
         }
     }
+
     private var foreground: Color {
-        if disabled && !busy { return Airi.neutral400 }
+        guard inheritedIsEnabled && (!disabled || showsBusyState) else { return Airi.neutral400 }
         return variant == .secondary ? Airi.neutral900 : Color.white
     }
 
     var body: some View {
-        Button(action: action) {
+        Button {
+            guard isEffectivelyEnabled else { return }
+            action()
+        } label: {
             HStack(spacing: Airi.space2) {
-                if busy {
+                if showsBusyState {
                     ProgressView()
                         .controlSize(.small)
                         .tint(foreground)
                 } else if let icon {
                     Image(systemName: icon)
                         .font(.system(size: 12, weight: .semibold))
-                        .symbolEffect(.bounce, value: presses)
                 }
                 Text(title).font(.system(size: 13, weight: .medium))
             }
@@ -226,23 +242,19 @@ struct AiriButton: View {
             .background(
                 RoundedRectangle(cornerRadius: Airi.radiusControl, style: .continuous)
                     .fill(surface)
-                    .brightness(hovering && !disabled ? 0.08 : 0)
+                    .brightness(hovering && isEffectivelyEnabled ? 0.04 : 0)
             )
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .disabled(disabled || busy)
-        .scaleEffect(pressed ? 0.95 : hovering && !disabled ? 1.02 : 1)
-        .shadow(color: Airi.primary.opacity(variant == .primary && hovering && !disabled ? 0.25 : 0),
-                radius: 8, y: 2)
-        .animation(Airi.hoverAnimation, value: pressed)
-        .animation(Airi.hoverAnimation, value: hovering)
-        .onHover { hovering = $0; if $0 { pressed = false } }
-        .simultaneousGesture(
-            DragGesture(minimumDistance: 0)
-                .onChanged { _ in if !disabled { pressed = true } }
-                .onEnded { _ in pressed = false; presses += 1 }
-        )
+        .buttonStyle(AiriPressFeedbackStyle(pressedOpacity: 0.86))
+        .disabled(!isEffectivelyEnabled)
+        .shadow(color: Airi.actionBlue.opacity(variant == .primary && hovering && isEffectivelyEnabled ? 0.12 : 0),
+                radius: 4, y: 1)
+        .onHover { hovering = $0 && isEffectivelyEnabled }
+        .animation(reduceMotion ? nil : Airi.hoverAnimation, value: hovering)
+        .onChange(of: isEffectivelyEnabled) { _, enabled in
+            if !enabled { hovering = false }
+        }
     }
 }
 
@@ -252,6 +264,19 @@ struct SettingsCard<Content: View>: View {
     var padding: CGFloat = Airi.space3
     @ViewBuilder let content: Content
 
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+
+    private var cardFill: Color {
+        reduceTransparency || colorSchemeContrast == .increased
+            ? Airi.prototypeOpaqueCardBackground
+            : Airi.prototypeCardBackground
+    }
+
+    private var cardBorder: Color {
+        colorSchemeContrast == .increased ? Color.primary.opacity(0.55) : Airi.prototypeSeparator
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: Airi.space3) {
             content
@@ -260,12 +285,12 @@ struct SettingsCard<Content: View>: View {
         .padding(padding)
         .background(
             RoundedRectangle(cornerRadius: Airi.radiusCard, style: .continuous)
-                .fill(Airi.cardBackground)
-                .shadow(color: .black.opacity(0.07), radius: 8, y: 3)
+                .fill(cardFill)
+                .shadow(color: .black.opacity(0.03), radius: 4, y: 1)
         )
         .overlay(
             RoundedRectangle(cornerRadius: Airi.radiusCard, style: .continuous)
-                .strokeBorder(Airi.neutral200.opacity(0.6), lineWidth: 1)
+                .strokeBorder(cardBorder, lineWidth: 1)
                 // Decorative border must not swallow clicks meant for the
                 // controls inside the card — on macOS 26 the stroke shape is
                 // hit-tested across its whole bounds, so buttons under it went
@@ -290,6 +315,19 @@ struct SettingsCard<Content: View>: View {
 struct GroupedCard<Content: View>: View {
     @ViewBuilder let content: Content
 
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+
+    private var cardFill: Color {
+        reduceTransparency || colorSchemeContrast == .increased
+            ? Airi.prototypeOpaqueCardBackground
+            : Airi.prototypeGroupedBackground
+    }
+
+    private var cardBorder: Color {
+        colorSchemeContrast == .increased ? Color.primary.opacity(0.55) : Airi.prototypeSeparator
+    }
+
     var body: some View {
         VStack(spacing: 0) { content }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -302,12 +340,12 @@ struct GroupedCard<Content: View>: View {
             .clipShape(RoundedRectangle(cornerRadius: Airi.radiusCard, style: .continuous))
             .background(
                 RoundedRectangle(cornerRadius: Airi.radiusCard, style: .continuous)
-                    .fill(Airi.cardBackground)
-                    .shadow(color: .black.opacity(0.07), radius: 8, y: 3)
+                    .fill(cardFill)
+                    .shadow(color: .black.opacity(0.03), radius: 4, y: 1)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: Airi.radiusCard, style: .continuous)
-                    .strokeBorder(Airi.neutral200.opacity(0.9), lineWidth: 1)
+                    .strokeBorder(cardBorder, lineWidth: 1)
                     .allowsHitTesting(false)
             )
             .overlay(alignment: .top) {
@@ -454,22 +492,46 @@ struct DotPattern: View {
 
 struct IconItemCard: View {
     let icon: String
+    /// Optional prototype artwork (runtime.js `icon()` names) drawn instead
+    /// of the SF Symbol — the dashboard's entry cards use the reference's
+    /// own glyphs so the native page reads like the approved HTML.
+    var prototypeIcon: PrototypeIconName? = nil
     let title: String
     let subtitle: String
     var metadata: String? = nil
     var tint: Color = Airi.primary
     let action: () -> Void
 
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+
+    private var cardFill: Color {
+        reduceTransparency || colorSchemeContrast == .increased
+            ? Airi.prototypeOpaqueCardBackground
+            : Airi.prototypeCardBackground
+    }
+
+    private var cardBorder: Color {
+        colorSchemeContrast == .increased ? Color.primary.opacity(0.55) : Airi.prototypeSeparator
+    }
+
     @State private var hovering = false
     @State private var appeared = false
-    @State private var pressed = false
     private let entranceIndex: Double
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isEnabled) private var isEnabled
 
-    init(icon: String, title: String, subtitle: String, metadata: String? = nil,
+    private var borderColor: Color {
+        if colorSchemeContrast == .increased { return Color.primary.opacity(0.65) }
+        return hovering && isEnabled ? tint.opacity(0.32) : Airi.prototypeSeparator
+    }
+
+    init(icon: String, prototypeIcon: PrototypeIconName? = nil, title: String,
+         subtitle: String, metadata: String? = nil,
          tint: Color = Airi.primary, entranceIndex: Double = 0,
          action: @escaping () -> Void) {
         self.icon = icon
+        self.prototypeIcon = prototypeIcon
         self.title = title
         self.subtitle = subtitle
         self.metadata = metadata
@@ -480,11 +542,9 @@ struct IconItemCard: View {
 
     var body: some View {
         Button(action: action) { cardContent }
-            .buttonStyle(.plain)
+            .buttonStyle(AiriPressFeedbackStyle(pressedOpacity: 0.9))
             .opacity(appeared || reduceMotion ? 1 : 0)
             .offset(y: appeared || reduceMotion ? 0 : 8)
-            .scaleEffect(reduceMotion ? 1 : (pressed ? 0.98 : hovering ? 1.01 : 1))
-            .animation(reduceMotion ? nil : Airi.hoverAnimation, value: pressed)
             .onAppear {
                 if reduceMotion {
                     appeared = true
@@ -494,13 +554,8 @@ struct IconItemCard: View {
                     }
                 }
             }
-            .onHover { hovering = $0 }
+            .onHover { hovering = $0 && isEnabled }
             .animation(reduceMotion ? nil : Airi.cardAnimation, value: hovering)
-            .simultaneousGesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { _ in pressed = true }
-                    .onEnded { _ in pressed = false }
-            )
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(Text("\(title). \(subtitle)"))
             .accessibilityAddTraits(.isButton)
@@ -510,17 +565,30 @@ struct IconItemCard: View {
     /// card to 132pt and parked a 64pt watermark glyph top-right, which left
     /// ~90pt of dead space under the copy and let long subtitles run into the
     /// illustration. Height is content-driven now; no watermark at all.
+    /// The tinted 26pt leading chip: prototype artwork when provided, the SF
+    /// Symbol otherwise.
+    private var chipGlyph: some View {
+        Group {
+            if let prototypeIcon {
+                PrototypeIcon(name: prototypeIcon, size: 16)
+                    .foregroundStyle(tint)
+            } else {
+                Image(systemName: icon)
+                    .font(.system(size: 14, weight: .medium))
+                    .symbolRenderingMode(.monochrome)
+                    .foregroundStyle(tint)
+            }
+        }
+        .frame(width: 26, height: 26)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(tint.opacity(0.12))
+        )
+    }
+
     private var cardContent: some View {
         HStack(alignment: .top, spacing: Airi.space3) {
-            Image(systemName: icon)
-                .font(.system(size: 14, weight: .medium))
-                .symbolRenderingMode(.monochrome)
-                .foregroundStyle(tint)
-                .frame(width: 26, height: 26)
-                .background(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(tint.opacity(0.12))
-                )
+            chipGlyph
 
             VStack(alignment: .leading, spacing: 2) {
                 if let metadata {
@@ -530,7 +598,7 @@ struct IconItemCard: View {
                 }
                 Text(title)
                     .font(Airi.emphasisFont)
-                    .foregroundStyle(hovering ? tint : Airi.neutral950)
+                    .foregroundStyle(hovering && isEnabled ? tint : Airi.neutral950)
                     .lineLimit(1)
                 Text(subtitle)
                     .font(Airi.captionFont)
@@ -552,20 +620,21 @@ struct IconItemCard: View {
         .background(
             ZStack {
                 RoundedRectangle(cornerRadius: Airi.radiusCard, style: .continuous)
-                    .fill(Airi.cardBackground)
-                DotPattern(opacity: hovering ? 0.8 : 0)
-                    .clipShape(RoundedRectangle(cornerRadius: Airi.radiusCard, style: .continuous))
+                    .fill(cardFill)
             }
         )
         .overlay(
             RoundedRectangle(cornerRadius: Airi.radiusCard, style: .continuous)
-                .strokeBorder(
-                    hovering ? tint.opacity(0.5) : Airi.neutral200.opacity(0.6),
-                    lineWidth: hovering ? 2 : 1
-                )
+                .strokeBorder(borderColor, lineWidth: colorSchemeContrast == .increased ? 1.5 : 1)
                 .allowsHitTesting(false)
         )
-        .shadow(color: Color.black.opacity(hovering ? 0.10 : 0), radius: 4, y: 4)
+        .overlay {
+            if hovering && isEnabled && !reduceMotion && colorSchemeContrast != .increased {
+                RoundedRectangle(cornerRadius: Airi.radiusCard, style: .continuous)
+                    .fill(tint.opacity(0.025))
+                    .allowsHitTesting(false)
+            }
+        }
     }
 }
 
@@ -639,28 +708,34 @@ struct EmptyStateCard: View {
     var actionTitle: String? = nil
     var action: (() -> Void)? = nil
 
-    @State private var floating = false
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+
+    private var cardFill: Color {
+        reduceTransparency || colorSchemeContrast == .increased
+            ? Airi.prototypeOpaqueCardBackground
+            : Airi.prototypeCardBackground
+    }
+
+    private var cardBorder: Color {
+        colorSchemeContrast == .increased ? Color.primary.opacity(0.65) : Airi.prototypeSeparator
+    }
 
     var body: some View {
         VStack(spacing: Airi.space2) {
             Image(systemName: icon)
                 .font(.system(size: 40, weight: .light))
                 .symbolRenderingMode(.hierarchical)
-                .foregroundStyle(Airi.neutral400)
-                .opacity(0.7)
-                .scaleEffect(floating ? 1.04 : 0.98)
-                .offset(y: floating ? -3 : 2)
-                .animation(.easeInOut(duration: 2.2).repeatForever(autoreverses: true),
-                           value: floating)
+                .foregroundStyle(colorSchemeContrast == .increased ? Color.primary : Airi.neutral500)
                 .padding(.bottom, 2)
             Text(title)
                 .font(Airi.emphasisFont)
-                .foregroundStyle(Airi.neutral900)
+                .foregroundStyle(Color.primary)
                 .multilineTextAlignment(.center)
             if !hint.isEmpty {
                 Text(hint)
                     .font(Airi.captionFont)
-                    .foregroundStyle(Airi.neutral500)
+                    .foregroundStyle(colorSchemeContrast == .increased ? Color.primary : Color.secondary)
                     .multilineTextAlignment(.center)
             }
             if let actionTitle, let action {
@@ -673,14 +748,13 @@ struct EmptyStateCard: View {
         .padding(.horizontal, Airi.space3)
         .background(
             RoundedRectangle(cornerRadius: Airi.radiusCard, style: .continuous)
-                .fill(Airi.cardBackground)
+                .fill(cardFill)
         )
         .overlay(
             RoundedRectangle(cornerRadius: Airi.radiusCard, style: .continuous)
-                .strokeBorder(Airi.neutral200.opacity(0.6), lineWidth: 1)
+                .strokeBorder(cardBorder, lineWidth: colorSchemeContrast == .increased ? 1.5 : 1)
                 .allowsHitTesting(false)
         )
-        .onAppear { floating = true }
     }
 }
 

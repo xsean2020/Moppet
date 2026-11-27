@@ -2,7 +2,7 @@
 
 > 版本：1.1（2026-11-13）
 > **后端说明**：macOS 15+ 默认使用 `MatePetNativeEngine`（RealityKit + VRMRealityKit），本文主要描述 WebView 兼容后端（macOS 14 回退）。原生后端规格见 [`MATE-PET-NATIVE.md`](MATE-PET-NATIVE.md)。
-> 适用范围：`Sources/MatePet/`、`Sources/Moppet/App/PetPanel.swift`、`Sources/Moppet/App/PetView.swift`、`Sources/Moppet/App/MatePetWander.swift`、`Sources/Moppet/App/PetShotProbe.swift`
+> 适用范围：`Sources/Moppet/Pet/`、`Sources/Moppet/App/PetPanel.swift`、`Sources/Moppet/App/PetView.swift`、`Sources/Moppet/App/MatePetWander.swift`、`Sources/Moppet/App/PetShotProbe.swift`
 > 目标读者：后续 AI agent / 工程师。按本文可 100% 复刻本模块的行为与实现。
 > 状态：已实现并通过 `swift build`、`--probe-pet-shot`（idle / celebrating / dance / sleeping / sad / chibi）、`--probe-pet-panel`。
 
@@ -16,7 +16,7 @@ MatePet 是 Moppet 的独立桌宠模块，使用 Mate-Engine 提供的 **`Zome.
 
 | 原则 | 说明 |
 | --- | --- |
-| 独立模块 | `MatePet` 是独立 SwiftPM target，不 import Moppet 的 Core / Brain / 清理代码 |
+| 独立模块 | `Pet` 是 Moppet 包内的独立 SwiftPM target，不 import Moppet 的 Core / Brain / 清理代码 |
 | 双后端 | `MatePetRendering` 协议统一宿主 API：macOS 15+ 原生 RealityKit，macOS 14 WebView 回退 |
 | 资源原样 | 直接使用 Mate-Engine 的 `Zome.vrm`，不转格式、不重烘焙模型 |
 | 单文件页面 | 所有 HTML/CSS/桌宠 JS 在 `mate-pet.html` 一个文件内；只有 three.js / three-vrm / VRM 作为外部静态资源 |
@@ -65,7 +65,7 @@ MatePet 是 Moppet 的独立桌宠模块，使用 Mate-Engine 提供的 **`Zome.
 
 ### §3.3 为什么大脑不放进 MatePet
 
-`PetBus` 里有流式回合、任务车道聚合、审批、并行任务等复杂状态；把它塞进渲染模块会让 MatePet 与 Moppet 的清理/网络/审批逻辑强耦合。保留 `PetBus` 在 app target，MatePet 只暴露小的 `MatePetEngine` API，符合“独立模块”。
+`PetBus` 里有流式回合、任务车道聚合、审批、并行任务等复杂状态；把它塞进渲染模块会让 `Pet` 与 Moppet 的清理/网络/审批逻辑强耦合。保留 `PetBus` 在 app target，`Pet` 只暴露小的 `MatePetEngine` API，符合“独立模块”。
 
 ---
 
@@ -86,7 +86,7 @@ MatePet 是 Moppet 的独立桌宠模块，使用 Mate-Engine 提供的 **`Zome.
 └───────────────┬────────────────────────────────────────────────────────────┘
                 │ WKWebView + JS bridge
                 ▼
-┌──────────────────────────── MatePet（独立 target） ───────────────────────┐
+┌────────────────────────────── Pet（独立 target） ─────────────────────────┐
 │ MatePetEngine                                                             │
 │   ├─ MatePetAssetServer（127.0.0.1 随机端口只读静态服务）                   │
 │   ├─ WKWebView（透明、无滚动、无缩放、message handler "matePet"）           │
@@ -102,21 +102,21 @@ MatePet 是 Moppet 的独立桌宠模块，使用 Mate-Engine 提供的 **`Zome.
 
 | 文件 | 职责 |
 | --- | --- |
-| `Package.swift` | 新增 `MatePet` target；`.copy("Resources")` |
-| `Sources/MatePet/MatePetState.swift` | `MatePetState` / `MatePetAction` / `MatePetHitRegion` / `MatePetEvent` / `MatePetSettings` |
-| `Sources/MatePet/MatePetEngine.swift` | 引擎门面、WKWebView、JS 命令队列、事件解码、`onSnapshot` |
-| `Sources/MatePet/MatePetAssetServer.swift` | 回环静态 HTTP 服务 |
-| `Sources/MatePet/MatePetSceneView.swift` | SwiftUI 承载视图 |
-| `Sources/MatePet/MatePetInteractionView.swift` | AppKit 交互层 + 面板拖拽 |
-| `Sources/MatePet/Resources/mate-pet.html` | 页面、CSS、three/three-vrm 初始化、骨骼动画、状态机、音频、粒子、桥 |
-| `Sources/MatePet/Resources/Zome.vrm` | Mate-Engine 角色（26 MB） |
-| `Sources/MatePet/Resources/Animations/*.vrma` | Unity 离线烘焙的 18 个 Humanoid 动画 |
-| `Sources/MatePet/Resources/vendor/three.module.js` | three.js r180（`three.core.js` 为同目录依赖） |
-| `Sources/MatePet/Resources/vendor/three-vrm.module.js` | three-vrm 3.4.2 bundle |
-| `Sources/MatePet/Resources/vendor/jsm/loaders/GLTFLoader.js` | GLTFLoader |
-| `Sources/MatePet/Resources/vendor/jsm/utils/BufferGeometryUtils.js` | GLTFLoader 依赖 |
-| `Sources/MatePet/Resources/vendor/licenses/*` | MIT 文本 |
-| `Sources/MatePet/Resources/THIRD_PARTY_NOTICES.md` | 许可证与 Zome 再分发警告 |
+| `Package.swift` | 新增 `Pet` target（`Sources/Moppet/Pet`）；`.copy("Resources")` |
+| `Sources/Moppet/Pet/PetState.swift` | `MatePetState` / `MatePetAction` / `MatePetHitRegion` / `MatePetEvent` / `MatePetSettings` |
+| `Sources/Moppet/Pet/PetEngine.swift` | 引擎门面、WKWebView、JS 命令队列、事件解码、`onSnapshot` |
+| `Sources/Moppet/Pet/PetAssetServer.swift` | 回环静态 HTTP 服务 |
+| `Sources/Moppet/Pet/PetSceneView.swift` | SwiftUI 承载视图 |
+| `Sources/Moppet/Pet/PetInteractionView.swift` | AppKit 交互层 + 面板拖拽 |
+| `Sources/Moppet/Pet/Resources/mate-pet.html` | 页面、CSS、three/three-vrm 初始化、骨骼动画、状态机、音频、粒子、桥 |
+| `Sources/Moppet/Pet/Resources/Zome.vrm` | Mate-Engine 角色（26 MB） |
+| `Sources/Moppet/Pet/Resources/Animations/*.vrma` | Unity 离线烘焙的 18 个 Humanoid 动画 |
+| `Sources/Moppet/Pet/Resources/vendor/three.module.js` | three.js r180（`three.core.js` 为同目录依赖） |
+| `Sources/Moppet/Pet/Resources/vendor/three-vrm.module.js` | three-vrm 3.4.2 bundle |
+| `Sources/Moppet/Pet/Resources/vendor/jsm/loaders/GLTFLoader.js` | GLTFLoader |
+| `Sources/Moppet/Pet/Resources/vendor/jsm/utils/BufferGeometryUtils.js` | GLTFLoader 依赖 |
+| `Sources/Moppet/Pet/Resources/vendor/licenses/*` | MIT 文本 |
+| `Sources/Moppet/Pet/Resources/THIRD_PARTY_NOTICES.md` | 许可证与 Zome 再分发警告 |
 | `Sources/Moppet/App/MatePetWander.swift` | 原生 NSPanel 漫步控制 |
 | `Sources/Moppet/App/PetShotProbe.swift` | `--probe-pet-shot` 截图探针 |
 | `docs/MATE-PET-MODULE.md` | 本文 |
@@ -144,14 +144,14 @@ mate-pet.html
 | `swift run Moppet` | 启动 GUI（主窗口 + MatePet 桌宠 + 菜单栏） |
 | `.build/debug/Moppet --probe-pet-shot <png> [w] [h] [state] [chibi]` | 离屏渲染桌宠 PNG；`state` 可为 idle/thinking/talking/scanning/cleaning/celebrating/sleeping/sad/dance |
 | `.build/debug/Moppet --probe-pet-panel` | 检查气泡变宽/变高时面板仍在屏幕内 |
-| `./scripts/make-app.sh` | release 打包；会复制 `Moppet_Moppet.bundle` 与 `Moppet_MatePet.bundle`，并写入 ATS `NSAllowsLocalNetworking` |
+| `./scripts/make-app.sh` | release 打包；会复制 `Moppet_Moppet.bundle` 与 `Moppet_Pet.bundle`，并写入 ATS `NSAllowsLocalNetworking` |
 
 ### §5.1 打包注意
 
 `scripts/make-app.sh` 必须同时复制两个 resource bundle：
 
 ```sh
-for bundle in Moppet_Moppet.bundle Moppet_MatePet.bundle; do
+for bundle in Moppet_Moppet.bundle Moppet_Pet.bundle; do
   if [ -d "$ROOT/.build/release/$bundle" ]; then
     cp -R "$ROOT/.build/release/$bundle" "$APP/Contents/Resources/"
   fi
@@ -625,7 +625,7 @@ HTML 解析
 | `hide()` | `engine.setPaused(true)`；停止漫步；`orderOut` |
 | 菜单 Hide | `hideWithAnimation()`：`play(.hide)` + 0.9s 后 hide（页面 `hideFinished` 也可能提前 hide） |
 | 窗口移动 | 观察 `didMoveNotification`，节流 0.4s 保存 frame |
-| 尺寸变更 | `applySizeScale` 保持右下角锚点；webView 自动 resize，页面 `resize` 重算相机 |
+| 尺寸变更 | `applySizeScale` 记录宠物脚底 + 水平中心的屏幕锚点，由 `syncPanelSize` 按该锚点原地缩放（不夹屏幕边界、不钉右边缘）；webView 自动 resize，页面 `resize` 重算相机 |
 
 ### §11.5 漫步（MatePetWander）
 
@@ -822,7 +822,7 @@ swift build
 
 ## §17 复刻步骤（给其他 AI agent）
 
-1. **建 target**：`Package.swift` 增加 `MatePet`，依赖无第三方 SwiftPM；`.copy("Resources")`。
+1. **建 target**：`Package.swift` 增加 `Pet`（路径 `Sources/Moppet/Pet`，Moppet target `exclude: ["Pet"]`）；`.copy("Resources")`。
 2. **复制资源**：`Zome.vrm`、`three.module.js`、`three.core.js`、`three-vrm.module.js`、`jsm/loaders/GLTFLoader.js`、`jsm/utils/BufferGeometryUtils.js`。
 3. **写 `mate-pet.html`**：
    - import map（`three` / `three/addons/`）；
@@ -844,7 +844,7 @@ swift build
 
 | 编号 | 项目 | 状态 |
 | --- | --- | --- |
-| 1 | `MatePet` 独立 target，不 import Moppet | ✅ |
+| 1 | `Pet` 独立 target，不 import Moppet | ✅ |
 | 2 | `Zome.vrm` 原样加载，含 humanoid/blendshape/springBone | ✅ |
 | 3 | three.js r180 + three-vrm 3.4.2 本地 vendored，无 CDN | ✅ |
 | 4 | 本地 loopback HTTP 服务（安全白名单/路径校验） | ✅ |
@@ -880,8 +880,8 @@ swift build
 
 | 文件 | 变更 |
 | --- | --- |
-| `Package.swift` | 新增 `MatePet` target + app dependency；移除旧 `Resources/pet` |
-| `Sources/MatePet/**` | 新增整个模块 |
+| `Package.swift` | 新增 `Pet` target + app dependency；移除旧 `Resources/pet` |
+| `Sources/Moppet/Pet/**` | 新增整个模块 |
 | `Sources/Moppet/App/PetView.swift` | 移除 SceneKit `MolePuppet` / `PetSceneBridge` / `MoleSceneView` / 旧 `PetInteractionView`；接入 `MatePetSceneView` + `MatePetInteractionView`；新增菜单动作与 `PetState` 映射 |
 | `Sources/Moppet/App/PetPanel.swift` | 持有 `MatePetEngine`；页面 ready 显示；hide/show 暂停；`hideWithAnimation`；移动保存节流；移除 `SceneReadyCoordinator` |
 | `Sources/Moppet/App/MatePetWander.swift` | 新增漫步 |

@@ -18,30 +18,31 @@ let package = Package(
         .package(url: "https://github.com/kishikawakatsumi/KeychainAccess.git", from: "4.2.2"),
         // Launch at login (SMAppService) for the desktop pet.
         .package(url: "https://github.com/sindresorhus/LaunchAtLogin-Modern.git", from: "1.1.0"),
-        // Swift-native VRM parser + RealityKit renderer. The RealityKit
-        // product is gated to macOS 15 by its own @available annotations;
-        // MatePet keeps a WKWebView fallback for macOS 14.
-        .package(url: "https://github.com/tattn/VRMKit.git", from: "0.11.0"),
+        // Swift-native VRM parser + RealityKit renderer. Keep the pinned
+        // 0.11.0 source in Vendor so the VRM0 collider coordinate fix and
+        // its regression tests survive SwiftPM checkout refreshes.
+        .package(path: "Vendor/VRMKit"),
     ],
     targets: [
-        // Desktop-pet avatar engine, kept independent of the app's Brain /
-        // cleaning / network modules. macOS 15+ uses RealityKit/VRMRealityKit;
-        // macOS 14 falls back to WKWebView + three-vrm. Moppet only feeds it
-        // `PetBus` state and user intent.
+        // Desktop-pet avatar engine (Pet), a self-contained submodule that
+        // lives under the Moppet sources but stays independent of the app's
+        // Brain / cleaning / network modules. macOS 15+ uses
+        // RealityKit/VRMRealityKit; macOS 14 falls back to WKWebView +
+        // three-vrm. Moppet only feeds it `PetBus` state and user intent.
         .target(
-            name: "MatePet",
+            name: "Pet",
             dependencies: [
                 .product(name: "VRMKit", package: "VRMKit"),
                 .product(name: "VRMRealityKit", package: "VRMKit"),
             ],
-            path: "Sources/MatePet",
+            path: "Sources/Moppet/Pet",
             resources: [.copy("Resources")],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
         .executableTarget(
             name: "Moppet",
             dependencies: [
-                .target(name: "MatePet"),
+                .target(name: "Pet"),
                 .product(name: "SwiftAISDK", package: "swift-ai-sdk"),
                 .product(name: "OpenAIProvider", package: "swift-ai-sdk"),
                 .product(name: "OpenAICompatibleProvider", package: "swift-ai-sdk"),
@@ -56,11 +57,16 @@ let package = Package(
                 .product(name: "LaunchAtLogin", package: "LaunchAtLogin-Modern"),
             ],
             path: "Sources/Moppet",
+            // `Sources/Moppet/Pet` is its own SwiftPM target (module `Pet`),
+            // so keep it out of the executable target's source list.
+            exclude: ["Pet"],
             resources: [
                 // airi's emotion stickers (MIT) — chat avatar reacts to pet state.
                 .copy("Resources/stickers"),
-                // Brand icon for the sidebar / title bar (full app icon).
-                .process("Resources/brand.png"),
+                // Menu-bar / brand mark: the prototype's dialogue-M vector
+                // template (design/menu-icon). Loaded as an NSImage template
+                // so macOS tints it for light/dark/selected.
+                .process("Resources/moppet-menu-template.pdf"),
             ],
             // Pin OUR target to Swift 5 language mode explicitly. The code is
             // written for Swift 5 semantics (lock-guarded static state, no

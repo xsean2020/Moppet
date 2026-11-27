@@ -300,7 +300,7 @@ struct UninstallView: View {
 
     /// Per-app body of `relatedDataBytes`, unchanged from the unbounded
     /// version: one relatedFiles pass, deletable rows summed to bytes.
-    private static func userDataBytes(_ app: UninstallEngine.AppEntry) -> (String, Int64) {
+    nonisolated private static func userDataBytes(_ app: UninstallEngine.AppEntry) -> (String, Int64) {
         let files = UninstallEngine.relatedFiles(appName: app.name, bundleID: app.bundleID)
         let bytes = files
             .filter { UninstallEngine.isDeletableRelated($0, bundleID: app.bundleID) }

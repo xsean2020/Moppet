@@ -59,22 +59,36 @@ public final class MatePetInteractionNSView: NSView {
     var onInteraction: (() -> Void)?
     var buildMenu: (() -> NSMenu)?
 
-    private var mouseDownPoint: NSPoint = .zero
-    private var dragOrigin: NSPoint?
+    /// Identity is the token: an async hit result may only finish this gesture.
+    private final class Gesture {
+        let engine: any MatePetRendering
+        let downPoint: NSPoint
+        let dragOrigin: NSPoint?
+        var lastSampleTime: TimeInterval
+        var lastSamplePoint: NSPoint
+        var lastSentTime: TimeInterval = 0
+        var lastSentPoint: NSPoint
+        var velocity: (x: Double, y: Double) = (0, 0)
+        var hitResolved = false
+        var hit = false
+        var region: MatePetHitRegion?
+        var dragStarted = false
+        var up: (moved: CGFloat, timestamp: TimeInterval, clickCount: Int)?
+
+        init(engine: any MatePetRendering, point: NSPoint, origin: NSPoint?, timestamp: TimeInterval) {
+            self.engine = engine
+            downPoint = point
+            dragOrigin = origin
+            lastSampleTime = timestamp
+            lastSamplePoint = point
+            lastSentPoint = point
+        }
+    }
+
+    private var gesture: Gesture?
     private var pendingSingleClick: DispatchWorkItem?
-
-    private var lastDragSampleTime: TimeInterval = 0
-    private var lastDragSamplePoint: NSPoint = .zero
-    private var lastDragSentTime: TimeInterval = 0
-    private var lastDragSentPoint: NSPoint = .zero
-    private var velocity: (x: Double, y: Double) = (0, 0)
-
     private var lastPokeTime: TimeInterval = 0
     private var headPokeCount = 0
-    /// mouseDown 命中检测结果（down 与 up 同点位）：命中才进入拖拽姿态与
-    /// 点击语义；未命中仅保留面板移动。
-    private var mouseDownOnModel = false
-    private var mouseDownRegion: MatePetHitRegion?
 
     public override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     public override var mouseDownCanMoveWindow: Bool { false }
@@ -136,102 +150,117 @@ public final class MatePetInteractionNSView: NSView {
     }
 
     public override func mouseDown(with event: NSEvent) {
-        mouseDownPoint = NSEvent.mouseLocation
-        dragOrigin = panel?.frame.origin
-        lastDragSamplePoint = mouseDownPoint
-        lastDragSampleTime = event.timestamp
-        lastDragSentPoint = mouseDownPoint
-        lastDragSentTime = 0
-        velocity = (0, 0)
+        // Superseding a gesture invalidates its pending hit result and balances
+        // any hold already started on that gesture's renderer.
+        if let previous = gesture, previous.dragStarted {
+            previous.engine.dragEnded(vx: 0, vy: 0)
+        }
+        gesture = nil
         pendingSingleClick?.cancel()
         onInteraction?()
-        engine?.audioUnlock()
-        // 命中检测先行：只有射线打到模型本体才进入拖拽姿态（dragBegan 的
-        // 抬臂姿势在未命中点击下就是「触发交互」的误触源）。面板移动不受
-        // 此门控——mouseDragged 的 setFrameOrigin 走自己的通路。
-        mouseDownOnModel = false
-        mouseDownRegion = nil
+        guard let engine else { return }
+        engine.audioUnlock()
+        let current = Gesture(engine: engine, point: screenPoint(for: event),
+                              origin: panel?.frame.origin, timestamp: event.timestamp)
+        gesture = current
         let point = convert(event.locationInWindow, from: nil)
         let w = max(1, bounds.width)
         let h = max(1, bounds.height)
         let ndcX = Double(point.x / w) * 2 - 1
         let ndcY = (1 - Double(point.y / h)) * 2 - 1
         let aspect = Double(w / h)
-        guard let engine else { return }
-        engine.hitTest(ndcX: ndcX, ndcY: ndcY, aspect: aspect) { [weak self] hit, region in
-            guard let self else { return }
-            self.mouseDownOnModel = hit
-            self.mouseDownRegion = hit ? region : nil
-            if hit { self.engine?.dragBegan() }
+        engine.hitTest(ndcX: ndcX, ndcY: ndcY, aspect: aspect) { [weak self, weak current] hit, region in
+            guard let self, let current, self.gesture === current,
+                  !current.hitResolved else { return }
+            current.hitResolved = true
+            current.hit = hit
+            current.region = hit ? region : nil
+            if hit {
+                current.dragStarted = true
+                current.engine.dragBegan()
+                // Movement can precede a WebKit reply. Replay its accumulated
+                // delta before the pending release so a short drag keeps sway.
+                let dx = current.lastSamplePoint.x - current.lastSentPoint.x
+                let dy = current.lastSamplePoint.y - current.lastSentPoint.y
+                if dx != 0 || dy != 0 {
+                    current.engine.dragMoved(dx: Double(dx), dy: Double(dy))
+                    current.lastSentPoint = current.lastSamplePoint
+                }
+            }
+            if current.up != nil { self.finishGesture(current) }
         }
     }
 
-    public override func mouseDragged(with event: NSEvent) {
-        guard let panel, let dragOrigin else { return }
-        let now = NSEvent.mouseLocation
-        let dx = now.x - mouseDownPoint.x
-        let dy = now.y - mouseDownPoint.y
-        panel.setFrameOrigin(NSPoint(x: dragOrigin.x + dx, y: dragOrigin.y + dy))
-        // 面板移动不受命中门控（拖空白角落也能搬宠物）；喂给页面的
-        // 拖拽姿态/摆尾弹簧才门控。
-        guard mouseDownOnModel else { return }
-
-        // Velocity in points/second, using NSEvent's monotonic timestamp.
-        let dt = event.timestamp - lastDragSampleTime
-        if dt > 0.0001 {
-            let vx = Double((now.x - lastDragSamplePoint.x) / CGFloat(dt))
-            let vy = Double((now.y - lastDragSamplePoint.y) / CGFloat(dt))
-            velocity = (velocity.x * 0.35 + vx * 0.65, velocity.y * 0.35 + vy * 0.65)
-            lastDragSampleTime = event.timestamp
-            lastDragSamplePoint = now
+    /// Event coordinates stay deterministic for queued/synthetic events and
+    /// remain in screen space when dragging moves the panel underneath them.
+    private func screenPoint(for event: NSEvent) -> NSPoint {
+        if let window = event.window ?? window {
+            return window.convertPoint(toScreen: event.locationInWindow)
         }
+        return event.locationInWindow
+    }
 
-        // 60 Hz is plenty for the sway spring; sending every trackpad event
-        // would spam evaluateJavaScript across the WebKit bridge.
-        if lastDragSentTime == 0 || event.timestamp - lastDragSentTime >= 1.0 / 60.0 {
-            lastDragSentTime = event.timestamp
-            let step = NSEvent.mouseLocation
-            engine?.dragMoved(dx: Double(step.x - lastDragSentPoint.x),
-                              dy: Double(step.y - lastDragSentPoint.y))
-            lastDragSentPoint = step
+    public override func mouseDragged(with event: NSEvent) {
+        guard let current = gesture, current.up == nil else { return }
+        let now = screenPoint(for: event)
+        if let panel, let origin = current.dragOrigin {
+            panel.setFrameOrigin(NSPoint(x: origin.x + now.x - current.downPoint.x,
+                                        y: origin.y + now.y - current.downPoint.y))
+        }
+        // Sample even while hitTest is pending, otherwise a drag that ends
+        // before the reply loses its release velocity.
+        let dt = event.timestamp - current.lastSampleTime
+        if dt > 0.0001 {
+            let vx = Double((now.x - current.lastSamplePoint.x) / CGFloat(dt))
+            let vy = Double((now.y - current.lastSamplePoint.y) / CGFloat(dt))
+            current.velocity = (current.velocity.x * 0.35 + vx * 0.65,
+                                current.velocity.y * 0.35 + vy * 0.65)
+        }
+        current.lastSampleTime = event.timestamp
+        current.lastSamplePoint = now
+        guard current.dragStarted else { return }
+
+        // 60 Hz is plenty for the sway spring.
+        if current.lastSentTime == 0 || event.timestamp - current.lastSentTime >= 1.0 / 60.0 {
+            current.lastSentTime = event.timestamp
+            current.engine.dragMoved(dx: Double(now.x - current.lastSentPoint.x),
+                                     dy: Double(now.y - current.lastSentPoint.y))
+            current.lastSentPoint = now
         }
     }
 
     public override func mouseUp(with event: NSEvent) {
+        guard let current = gesture, current.up == nil else { return }
         pendingSingleClick?.cancel()
-        let moved = hypot(NSEvent.mouseLocation.x - mouseDownPoint.x,
-                          NSEvent.mouseLocation.y - mouseDownPoint.y)
+        let point = screenPoint(for: event)
+        current.up = (hypot(point.x - current.downPoint.x, point.y - current.downPoint.y),
+                      event.timestamp, event.clickCount)
         clampPanelOnScreen()
+        // A quick up must wait for its own hit result, not discard the tap or
+        // leave a late dragBegan without a matching dragEnded.
+        if current.hitResolved { finishGesture(current) }
+    }
 
-        let downOnModel = mouseDownOnModel
-        let downRegion = mouseDownRegion
-        mouseDownOnModel = false
-        mouseDownRegion = nil
-        if moved >= 6 {
-            if downOnModel { engine?.dragEnded(vx: velocity.x, vy: velocity.y) }
-            return
+    private func finishGesture(_ current: Gesture) {
+        guard gesture === current, let up = current.up else { return }
+        gesture = nil
+        if current.dragStarted {
+            current.engine.dragEnded(vx: up.moved >= 6 ? current.velocity.x : 0,
+                                     vy: up.moved >= 6 ? current.velocity.y : 0)
         }
-
-        // Tap: drop the drag hold first so the poke pose is not competing
-        // with the drag pose, then dispatch the host's click semantics.
-        if downOnModel { engine?.dragEnded(vx: 0, vy: 0) }
-
-        // 命中态在 mouseDown 的 hitTest 里判定并存下（down 与 up 同点位）；
-        // 未命中模型的抬起：无 poke/无 onTap/无拖拽收尾——纯面板移动。
-        guard downOnModel, let region = downRegion else { return }
-        let now = event.timestamp
-        if region == .head && now - lastPokeTime < 1.6 {
+        guard up.moved < 6, current.hit, let region = current.region else { return }
+        if region == .head && up.timestamp - lastPokeTime < 1.6 {
             headPokeCount += 1
         } else {
             headPokeCount = 1
         }
-        lastPokeTime = now
-        engine?.poke(region: region, count: headPokeCount)
+        lastPokeTime = up.timestamp
+        current.engine.poke(region: region, count: headPokeCount)
         if headPokeCount >= 3 {
-            engine?.play(.pet)
+            current.engine.play(.pet)
         }
 
-        if event.clickCount >= 2 {
+        if up.clickCount >= 2 {
             onDoubleTap?()
         } else {
             let task = DispatchWorkItem { [weak self] in self?.onTap?() }

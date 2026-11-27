@@ -119,6 +119,11 @@ struct ChatView: View {
     /// the composer's body, and the chat body re-evaluates on every streamed
     /// token (dozens of times per second while an answer is being written).
     @State private var providerProfiles: [AIProviderProfile] = []
+    @State private var sidebarVisible = true
+    @State private var sessionSearch = ""
+    @State private var showingAgentSettings = false
+    @State private var confirmingStopAll = false
+    @AppStorage(L10n.languageKey) private var assistantLanguage = "system"
     @FocusState private var inputFocused: Bool
     @Environment(\.openWindow) private var openWindow
     @Environment(\.dismiss) private var dismiss
@@ -135,11 +140,14 @@ struct ChatView: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            sessionSidebar
-            Divider().overlay(Airi.neutral200)
+            if sidebarVisible {
+                sessionSidebar
+                Divider()
+            }
             mainColumn
         }
-        .background(WindowVibrancy())
+        .background(Color(nsColor: .windowBackgroundColor))
+        .tint(.accentColor)
         .background(WindowIdentifierTagger(id: WindowRouter.chatWindowID))
         .frame(minWidth: 760, minHeight: 560)
         .sheet(item: $sessionToDelete) { info in
@@ -150,6 +158,16 @@ struct ChatView: View {
         }
         .sheet(item: $confirmingSessionSwitch) { intent in
             sessionSwitchConfirm()
+        }
+        .confirmationDialog(assistantText("Stop work in all chats?", "停止所有会话中的工作？"),
+                            isPresented: $confirmingStopAll, titleVisibility: .visible) {
+            Button(assistantText("Stop all chats and tasks", "停止全部会话与任务"), role: .destructive) {
+                stopAssistantWork()
+            }
+            Button(L("Cancel"), role: .cancel) {}
+        } message: {
+            Text(assistantText("This cancels the current conversation, all parallel tasks (including other chats), and queued follow-ups.",
+                               "将取消当前对话、所有并行任务（包括其它会话的任务）及排队追问。"))
         }
         .sheet(item: approvalBinding) { request in
             ApprovalSheet(request: request,
@@ -209,6 +227,10 @@ struct ChatView: View {
             // snapshot the picker reads (see `providerProfiles`).
             providerProfiles = AIProviderRegistry.load()
         }
+        .onChange(of: brain.sessionID) { _, _ in
+            draft = ""
+            attachments = []
+        }
         .onChange(of: store.currentSessionID) { _, _ in
             notices = []
             // Per-offset expand/collapse state must not leak into the next
@@ -228,67 +250,128 @@ struct ChatView: View {
     // MARK: - Session sidebar
 
     private var sessionSidebar: some View {
-        VStack(spacing: 0) {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Label(assistantText("Assistant", "智能助手"), systemImage: "bubble.left.and.bubble.right")
+                    .font(Airi.captionFont.weight(.semibold))
+                Spacer(minLength: 0)
+                Button { sidebarVisible = false } label: {
+                    Image(systemName: "sidebar.left")
+                        .frame(width: 26, height: 26)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .help(assistantText("Hide conversations", "收起会话栏"))
+                .accessibilityLabel(assistantText("Hide conversations", "收起会话栏"))
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 18)
+            .padding(.bottom, 16)
+
+            Button { confirmSessionSwitch(.new) } label: {
+                Label(L("New chat"), systemImage: "square.and.pencil")
+                    .font(Airi.captionFont.weight(.medium))
+                    .frame(maxWidth: .infinity, minHeight: 30, alignment: .leading)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.regular)
+            .padding(.horizontal, 12)
+            .keyboardShortcut("n", modifiers: [.command])
+
             HStack(spacing: 6) {
-                Image(systemName: "bubble.left.and.bubble.right.fill")
-                    .font(Airi.captionFont)
-                    .foregroundStyle(Airi.primary)
-                Text(L("Chats"))
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(Airi.neutral950)
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                TextField(assistantText("Search recent chats", "搜索最近会话"), text: $sessionSearch)
+                    .textFieldStyle(.plain)
+                    .accessibilityLabel(assistantText("Search recent chats", "搜索最近会话"))
+                if !sessionSearch.isEmpty {
+                    Button { sessionSearch = "" } label: { Image(systemName: "xmark.circle.fill") }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.secondary)
+                        .accessibilityLabel(assistantText("Clear search", "清除搜索"))
+                }
+            }
+            .font(Airi.footnoteFont)
+            .padding(8)
+            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 7))
+            .padding(.horizontal, 12)
+            .padding(.top, 10)
+
+            HStack {
+                Text(assistantText("Recent conversations", "最近会话"))
+                    .font(Airi.footnoteFont.weight(.medium))
+                    .foregroundStyle(.secondary)
                 Spacer()
                 Button {
                     selectMode.toggle()
                     selectedSessions = []
                 } label: {
-                    Image(systemName: "checklist")
-                        .font(Airi.captionFont)
-                        .foregroundStyle(selectMode ? Airi.primary : Airi.neutral400)
+                    Image(systemName: selectMode ? "checkmark.circle.fill" : "checklist")
+                        .frame(width: 26, height: 26)
                 }
                 .buttonStyle(.plain)
+                .foregroundStyle(selectMode ? Color.accentColor : Color.secondary)
                 .help(L("Select sessions"))
-                Button {
-                    confirmSessionSwitch(.new)
-                } label: {
-                    Image(systemName: "plus.circle.fill")
-                        .font(.system(size: 14))
-                        .foregroundStyle(Airi.primary)
-                }
-                .buttonStyle(.plain)
-                .help(L("New chat"))
+                .accessibilityLabel(L("Select sessions"))
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            Divider().overlay(Airi.neutral200.opacity(0.5))
-            if selectMode {
-                batchActionBar
-                Divider().overlay(Airi.neutral200.opacity(0.5))
-            }
+            .padding(.horizontal, 16)
+            .padding(.top, 16)
+            if selectMode { batchActionBar }
 
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 2) {
-                    ForEach(store.sessions) { info in
-                        sessionRow(info)
-                    }
-                    if store.sessions.isEmpty {
-                        Text(L("No sessions yet"))
-                            .font(Airi.captionFont)
-                            .foregroundStyle(Airi.neutral500)
+                LazyVStack(alignment: .leading, spacing: 4) {
+                    ForEach(filteredSessions) { info in sessionRow(info) }
+                    if filteredSessions.isEmpty {
+                        Text(sessionSearch.isEmpty ? L("No sessions yet")
+                             : assistantText("No matching recent chats", "没有匹配的最近会话"))
+                            .font(Airi.footnoteFont)
+                            .foregroundStyle(.secondary)
                             .padding(12)
                     }
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 6)
             }
-            Spacer()
-            Divider().overlay(Airi.neutral200.opacity(0.5))
+            .frame(maxHeight: .infinity)
+            Divider()
+            directorySummary
+            Divider()
             Text(footerCountText)
                 .font(Airi.caption2Font)
-                .foregroundStyle(Airi.neutral500)
-                .padding(.vertical, 8)
+                .foregroundStyle(.secondary)
+                .padding(12)
         }
-        .frame(width: 208)
-        .background(.ultraThinMaterial)
+        .frame(width: 224)
+        .background(.regularMaterial)
+    }
+
+    private var filteredSessions: [ChatSessionStore.SessionInfo] {
+        let query = sessionSearch.trimmingCharacters(in: .whitespacesAndNewlines)
+        return query.isEmpty ? store.sessions : store.sessions.filter {
+            $0.title.localizedStandardContains(query)
+        }
+    }
+
+    private var directorySummary: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label(assistantText("Working directory", "当前工作目录"), systemImage: "folder")
+                .font(Airi.footnoteFont.weight(.medium))
+            Text(brain.cwd)
+                .font(Airi.monoCaption2Font)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+                .truncationMode(.middle)
+                .textSelection(.enabled)
+                .help(brain.cwd)
+            Button(assistantText("Choose directory…", "选择目录…")) { chooseWorkingDirectory() }
+                .font(Airi.footnoteFont)
+                .disabled(brain.isRunning || store.scheduler.hasActive)
+            Text(assistantText("Single directory · Workspace projects are not connected.",
+                               "单一工作目录 · 尚未接入 Workspace 项目管理。"))
+                .font(Airi.caption2Font)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(14)
     }
 
     /// True on-disk session count; the sidebar list is only the recent
@@ -345,15 +428,15 @@ struct ChatView: View {
                     .font(Airi.caption2Font)
                     .foregroundStyle(isActive ? Airi.primary : Airi.neutral400)
             }
-            VStack(alignment: .leading, spacing: 1) {
+            VStack(alignment: .leading, spacing: 4) {
                 Text(info.title)
-                    .font(.system(size: 11, weight: isActive || isSelected ? .medium : .regular))
-                    .foregroundStyle(isActive || isSelected ? Airi.primary : Airi.neutral800)
+                    .font(Airi.captionFont.weight(isActive || isSelected ? .medium : .regular))
+                    .foregroundStyle(.primary)
                     .lineLimit(1)
                     .truncationMode(.tail)
-                Text(L10n.date(info.date))
+                Text(L10n.relativeDate(info.date))
                     .font(Airi.caption2Font)
-                    .foregroundStyle(Airi.neutral500)
+                    .foregroundStyle(.secondary)
             }
             Spacer(minLength: 0)
             let attention = TaskLedger.shared.attentionCount(for: info.id)
@@ -379,12 +462,12 @@ struct ChatView: View {
                 .help(L("Delete session"))
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 10)
         .background(
             RoundedRectangle(cornerRadius: 8)
-                .fill(isActive ? Airi.primary.opacity(0.1)
-                      : isSelected ? Airi.primary.opacity(0.06) : Color.clear)
+                .fill(isActive ? Color.accentColor.opacity(0.12)
+                      : isSelected ? Color.accentColor.opacity(0.06) : Color.clear)
         )
         .contentShape(Rectangle())
         .onTapGesture {
@@ -425,7 +508,8 @@ struct ChatView: View {
     /// 切会话确认（§5.10，复用 deletionConfirm 模式）：有运行中任务/排队
     /// 人消息时，切换/新建先把"切换即取消"讲清楚。
     private func confirmSessionSwitch(_ intent: SessionSwitchIntent) {
-        if store.scheduler.hasActive {
+        if case .resume(let info) = intent, info.id == store.currentSessionID { return }
+        if brain.isRunning || store.scheduler.hasActive || !draft.isEmpty || !attachments.isEmpty {
             confirmingSessionSwitch = intent
         } else {
             performSessionSwitch(intent)
@@ -433,6 +517,10 @@ struct ChatView: View {
     }
 
     private func performSessionSwitch(_ intent: SessionSwitchIntent) {
+        // Drafts and images must never silently enter another conversation.
+        draft = ""
+        attachments = []
+        sessionSearch = ""
         switch intent {
         case .new: store.newSession()
         case .resume(let info): store.resume(info)
@@ -443,7 +531,9 @@ struct ChatView: View {
         VStack(alignment: .leading, spacing: Airi.space3) {
             Label(L("Switch chat?"), systemImage: "arrow.triangle.swap")
                 .font(.system(size: 14, weight: .medium))
-            Text(L("Parallel tasks keep running and deliver their results to their original chat. Queued draft follow-ups are dropped (and logged in the task inbox)."))
+            Text(assistantText(
+                "Switching stops the current conversation turn and clears its unsent draft and images. Parallel tasks continue in their original chats. Queued follow-ups are dropped and recorded in the task inbox.",
+                "切换会停止当前对话回合，并清空未发送的草稿和图片。并行任务继续运行，结果回到原会话；排队追问会丢弃并记录在任务收件箱中。"))
                 .font(Airi.captionFont)
                 .foregroundStyle(Airi.neutral500)
             HStack {
@@ -494,13 +584,17 @@ struct ChatView: View {
         VStack(spacing: 0) {
             header
             transcript
-            // Sandbox / approval live directly above the composer: they are
-            // per-turn run controls, not header identity chrome.
-            brainControls
             composer
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(nsColor: .textBackgroundColor))
         .onDrop(of: [.image, .fileURL], isTargeted: nil) { providers in
             handleDrop(providers)
+        }
+        .onReceive(NotificationCenter.default.publisher(
+            for: AISettingsCoordinator.changedNotification)) { _ in
+            aiSettings = AISettings.load()
+            store.brain.refreshModel()
         }
     }
 
@@ -537,169 +631,265 @@ struct ChatView: View {
     }
 
     private var header: some View {
-        HStack(spacing: Airi.space2) {
-            PetStickerAvatar(size: 32)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(PetIdentity.name)
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(Airi.neutral950)
+        HStack(spacing: 10) {
+            if !sidebarVisible {
+                Button { sidebarVisible = true } label: {
+                    Image(systemName: "sidebar.left").frame(width: 28, height: 28)
+                }
+                .buttonStyle(.plain)
+                .help(assistantText("Show conversations", "显示会话栏"))
+                .accessibilityLabel(assistantText("Show conversations", "显示会话栏"))
+            }
+            Image(systemName: "bubble.left.and.bubble.right")
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(currentSessionTitle)
+                    .font(Airi.cardTitleFont.weight(.semibold))
+                    .lineLimit(1)
                 Text(headerSubtitle)
                     .font(Airi.caption2Font)
-                    .foregroundStyle(Airi.neutral500)
+                    .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
-            Spacer()
-            // §5.11：对话运行或任务/队列活跃时都显示进行中状态。
+            Spacer(minLength: 8)
             if brain.isRunning || store.scheduler.hasActive {
                 ProgressView().controlSize(.mini)
+                    .accessibilityLabel(L("Running"))
             }
             if !store.scheduler.tasks.isEmpty {
-                // 「N 任务」徽标：任务车道非空才有，不与流式状态混淆。
                 Text(String(format: L("%lld tasks"), store.scheduler.tasks.count))
-                    .font(.system(size: 10, weight: .medium))
+                    .font(Airi.footnoteFont)
                     .monospacedDigit()
-                    .foregroundStyle(Airi.primary)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(Capsule().fill(Airi.primary.opacity(0.1)))
+                    .foregroundStyle(.secondary)
             }
-            // The window style is hiddenTitleBar, so there are no traffic
-            // lights — provide an explicit close button.
-            CircleIconButton(icon: "xmark.circle.fill") { dismiss() }
-                .help(L("Close"))
+            Button { showingAgentSettings.toggle() } label: {
+                Image(systemName: "slider.horizontal.3").frame(width: 28, height: 28)
+            }
+            .buttonStyle(.plain)
+            .help(assistantText("Model and agent settings", "模型与 Agent 设置"))
+            .accessibilityLabel(assistantText("Model and agent settings", "模型与 Agent 设置"))
+            .popover(isPresented: $showingAgentSettings, arrowEdge: .bottom) { agentSettings }
+            Button { dismiss() } label: {
+                Image(systemName: "xmark").frame(width: 28, height: 28)
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+            .help(L("Close"))
+            .accessibilityLabel(L("Close"))
         }
-        .padding(Airi.space3)
-        .background(.ultraThinMaterial)
-        .overlay(alignment: .bottom) { Divider().overlay(Airi.neutral200.opacity(0.5)) }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 14)
+        .background(.regularMaterial)
+    }
+
+    private var currentSessionTitle: String {
+        store.sessions.first { $0.id == store.currentSessionID }?.title
+            ?? assistantText("Assistant · New chat", "智能助手 · 新对话")
     }
 
     private var headerSubtitle: String {
-        var parts: [String] = []
-        parts.append(aiSettings.isConfigured ? aiSettings.model : L("set an API key in Settings"))
-        parts.append(L("sandbox") + " \(brain.sandboxMode.rawValue)")
-        if let usage = brain.lastUsage {
-            parts.append("\(usage.totalTokens) tk")
-        }
+        var parts = [assistantText("Agent conversation", "Agent 对话"), sandboxLabel(brain.sandboxMode)]
+        if let usage = brain.lastUsage { parts.append("\(usage.totalTokens) tokens") }
         return parts.joined(separator: " · ")
     }
 
-    /// Per-turn run controls, docked right above the composer so they read as
-    /// "how this next message runs" rather than window chrome. Provider/model
-    /// pickers write through `AISettingsCoordinator` so Settings and the
-    /// quick-chat panel cascade to the same choice (and vice versa). Menus
-    /// hug their content — fixed widths truncated values ("De…",
-    /// "On request (model…"), so keep them flexible and put the full
-    /// semantics in tooltips.
-    private var brainControls: some View {
-        HStack(spacing: Airi.space2) {
-            Picker("Provider", selection: chatProviderBinding) {
-                ForEach(providerOptions) { option in
-                    switch option {
-                    case .builtin(let vendor): Text(vendor.shortName).tag(option)
-                    case .profile: Text(option.label).tag(option)
+    /// Controls reflect existing agent settings. There is no tool-free chat
+    /// mode or Workspace/project backend to select in this surface yet.
+    /// Prototype-composer controls row (assistant.html): work mode, model and
+    /// reasoning sit inside the composer card. Real pickers only — reasoning
+    /// shows the honest provider-default state until the transport supports it.
+    private var composerControls: some View {
+        HStack(spacing: 8) {
+            workModeControl
+            modelMenuControl
+            reasoningControl
+            Spacer(minLength: 0)
+        }
+    }
+
+    private var modelMenuControl: some View {
+        Picker(selection: chatModelBinding) {
+            ForEach(chatModelOptions, id: \.self) { model in Text(model).tag(model) }
+        } label: {
+            HStack(spacing: 4) {
+                Text(assistantText("Model", "模型"))
+                    .foregroundStyle(.secondary)
+                Text(aiSettings.isConfigured ? brain.settings.model
+                     : assistantText("Configure", "配置"))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            .font(Airi.footnoteFont)
+        }
+        .pickerStyle(.menu)
+        .fixedSize()
+        .disabled(brain.isRunning || store.scheduler.hasActive || !aiSettings.isConfigured)
+        .help(assistantText("Provider and model changes sync app-wide and apply to subsequent turns.",
+                            "服务商与模型在全应用同步，后续回合使用新设置。"))
+        .accessibilityLabel(assistantText("Model", "模型"))
+    }
+
+    private var reasoningControl: some View {
+        Label(assistantText("Reasoning · provider default", "推理 · 服务商默认"),
+              systemImage: "bolt")
+            .font(Airi.footnoteFont)
+            .foregroundStyle(.secondary)
+            .fixedSize()
+            .help(assistantText("Reasoning depth is not configurable in the current transport. No simulated setting is sent.",
+                                "当前传输层尚未接入推理深度配置，不发送模拟档位。"))
+    }
+
+    private var workModeControl: some View {
+        Menu {
+            sandboxPicker
+            Divider()
+            Text(assistantText("These are agent sandbox modes; read-only still permits file access.",
+                               "此处为 Agent 沙盒模式；只读仍允许读取文件。"))
+        } label: {
+            Label(assistantText("Agent", "Agent") + " · " + sandboxLabel(brain.sandboxMode),
+                  systemImage: "shield.lefthalf.filled")
+                .font(Airi.footnoteFont.weight(.medium))
+                .padding(.vertical, 4)
+        }
+        .fixedSize()
+        .disabled(brain.isRunning || store.scheduler.hasActive)
+        .help(assistantText("Work mode — changes the sandbox for the next turn", "工作模式 — 设置后续回合的沙盒"))
+    }
+
+    private var sandboxPicker: some View {
+        Picker(assistantText("Sandbox", "沙盒"), selection: Binding(
+            get: { brain.sandboxMode },
+            set: { store.brain.sandboxMode = $0 }
+        )) {
+            ForEach(BrainSandboxMode.allCases) { mode in Text(sandboxLabel(mode)).tag(mode) }
+        }
+        .pickerStyle(.menu)
+    }
+
+    private var agentSettings: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Label(assistantText("Model & agent", "模型与 Agent"), systemImage: "slider.horizontal.3")
+                .font(Airi.cardTitleFont.weight(.semibold))
+            VStack(alignment: .leading, spacing: 10) {
+                Picker(assistantText("Provider", "服务商"), selection: chatProviderBinding) {
+                    ForEach(providerOptions) { option in
+                        switch option {
+                        case .builtin(let vendor): Text(vendor.shortName).tag(option)
+                        case .profile: Text(option.label).tag(option)
+                        }
                     }
                 }
-            }
-            .pickerStyle(.menu)
-            .labelsHidden()
-            .frame(maxWidth: 140)
-            .help(L("AI provider — applies app-wide (Settings syncs)"))
-
-            Picker("Model", selection: chatModelBinding) {
-                ForEach(chatModelOptions, id: \.self) { model in
-                    Text(model).tag(model)
+                Picker(assistantText("Model", "模型"), selection: chatModelBinding) {
+                    ForEach(chatModelOptions, id: \.self) { model in Text(model).tag(model) }
                 }
-            }
-            .pickerStyle(.menu)
-            .labelsHidden()
-            .frame(maxWidth: 220)
-            .help(L("Model — type a custom id in Settings → AI Provider"))
-
-            Spacer(minLength: Airi.space2)
-
-            // codex sandbox_workspace_write.network_access — only meaningful
-            // in workspace-write; toggling rebuilds the seatbelt profile.
-            if brain.sandboxMode == .workspaceWrite {
-                Button {
-                    store.brain.networkAccess.toggle()
-                } label: {
-                    Image(systemName: brain.networkAccess ? "network" : "network.slash")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(brain.networkAccess ? Airi.primary : Airi.neutral400)
-                        .frame(width: 22, height: 18)
-                        .contentShape(Rectangle())
+                HStack {
+                    Text(assistantText("Reasoning", "推理"))
+                    Spacer()
+                    Text(assistantText("Provider default", "服务商默认"))
+                        .foregroundStyle(.secondary)
                 }
-                .buttonStyle(.plain)
-                .help(L("Sandbox network — on: commands may reach the network in workspace-write; off: fully offline"))
+                Text(assistantText("Reasoning depth is not configurable in the current transport. No simulated setting is sent.",
+                                   "当前传输层尚未接入推理深度配置，不发送模拟档位。"))
+                    .font(Airi.caption2Font)
+                    .foregroundStyle(.secondary)
+                Text(assistantText("Provider and model changes sync app-wide and apply to subsequent turns.",
+                                   "服务商与模型在全应用同步，后续回合使用新设置。"))
+                    .font(Airi.caption2Font)
+                    .foregroundStyle(.secondary)
             }
-
-            // Hosted web search (codex web_search) — Responses backend only.
-            if brain.settings.vendor.usesCodexResponsesTransport {
-                Button {
-                    store.brain.setWebSearch(!store.brain.webSearchEnabled)
-                } label: {
-                    Image(systemName: "magnifyingglass.circle\(store.brain.webSearchEnabled ? ".fill" : "")")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(store.brain.webSearchEnabled ? Airi.primary : Airi.neutral400)
-                        .frame(width: 22, height: 18)
-                        .contentShape(Rectangle())
+            .disabled(brain.isRunning || store.scheduler.hasActive)
+            Divider()
+            VStack(alignment: .leading, spacing: 10) {
+                sandboxPicker
+                Picker(assistantText("Approval", "审批"), selection: Binding(
+                    get: { brain.approvalPolicy },
+                    set: { store.brain.approvalPolicy = $0 }
+                )) {
+                    ForEach(BrainApprovalPolicy.allCases) { policy in
+                        Text(approvalLabel(policy)).tag(policy)
+                    }
                 }
-                .buttonStyle(.plain)
-                .help(L("Web search — server-side search on the ChatGPT backend (codex hosted web_search)"))
-            }
-
-            Picker("Approval", selection: Binding(
-                get: { brain.approvalPolicy },
-                set: { store.brain.approvalPolicy = $0 }
-            )) {
-                ForEach(BrainApprovalPolicy.allCases) { policy in
-                    Text(policy.shortName).tag(policy)
+                .help(assistantText("Always ask · Let the model request approval · Never ask (auto-run)",
+                                    "每次询问 · 由模型申请审批 · 从不询问（自动执行）"))
+                if brain.sandboxMode == .workspaceWrite {
+                    Toggle(assistantText("Command network access", "命令网络访问"), isOn: Binding(
+                        get: { brain.networkAccess }, set: { store.brain.networkAccess = $0 }
+                    ))
+                    .help(assistantText("Controls workspace-write shell commands only; model, MCP and hosted search connections are separate.",
+                                        "仅控制可写沙盒中的命令联网；模型、MCP 与托管搜索的连接独立。"))
                 }
-            }
-            .pickerStyle(.menu)
-            .labelsHidden()
-            .help(L("Approval — Ask always: confirm every command · On request: the model decides when to escalate · Never ask: auto-run"))
-
-            Picker("Sandbox", selection: Binding(
-                get: { brain.sandboxMode },
-                set: { store.brain.sandboxMode = $0 }
-            )) {
-                ForEach(BrainSandboxMode.allCases) { mode in
-                    Text(mode.displayName).tag(mode)
+                if brain.settings.vendor.usesCodexResponsesTransport {
+                    Toggle(assistantText("Hosted web search", "托管网页搜索"), isOn: Binding(
+                        get: { brain.webSearchEnabled }, set: { store.brain.setWebSearch($0) }
+                    ))
                 }
+                Text(assistantText("Read-only is not a tool-free chat. Existing sandbox and approval rules remain in force.",
+                                   "只读不等于无工具聊天；执行仍遵循现有沙盒与审批规则。"))
+                    .font(Airi.caption2Font)
+                    .foregroundStyle(.secondary)
             }
-            .pickerStyle(.menu)
-            .labelsHidden()
-            .help(L("Sandbox — Read-only · Workspace write: edits limited to the working directory · Full access (danger)"))
-
-            // Stop lives at the far right so its appearance never shifts the
-            // Approval / Sandbox controls beside it while a run is active.
+            .disabled(brain.isRunning || store.scheduler.hasActive)
             if brain.isRunning || store.scheduler.hasActive {
-                AiriButton(title: L("Stop"), icon: "stop.fill", variant: .destructive) {
-                    // §5.2/§5.11（rev.3 #6）：先 stopEverything（清排队人消息 +
-                    // 取消任务）再 brain.cancel()——否则 cancel 的 .turnSettled
-                    // 会把尚未清空的队列立即续发，违背"全部停止"意图。
-                    store.scheduler.stopEverything()
-                    // 主 agent 空闲（仅任务/排队活跃）时不 cancel：idle 上
-                    // cancel 无 turn 可停，只会写 lastError="cancelled"——
-                    // transcript 尾部多出一条无对应 turn 的「Turn cancelled」
-                    // 幻影 note（残留到下一次提交才清位）。按钮扩为 hasActive
-                    // 可见后必须门控，恢复 HEAD 的一一对应。
-                    if brain.isRunning { brain.cancel() }
-                }
+                Text(assistantText("Stop or finish active work before changing these settings.", "请先停止或完成正在进行的工作，再修改设置。"))
+                    .font(Airi.footnoteFont)
+                    .foregroundStyle(.secondary)
+            }
+            if !aiSettings.isConfigured {
+                Text(assistantText("Configure credentials or a local provider in Settings → AI Provider.",
+                                   "请在设置 → AI 服务商中配置凭据或本地服务。"))
+                    .font(Airi.footnoteFont)
+                    .foregroundStyle(.secondary)
             }
         }
-        .padding(.horizontal, Airi.space3)
-        .padding(.vertical, Airi.space2)
-        .overlay(alignment: .top) { Divider().overlay(Airi.neutral200.opacity(0.4)) }
-        .onReceive(NotificationCenter.default.publisher(
-            for: AISettingsCoordinator.changedNotification)) { _ in
-            // Another surface (quick panel / Settings) changed the model —
-            // cascade into this window's live agent and refresh the header
-            // subtitle, which reads the settings snapshot directly.
-            aiSettings = AISettings.load()
-            store.brain.refreshModel()
+        .pickerStyle(.menu)
+        .toggleStyle(.switch)
+        .controlSize(.small)
+        .font(Airi.captionFont)
+        .padding(20)
+        .frame(width: 380)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func sandboxLabel(_ mode: BrainSandboxMode) -> String {
+        switch mode {
+        case .readOnly: assistantText("Read-only", "只读")
+        case .workspaceWrite: assistantText("Workspace write", "目录内可写")
+        case .dangerFullAccess: assistantText("Full access (danger)", "完全访问（危险）")
         }
+    }
+
+    private func approvalLabel(_ policy: BrainApprovalPolicy) -> String {
+        switch policy {
+        case .untrusted: assistantText("Ask always", "每次询问")
+        case .onRequest: assistantText("On request", "按需审批")
+        case .never: assistantText("Never ask (auto-run)", "从不询问（自动执行）")
+        }
+    }
+
+    private func assistantText(_ english: String, _ chinese: String) -> String {
+        _ = assistantLanguage // Observe the same app-language key without editing shared localization.
+        return AssistantCopy.text(english, chinese)
+    }
+
+    private func chooseWorkingDirectory() {
+        guard !brain.isRunning, !store.scheduler.hasActive else { return }
+        let target = brain
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = URL(fileURLWithPath: brain.cwd, isDirectory: true)
+        panel.prompt = assistantText("Use directory", "使用此目录")
+        panel.message = assistantText(
+            "Sets the agent's current directory. In workspace-write mode this is the write scope, alongside any existing extra roots. This does not create a Workspace or grant macOS access.",
+            "设置 Agent 当前目录。可写沙盒以此目录和已有额外根目录为写入范围；不会创建 Workspace，也不会授予 macOS 权限。")
+        guard panel.runModal() == .OK, let url = panel.url,
+              target === brain, !brain.isRunning, !store.scheduler.hasActive else { return }
+        // Same existing cwd capability as /cd. Do not modify writableRoots,
+        // sandbox mode, approval policy or security-scoped authorizations.
+        brain.cwd = url.standardizedFileURL.path
+        notice("folder", assistantText("Working directory", "工作目录") + " → " + brain.cwd)
     }
 
     /// Built-in vendors + user-defined provider profiles (ZCode-style
@@ -744,19 +934,28 @@ struct ChatView: View {
     private var transcript: some View {
         ScrollViewReader { proxy in
             ZStack(alignment: .bottomTrailing) {
-                ScrollView {
-                    VStack(spacing: Airi.space2) {
-                        brainTranscript
-                        // Visibility sentinel: scrolled to (or past) the
-                        // bottom → follow; user scrolled up → pause. The old
-                        // code force-scrolled on EVERY streaming delta, so a
-                        // long answer could never be read while streaming.
-                        Color.clear.frame(height: 1)
-                            .id("brain-bottom")
-                            .onAppear { autoFollow = true }
-                            .onDisappear { autoFollow = false }
+                GeometryReader { geometry in
+                    ScrollView {
+                        VStack(spacing: 18) {
+                            if showsWelcome {
+                                emptyHint(assistantText(
+                                    "Think through a question, refine your writing, or work in the current directory.",
+                                    "一起理清问题、润色文字，或处理当前目录中的工作。"))
+                            } else {
+                                brainTranscript
+                            }
+                            // Keep the existing opt-in auto-follow sentinel.
+                            Color.clear.frame(height: 1)
+                                .id("brain-bottom")
+                                .onAppear { autoFollow = true }
+                                .onDisappear { autoFollow = false }
+                        }
+                        .frame(maxWidth: 780)
+                        .frame(minHeight: max(0, geometry.size.height - 40),
+                               alignment: showsWelcome ? .center : .top)
+                        .frame(maxWidth: .infinity)
+                        .padding(20)
                     }
-                    .padding(Airi.space3)
                 }
                 if !autoFollow {
                     Button {
@@ -806,11 +1005,6 @@ struct ChatView: View {
         // 的提问都在这里出现——切换/退出/丢弃都查得到，并可就地重新提交。
         if !TaskLedger.shared.unacknowledged().isEmpty {
             taskInboxBanner
-        }
-        if brain.items.isEmpty && brain.streamingText.isEmpty && notices.isEmpty
-            && !store.scheduler.hasActive && TaskLedger.shared.unacknowledgedCount == 0 {
-            emptyHint(String(format: L("Chat with %@ — the desktop pet with a Codex-grade agent brain: shell, resumable exec, file patches, images, plans, cleaning tools, MCP. Type / for commands."),
-                             PetIdentity.name))
         }
         ForEach(Array(brain.items.enumerated()), id: \.offset) { index, item in
             brainBubble(item, index: index)
@@ -1044,65 +1238,114 @@ struct ChatView: View {
         return L(key)
     }
 
+    private var showsWelcome: Bool {
+        brain.items.isEmpty && brain.streamingText.isEmpty && brain.lastError == nil && notices.isEmpty
+            && !brain.isRunning && !store.scheduler.hasActive && store.scheduler.tasks.isEmpty
+            && store.scheduler.pendingPerson.isEmpty && TaskLedger.shared.unacknowledgedCount == 0
+    }
+
     private func emptyHint(_ text: String) -> some View {
-        Text(text)
-            .font(Airi.captionFont)
-            .foregroundStyle(Airi.neutral500)
-            .multilineTextAlignment(.center)
-            .padding(.top, 28)
-            .padding(.horizontal, 24)
+        AssistantWelcome(copy: text) { prompt in
+            draft = prompt
+            inputFocused = true
+        }
     }
 
     // MARK: - Composer
 
     private var composer: some View {
-        VStack(spacing: 0) {
-            if !slashMatches.isEmpty {
-                slashPalette
-            }
-            if !attachments.isEmpty {
-                attachmentChips
-            }
-            HStack(spacing: Airi.space2) {
-                CircleIconButton(icon: "paperclip") { pickImageAttachment() }
-                    .help(L("Attach image (or drag & drop / paste)"))
-                TextField(String(format: L("Chat with %@ — clean, build, fix, analyze…  ( / for commands )"),
-                                 PetIdentity.name),
-                          text: $draft, axis: .vertical)
-                    .textFieldStyle(.plain)
-                    .font(Airi.bodyFont)
-                    .lineLimit(1...4)
-                    .padding(8)
-                    .background(
-                        RoundedRectangle(cornerRadius: Airi.radiusControl)
-                            .fill(Airi.neutral50)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: Airi.radiusControl)
-                            .strokeBorder(Airi.neutral200, lineWidth: 2)
-                    )
-                    .focused($inputFocused)
-                    // Explicit focus: click-derived first responder can be flaky
-                    // for terminal-launched apps (isActive=false at launch).
-                    .onTapGesture { inputFocused = true }
-                    // Vertical-axis TextFields never fire onSubmit on macOS
-                    // (Return inserts a newline) — intercept the key itself:
-                    // Return sends, Shift+Return inserts a newline.
-                    .onKeyPress(.return, phases: .down) { press in
-                        if press.modifiers.contains(.shift) { return .ignored }
-                        send()
-                        return .handled
+        VStack(alignment: .leading, spacing: 8) {
+            if !slashMatches.isEmpty { slashPalette }
+            if !attachments.isEmpty { attachmentChips }
+            TextField(assistantText("Ask a question or describe the work…", "提出问题，或描述想完成的工作…"),
+                      text: $draft, axis: .vertical)
+                .textFieldStyle(.plain)
+                .font(Airi.bodyFont)
+                .lineLimit(2...5)
+                .padding(.horizontal, 4)
+                .padding(.top, 4)
+                .focused($inputFocused)
+                .accessibilityLabel(assistantText("Message", "消息"))
+                .onTapGesture { inputFocused = true }
+                .onKeyPress(.return, phases: .down) { press in
+                    if press.modifiers.contains(.shift) { return .ignored }
+                    send()
+                    return .handled
+                }
+                .onSubmit { send() }
+            composerControls
+            HStack(spacing: 10) {
+                Button { pickImageAttachment() } label: {
+                    Image(systemName: "paperclip").frame(width: 28, height: 28)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .disabled(attachments.count >= 4)
+                .help(L("Attach image (or drag & drop / paste)"))
+                .accessibilityLabel(assistantText("Attach image", "添加图片"))
+                Button { chooseWorkingDirectory() } label: {
+                    Label(URL(fileURLWithPath: brain.cwd).lastPathComponent, systemImage: "folder")
+                        .font(Airi.footnoteFont)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .disabled(brain.isRunning || store.scheduler.hasActive)
+                .help(brain.cwd)
+                .accessibilityLabel(assistantText("Working directory: ", "工作目录：") + brain.cwd)
+                Spacer(minLength: 8)
+                if brain.isRunning || !store.scheduler.pendingPerson.isEmpty {
+                    Button { stopCurrentConversation() } label: {
+                        Image(systemName: "stop.fill")
+                            .font(Airi.footnoteFont)
+                            .frame(width: 30, height: 30)
+                            .background(Color(nsColor: .controlBackgroundColor), in: Circle())
                     }
-                    .onSubmit { send() }
-                // Send is the primary action — rightmost, always enabled.
-                AiriButton(title: L("Send"), icon: "arrow.up.circle.fill") { send() }
+                    .buttonStyle(.plain)
+                    .help(assistantText("Stop this conversation and its queued follow-ups; parallel tasks continue", "停止当前对话及其排队追问；并行任务继续运行"))
+                    .accessibilityLabel(assistantText("Stop this conversation", "停止当前对话"))
+                }
+                if brain.isRunning || store.scheduler.hasActive {
+                    Menu {
+                        Text(assistantText("Stop individual tasks on their cards.", "可在任务卡片上单独停止任务。"))
+                        Button(assistantText("Stop all chats and tasks…", "停止全部会话与任务…"), role: .destructive) {
+                            confirmingStopAll = true
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle").frame(width: 24, height: 28)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .help(assistantText("Task stop options", "任务停止选项"))
+                }
+                Button { send() } label: {
+                    Image(systemName: "arrow.up")
+                        .font(Airi.bodyFont.weight(.semibold))
+                        .foregroundStyle(canSend ? Color(nsColor: .selectedMenuItemTextColor) : Color.secondary)
+                        .frame(width: 32, height: 32)
+                        .background(canSend ? Color.accentColor : Color(nsColor: .quaternaryLabelColor), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!canSend)
+                .help(L("Send"))
+                .accessibilityLabel(L("Send"))
             }
-            .padding(Airi.space3)
+            Text(composerHint)
+                .font(Airi.caption2Font)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
-        .background(.ultraThinMaterial)
-        // Separate the run controls strip from the composer — without this
-        // the two rows read as one dense block.
-        .overlay(alignment: .top) { Divider().overlay(Airi.neutral200.opacity(0.5)) }
+        .padding(14)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(inputFocused ? Color.accentColor : Color(nsColor: .separatorColor), lineWidth: 1)
+        }
+        .frame(maxWidth: 780)
+        .padding(.horizontal, 20)
+        .padding(.bottom, 18)
+        .frame(maxWidth: .infinity)
         .onPasteCommand(of: [.image]) { providers in
             for provider in providers {
                 _ = provider.loadDataRepresentation(for: UTType.image) { data, _ in
@@ -1113,6 +1356,38 @@ struct ChatView: View {
                 }
             }
         }
+    }
+
+    private var canSend: Bool {
+        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.hasPrefix("/") || (aiSettings.isConfigured && (!text.isEmpty || !attachments.isEmpty))
+    }
+
+    private var composerHint: String {
+        if !aiSettings.isConfigured {
+            return assistantText("Configure a model in Settings → AI Provider. Local /commands remain available.",
+                                 "请在设置 → AI 服务商中配置模型；本地 /命令仍可使用。")
+        }
+        if brain.isRunning {
+            return assistantText("Sending now starts a parallel task; a short “continue” follow-up is queued. Stop affects this conversation; task cards stop individual tasks.",
+                                 "运行中发送会创建并行任务；简短“继续”追问会排队。停止仅影响当前对话；可在任务卡上单独停止任务。")
+        }
+        return assistantText("Return to send · Shift+Return for a new line · / commands · Up to 4 images",
+                             "Return 发送 · Shift+Return 换行 · / 命令 · 最多 4 张图片")
+    }
+
+    private func stopCurrentConversation() {
+        // Existing queue-only operation; parallel tasks in every chat survive.
+        // Clear follow-ups before cancellation can emit turnSettled.
+        store.scheduler.resumeTasksAcrossSessions()
+        if brain.isRunning { brain.cancel() }
+    }
+
+    private func stopAssistantWork() {
+        // Global action is available only after an explicit confirmation.
+        // Clear every queue before cancellation emits turnSettled.
+        store.scheduler.stopEverything()
+        if brain.isRunning { brain.cancel() }
     }
 
     /// Command palette filtered by the draft (codex slash popup equivalent).
@@ -1189,6 +1464,7 @@ struct ChatView: View {
     }
 
     private func send() {
+        guard canSend else { return }
         // Slash command? Handle locally, never as a model turn.
         let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix("/") {
@@ -1581,6 +1857,194 @@ struct ChatView: View {
         }
     }
 }
+
+/// Local copy keeps this assistant-only pass within its file ownership.
+/// Uses the app language, including the system-language choice.
+private enum AssistantCopy {
+    static func text(_ english: String, _ chinese: String) -> String {
+        L10n.locale.identifier.hasPrefix("zh") ? chinese : english
+    }
+}
+
+private struct AssistantWelcome: View {
+    let copy: String
+    var onSuggestion: (String) -> Void
+    @AppStorage(L10n.languageKey) private var language = "system"
+
+    private var suggestions: [String] {
+        [AssistantCopy.text("Plan my day", "帮我规划今天的工作"),
+         AssistantCopy.text("Polish a paragraph", "润色一段文字"),
+         AssistantCopy.text("Explain a system metric", "解释一个系统指标")]
+    }
+
+    var body: some View {
+        let _ = language
+        VStack(spacing: 14) {
+            Image(systemName: "bubble.left.and.bubble.right")
+                .font(.system(size: 32, weight: .light))
+                .foregroundStyle(.secondary)
+                .frame(width: 64, height: 64)
+                .accessibilityHidden(true)
+            Text(AssistantCopy.text("Assistant · Agent conversation", "智能助手 · Agent 对话"))
+                .font(Airi.captionFont)
+                .foregroundStyle(.secondary)
+            Text(AssistantCopy.text("What would you like to work on?", "有什么想一起完成？"))
+                .font(.system(size: 24, weight: .semibold))
+                .foregroundStyle(.primary)
+                .multilineTextAlignment(.center)
+            Text(copy)
+                .font(Airi.bodyFont)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) { suggestionButtons }
+                VStack(spacing: 8) { suggestionButtons }
+            }
+            .padding(.vertical, 8)
+            Text(AssistantCopy.text(
+                "Suggestions fill your draft. This agent can use tools; files and commands follow the sandbox and approval settings.",
+                "点击建议仅填入草稿。此 Agent 可使用工具；文件与命令遵循沙盒和审批设置。"))
+                .font(Airi.footnoteFont)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: 570)
+        .padding(.vertical, 20)
+    }
+
+    private var suggestionButtons: some View {
+        ForEach(suggestions, id: \.self) { prompt in
+            Button { onSuggestion(prompt) } label: {
+                HStack(spacing: 10) {
+                    Text(prompt)
+                    Image(systemName: "arrow.up.left").foregroundStyle(.secondary)
+                }
+                .font(Airi.captionFont)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 4)
+            }
+            .buttonStyle(.bordered)
+            .help(AssistantCopy.text("Use as a draft", "填入草稿"))
+        }
+    }
+}
+
+#if DEBUG
+extension ChatView {
+    /// Offline visual fixture. Calling this static method never initializes
+    /// ChatView, ChatSessionStore, AISettings, a provider or the task ledger.
+    /// All example content is visibly labelled and every action is disabled.
+    static func debugSeed(scenario: String = "empty") -> some View {
+        AssistantDebugSurface(scenario: scenario)
+    }
+}
+
+private struct AssistantDebugSurface: View {
+    let scenario: String
+    private func text(_ en: String, _ zh: String) -> String { AssistantCopy.text(en, zh) }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 16) {
+                Label(text("Assistant", "智能助手"), systemImage: "bubble.left.and.bubble.right")
+                    .font(Airi.captionFont.weight(.semibold))
+                Button(text("New chat", "新对话"), systemImage: "square.and.pencil") {}
+                    .buttonStyle(.bordered)
+                Text(text("Recent conversations", "最近会话"))
+                    .font(Airi.footnoteFont).foregroundStyle(.secondary)
+                if scenario != "empty" {
+                    Label(text("Preview conversation", "预览会话"), systemImage: "message")
+                        .font(Airi.captionFont)
+                        .padding(10)
+                        .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                }
+                Spacer()
+                Divider()
+                Label(text("Working directory", "当前工作目录"), systemImage: "folder")
+                    .font(Airi.footnoteFont)
+                Text("/preview/project").font(Airi.monoCaption2Font).foregroundStyle(.secondary)
+                Text(text("Static preview · No real sessions or credentials", "静态预览 · 不读取真实会话或凭据"))
+                    .font(Airi.caption2Font).foregroundStyle(.secondary)
+            }
+            .padding(14)
+            .frame(width: 196)
+            .background(.regularMaterial)
+            Divider()
+            VStack(spacing: 0) {
+                HStack {
+                    Text(text("Assistant · Preview", "智能助手 · 预览")).font(Airi.cardTitleFont.weight(.semibold))
+                    Spacer()
+                    Image(systemName: "slider.horizontal.3")
+                }
+                .padding(20)
+                .background(.regularMaterial)
+                HStack {
+                    Label(text("Agent · Workspace write", "Agent · 目录内可写"), systemImage: "shield.lefthalf.filled")
+                    Text("Preview provider · example-model").foregroundStyle(.secondary)
+                    Spacer(minLength: 0)
+                }
+                .font(Airi.footnoteFont)
+                .padding(.horizontal, 20)
+                .padding(.vertical, 10)
+                Divider()
+                ScrollView {
+                    if scenario == "empty" {
+                        AssistantWelcome(copy: text(
+                            "Think through a question, refine your writing, or work in the current directory.",
+                            "一起理清问题、润色文字，或处理当前目录中的工作。"), onSuggestion: { _ in })
+                            .frame(maxWidth: .infinity, minHeight: 300)
+                            .padding(20)
+                    } else {
+                        VStack(alignment: .leading, spacing: 20) {
+                            Text(text("Help me plan today's work.", "帮我规划今天的工作。"))
+                                .frame(maxWidth: .infinity, alignment: .trailing)
+                            Text(text("This is static sample content for layout checks. No model or task was started.",
+                                      "这是用于检查布局的静态示例，未启动模型或任务。"))
+                                .padding(14)
+                                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
+                        }
+                        .font(Airi.bodyFont)
+                        .padding(24)
+                    }
+                }
+                .frame(maxHeight: .infinity)
+                VStack(alignment: .leading, spacing: 18) {
+                    Text(text("Ask a question or describe the work…", "提出问题，或描述想完成的工作…"))
+                        .foregroundStyle(.secondary)
+                    // Same row layout as the real composer's controls.
+                    HStack(spacing: 8) {
+                        Label(text("Agent · Directory writable", "Agent · 目录内可写"),
+                              systemImage: "shield.lefthalf.filled")
+                        Label(text("Model example-model", "模型 example-model"), systemImage: "cpu")
+                        Label(text("Reasoning · provider default", "推理 · 服务商默认"),
+                              systemImage: "bolt")
+                    }
+                    .font(Airi.footnoteFont)
+                    .foregroundStyle(.secondary)
+                    HStack {
+                        Image(systemName: "paperclip")
+                        Label("project", systemImage: "folder")
+                        Spacer()
+                        Image(systemName: "arrow.up.circle.fill").font(.system(size: 30))
+                    }
+                    Text(text("Static fixture — actions disabled", "静态样本 — 所有操作已禁用"))
+                        .font(Airi.caption2Font).foregroundStyle(.secondary)
+                }
+                .font(Airi.bodyFont)
+                .padding(14)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20))
+                .overlay { RoundedRectangle(cornerRadius: 20).strokeBorder(Color(nsColor: .separatorColor)) }
+                .padding(20)
+            }
+            .background(Color(nsColor: .textBackgroundColor))
+        }
+        .frame(minWidth: 760, minHeight: 560)
+        .disabled(true)
+    }
+}
+#endif
 
 struct ApprovalSheet: View {
     let request: ApprovalRequest

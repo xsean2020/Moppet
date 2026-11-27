@@ -176,11 +176,14 @@ const bridge = {
   },
 };
 
-  // 袖筒权重重绑（修 Blender 导出的绑皮错误）：LongSleeve 的袖筒顶点大量
-  // 权重错挂在 Hand/WristAccess/Sleeve 骨上（T-pose 恰好重合看不出问题），
-  // 手臂垂下/摆动时肩部袖布跟着手平移 → 肩部脱开穿帮、布料横飘。按顶点到
-  // 「肩→肘→腕」折线的参数 t 把 t<0.85 的错挂权重转移给对应的上臂/前臂骨，
-  // 腕口附近（t≥0.85）保留手骨权重（荷叶袖口跟手）。
+  // 粉色重导出的袖筒几何偏低，导致「袖子垂在手臂下方」。共享 Zome.vrm
+  // 已由 scripts/repair-matepet-sleeve-fit.py 将 LongSleeve.baked 的 POSITION Y
+  // 上移 0.066m；保留原有蒙皮、骨骼和弹簧配置，勿用整模重导出覆盖此修复。
+  //
+  // 腋下：Body.baked 是碎补丁拼成的身体，腋下没有面，抬臂/外展到一定程度会
+  // 透出背景。曾尝试追加“浮空皮肤补片”，因未与身体焊接、抬臂时被甩出成皮肤翼
+  // 而撤回（见 reports/armpit-gusset-20261127/）。要补必须在 Blender 里做与
+  // 躯干/手臂表面焊接的腋下蹼，不能加自由漂浮的面。
 
 
 
@@ -462,10 +465,15 @@ const shadow = new THREE.Mesh(
     depthWrite: false, side: THREE.DoubleSide,
   })
 );
+// 脚下接触阴影：默认关闭。阴影是一块带径向渐变的半透明面片，在深色/照片
+// 背景上会读成一块灰plate（宠物像站在一张卡片上），所以不再绘制。
+// 仍保留对象本身：命中网格计算会临时切换它的 visible。
+const SHOW_GROUND_SHADOW = false;
 shadow.rotation.x = -Math.PI / 2;
 shadow.position.y = 0.002;
 shadow.renderOrder = -1;
-scene.add(shadow);
+shadow.visible = SHOW_GROUND_SHADOW;
+if (SHOW_GROUND_SHADOW) scene.add(shadow);
 
 const avatarRoot = new THREE.Group();
 scene.add(avatarRoot);
@@ -521,6 +529,8 @@ class PetRig {
       const raw = vrm.humanoid.getRawBoneNode(name);
       if (raw) this.raw[name] = raw;
     }
+    this.rootRestScale = this.root.scale.clone();
+    this.headRestScale = this.raw.head ? this.raw.head.scale.clone() : null;
 
     this.expressionManager = vrm.expressionManager || null;
     this.expressionNames = this.expressionManager
@@ -623,24 +633,58 @@ class PetRig {
     // 头发链长也 ×2.7 → 小身子上头发拖地。applyChibi 里反向缩放发根，
     // 让头发回到 chibi 身体比例。
     this.hairRootBones = [];
-    // Wing 骨在模型的 Skirt_Wing 弹簧组里——弹簧模拟每帧覆盖写入会顶掉
-    // 羽翼折叠。把它们从弹簧管理器摘除（原本就是零重力刚性组，摘除无副作用），
-    // 让 applyWingFold 完全接管。
     if (vrm.springBoneManager) {
+      const roots = new Set();
       vrm.springBoneManager.joints.forEach((joint) => {
-        const bn = (joint.bone && joint.bone.name) || '';
-        if (bn.indexOf('Hair') === 0 && (joint.bone.parent || '').name
-            ? (joint.bone.parent.name || '').indexOf('Hair') !== 0 : false) {
-          this.hairRootBones.push(joint.bone);
-        }
+        const bone = joint.bone;
+        const bn = (bone && bone.name) || '';
+        const parentName = (bone && bone.parent && bone.parent.name) || '';
+        if (bn.startsWith('Hair') && !parentName.startsWith('Hair')) roots.add(bone);
       });
-      if (this.hairRootBones.length === 0) {
+      if (roots.size === 0) {
         // 兜底：按节点名找（某些导出器弹簧骨父链不带 Hair 前缀时）
         ['HairBack_A1', 'HairBangs_A1', 'HairSide_A1_l', 'HairSide_A1_r', 'HairTactile_A1'].forEach((nm) => {
-          const b = v.humanoid.getRawBoneNode(nm) || v.scene.getObjectByName(nm);
-          if (b && this.hairRootBones.indexOf(b) < 0) this.hairRootBones.push(b);
+          const bone = vrm.humanoid.getRawBoneNode(nm) || vrm.scene.getObjectByName(nm);
+          if (bone) roots.add(bone);
         });
       }
+      this.hairRootBones = Array.from(roots);
+    }
+    this.hairRootRestScales = new Map(this.hairRootBones.map((bone) => [bone, bone.scale.clone()]));
+    // 发量/发长系数：hairRootFactor 控制发根是否完全跟随头部，
+    // hairLengthFactor 记录当前发尾收缩（仅诊断用）。
+    this.hairRootFactor = 0.95;
+    this.hairOffsetFactor = 0.72;
+    this.hairGatherFactor = 0.82;
+    this.hairLengthFactor = 1;
+    this.lastHairFit = -1;
+    // 发根以下的链段（父节点也是 Hair）：chibi 时只收短这些段的局部位移。
+    // 不能反过来缩发根本身的 scale——那会把整束发丝（含贴头皮的「发帽」）
+    // 缩到 1/headScale，头骨放大后发帽盖不住，头顶/鬓角露出头皮，发饰却
+    // 跟着头放大，比例完全对不上。
+    this.hairChainNodes = [];
+    vrm.scene.traverse((node) => {
+      const name = node.name || '';
+      if (name.indexOf('Hair') !== 0) return;
+      const parentName = (node.parent && node.parent.name) || '';
+      if (parentName.indexOf('Hair') === 0) {
+        this.hairChainNodes.push({ node, rest: node.position.clone() });
+      }
+    });
+    // 只压「发尾」：取每条链的第一个子节点，缩它的 scale 等于把以下整段
+    // 发尾等比缩小（蒙皮跟着缩，不会揉皱）；发帽那一段仍是头部尺度，
+    // 所以既盖得住放大的头骨，发梢又不会拖到脚以下。
+    this.hairCutNodes = [];
+    for (const root of this.hairRootBones) {
+      const first = root.children.find((child) => (child.name || '').indexOf('Hair') === 0);
+      if (!first) continue;
+      this.hairCutNodes.push({ node: first, rest: first.scale.clone(),
+                               restPos: first.position.clone(), level: 1 });
+      // 第二段也分担一半收缩：只在第一节硬折会留下一道明显的折痕
+      // （「头发折得过狠」），分成两段过渡弯得更自然。
+      const second = first.children.find((child) => (child.name || '').indexOf('Hair') === 0);
+      if (second) this.hairCutNodes.push({ node: second, rest: second.scale.clone(),
+                                           restPos: second.position.clone(), level: 2 });
     }
     // Wing 骨在模型的 Skirt_Wing 弹簧组里——弹簧模拟每帧覆盖写入会顶掉
     // 羽翼折叠。把它们从弹簧管理器摘除（原本就是零重力刚性组，摘除无副作用），
@@ -657,32 +701,41 @@ class PetRig {
     // 相对骨长变强 3 倍，裙环骨（水平轴）会把荷叶边持续推平成圆饼、
     // hitRadius 同理相对变大。applyChibi 按同一系数缩放。
     this.springSettings = [];
+    const worldScale = new THREE.Vector3();
     if (vrm.springBoneManager) {
       vrm.springBoneManager.joints.forEach((joint) => {
         if (joint.settings && joint.bone) {
-          joint.settings.__matePetBaseStiffness = joint.settings.stiffness;
-          joint.settings.__matePetBaseHitRadius = joint.settings.hitRadius;
-          // 基准重力（织物组=1，饰品组保持设计零重力）：重力是加速度不随
-          // 模型缩放，chibi 下骨长 ×0.32 不缩重力则相对骨长强 3 倍 →
-          // 头发/裙摆被拉成垂直直幕（蓬松曲线消失）。applyChibi 逐骨缩放。
-          const bn = (joint.bone && joint.bone.name) || '';
-          joint.settings.__matePetBaseGravity = /^(Hair|Skirt)/.test(bn) ? 1 : 0;
-          this.springSettings.push({ settings: joint.settings, bone: joint.bone });
+          // 捕获实际 authored 世界尺度；之后只乘相对变化，不把非单位骨缩放
+          // 再乘一次。基准放在 rig 条目上，不写回会被共享/修改的 settings。
+          this.springSettings.push({
+            settings: joint.settings, bone: joint.bone,
+            baseStiffness: joint.settings.stiffness,
+            baseHitRadius: joint.settings.hitRadius,
+            baseGravity: joint.settings.gravityPower,
+            baseWorldScale: this.physicsWorldScale(joint.bone, worldScale),
+          });
         }
       });
     }
-    // chibi 裙弹簧冻结状态（见 applyChibi 的 freezeSkirtSprings）。
+    // 只冻结本 rig 从管理器摘除的 Skirt 关节；Wing 仍按现有策略管理。
     this.skirtFrozen = false;
     this.frozenSkirtJoints = [];
-    // 碰撞体基准半径捕获（见 applyChibi 的 colliderScale）。
+    // 各关节会共享 collider group 和 collider，按 collider 对象去重，只捕获一次。
     this.colliderShapes = [];
     if (vrm.springBoneManager) {
+      const colliders = new Set();
       vrm.springBoneManager.joints.forEach((joint) => {
-        (joint.colliderGroups || []).forEach((entry) => {
-          if (entry.shape && entry.shape.radius != null && entry.collider) {
-            entry.shape.__matePetBaseRadius = entry.shape.radius;
-            this.colliderShapes.push({ shape: entry.shape, collider: entry.collider });
-          }
+        (joint.colliderGroups || []).forEach((group) => {
+          ((group && group.colliders) || []).forEach((collider) => {
+            if (!collider || colliders.has(collider)) return;
+            colliders.add(collider);
+            if (collider.shape && collider.shape.radius != null) {
+              this.colliderShapes.push({
+                shape: collider.shape, collider, baseRadius: collider.shape.radius,
+                baseWorldScale: this.physicsWorldScale(collider, worldScale),
+              });
+            }
+          });
         });
       });
     }
@@ -709,6 +762,7 @@ class PetRig {
     this.clipsReady = false;
     this.currentClip = null;
     this.clipPlaying = false;
+    this.poseTransition = null;
     this.idleClipIndex = 0;
     this.nextIdleSwitch = performance.now() + 12000;
     this.mixer.addEventListener('finished', () => {
@@ -1163,9 +1217,10 @@ class PetRig {
         this.modeUntil = now + 1500;
         break;
       case 'wave':
-        // 改用 VRMA clip（mixer 直接驱动 raw 骨）——程序姿势的 normalized
-        // 传导在袖面 LowerArm 段上不生效（探针实证），VRMA 路径已验证跟随。
-        this.stopClip();
+        if (this.mode === 'dance') audio.danceStop();
+        // Replacing hide cancels it: do not call endMode(), whose hideFinished
+        // notification would hide the window after the user requested a wave.
+        this.mode = 'wave';
         this.playClip('wave', true);
         this.modeStart = now;
         this.modeUntil = now + 1830;
@@ -1313,6 +1368,62 @@ class PetRig {
 
   // ---- chibi ---------------------------------------------------------------
 
+  physicsWorldScale(object, target) {
+    object.getWorldScale(target);
+    // 镜像骨会返回负轴；半径/力必须为正。非均匀尺度取最长轴包住碰撞体。
+    const scale = Math.max(Math.abs(target.x), Math.abs(target.y), Math.abs(target.z));
+    return Number.isFinite(scale) && scale > 0 ? scale : 1;
+  }
+
+  withSkirtSprings(callback) {
+    const manager = this.vrm.springBoneManager;
+    if (!manager) return;
+    // reset/setInitState 只遍历 active joints。临时接回本 rig 冻结的关节，
+    // 让管理器按父子依赖排序处理；finally 只摘除这次接回的，不动外部关节。
+    const attached = [];
+    try {
+      for (const entry of this.frozenSkirtJoints) {
+        if (!manager.joints.has(entry.joint)) {
+          manager.addJoint(entry.joint);
+          attached.push(entry.joint);
+        }
+      }
+      const result = callback(manager);
+      for (const entry of this.frozenSkirtJoints) entry.rotation.copy(entry.joint.bone.quaternion);
+      return result;
+    } finally {
+      for (const joint of attached) {
+        if (manager.joints.has(joint)) manager.deleteJoint(joint);
+      }
+    }
+  }
+
+  resetSpringBones() {
+    this.withSkirtSprings((manager) => manager.reset());
+  }
+
+  freezeSkirtSprings(freeze) {
+    const manager = this.vrm.springBoneManager;
+    if (!manager || this.skirtFrozen === freeze) return;
+    if (freeze) {
+      // reset 恢复 authored / 最近 setInitState 捕获的准静止朝向，不能把正被
+      // 碰撞顶翻的瞬态旋转冻结，也不能假定 rest quaternion 是单位四元数。
+      this.resetSpringBones();
+      this.frozenSkirtJoints = Array.from(manager.joints)
+        .filter((joint) => joint.bone && /^Skirt/.test(joint.bone.name || ''))
+        .map((joint) => ({ joint, rotation: joint.bone.quaternion.clone() }));
+      for (const entry of this.frozenSkirtJoints) manager.deleteJoint(entry.joint);
+    } else {
+      for (const entry of this.frozenSkirtJoints) {
+        if (!manager.joints.has(entry.joint)) manager.addJoint(entry.joint);
+      }
+      this.frozenSkirtJoints = [];
+      // 接回后按管理器依赖顺序重置尾迹，避免沿用缩放前的 Verlet 速度。
+      manager.reset();
+    }
+    this.skirtFrozen = freeze;
+  }
+
   setChibi(on, silent = false) {
     this.chibiTarget = on ? 1 : 0;
     if (silent) return;
@@ -1322,42 +1433,75 @@ class PetRig {
 
   applyChibi(dt) {
     this.chibi = damp(this.chibi, this.chibiTarget, 7, dt);
-    // Mate-Engine's ChibiToggle: armature ×0.3, head ×2.7 relative,
-    // upper legs ×0.6 relative. The same ratios keep the head huge compared
-    // with the tiny body without making the world-space head gigantic.
-    const scale = 1 - 0.68 * this.chibi;
-    this.root.scale.setScalar(scale);
+    // 在 authored 尺度上乘 chibi 比例，回到 0 时准确恢复非单位/非均匀缩放。
+    const scale = 1 - 0.62 * this.chibi;
+    this.root.scale.copy(this.rootRestScale).multiplyScalar(scale);
+    this.root.updateMatrix();
     if (this.raw.head) {
-      const headScale = 1 + 1.7 * this.chibi;
-      this.raw.head.scale.setScalar(headScale);
-      // 发根反向缩放抵消头部放大：头发链长 = 根 × 头 × hairLocal，
-      // hairLocal = 1/headScale 时头发与 chibi 身体等比（不再拖地）。
-      // 逐骨 getWorldScale 的 stiffness/hitRadius 补偿会自动跟随 ✓。
-      if (this.hairRootBones.length) {
-        const hairLocal = 1 / headScale;
-        for (const b of this.hairRootBones) {
-          b.scale.setScalar(hairLocal);
-          b.updateMatrix();
+      const headScale = 1 + 1.15 * this.chibi;
+      this.raw.head.scale.copy(this.headRestScale).multiplyScalar(headScale);
+      this.raw.head.updateMatrix();
+      // 发根保持头部尺度：贴头皮的「发帽」随之放大，盖住放大的头骨。
+      for (const bone of this.hairRootBones) {
+        // hairRootFactor 只在 chibi 满档时生效（0.7 = 发量收窄到头部尺度的 70%，
+        // 背面不再是一整块帘子，发帽仍能盖住头骨）；chibi=0 时保持 authored 尺度。
+        const hairVolume = 1 - (1 - this.hairRootFactor) * this.chibi;
+        bone.scale.copy(this.hairRootRestScales.get(bone))
+          .multiplyScalar(hairVolume);
+        bone.updateMatrix();
+      }
+      // 发尾等比缩小：只动链上前两节的 scale，整段发尾跟着缩，蒙皮不失真。
+      // 满档系数 0.55（用户选定）：折痕基本消失，发梢落在小腿附近；
+      // 更低会明显折，更高会拖到地面。
+      const tail = this.hairFactorOverride != null
+        ? this.hairFactorOverride
+        : 1 - 0.45 * this.chibi;
+      this.hairLengthFactor = tail;
+      // 两段各承担 √tail，总收缩仍等于 tail，但折痕被摊平成两处很浅的过渡。
+      const perLevel = Math.sqrt(tail);
+      // 发根径向偏移：把每条链第一节相对头部的偏移往内收，发量变窄但
+      // 发丝粗细不变（纯 scale 会把发丝一起压细，看起来发量反而变薄）。
+      const offsetFactor = 1 - (1 - this.hairOffsetFactor) * this.chibi;
+      const gather = 1 - (1 - this.hairGatherFactor) * this.chibi;
+      for (const entry of this.hairCutNodes) {
+        entry.node.scale.copy(entry.rest).multiplyScalar(perLevel);
+        if (entry.level === 1) {
+          entry.node.position.copy(entry.restPos).multiplyScalar(offsetFactor);
         }
+        entry.node.updateMatrix();
+      }
+      // 向中间收拢：每条链上所有节点的水平分量按 gather 收缩（沿链累积），
+      // 竖直方向与粗细不变，所以发丝是「往里聚」而不是「变短变细」。
+      for (const entry of this.hairChainNodes) {
+        entry.node.position.set(entry.rest.x * gather,
+                                entry.rest.y,
+                                entry.rest.z * gather);
+        entry.node.updateMatrix();
+      }
+    }
+    this.freezeSkirtSprings(this.chibi > 0.01);
+    for (const entry of this.frozenSkirtJoints) {
+      if (!this.vrm.springBoneManager.joints.has(entry.joint)) {
+        entry.joint.bone.quaternion.copy(entry.rotation);
+        entry.joint.bone.updateMatrix();
       }
     }
     // 腿骨不再 ×0.6：腿缩放会把大腿碰撞胶囊压向髋关节（裙根区域），上层
     // 裙骨被胶囊顶住外扩 = 裙子撑成伞。腿随根缩放（×0.32）即自然 chibi 比例，
     // 碰撞胶囊停在 authored 位置，裙摆自然垂搭在腿上。
 
-    // 世界单位参数按**各骨的实际世界缩放**补偿（getWorldScale 含根缩放 +
-    // 头 ×2.7 / 腿 ×0.6 / 手臂 ×1.0 的完整链路——统一系数会把袖环弹簧削弱
-    // 40%，手臂一动布料揉皱）：碰撞半径 + 刚度 + 命中半径。
+    // 世界单位参数跟随各自骨/碰撞体的实际世界尺度相对捕获值的变化。
+    // authored 非单位尺度在 chibi=0 不会重复乘入，镜像轴也不会产生负半径。
     const wsv = new THREE.Vector3();
-    for (const shape of this.colliderShapes) {
-      shape.collider.getWorldScale(wsv);
-      shape.shape.radius = shape.shape.__matePetBaseRadius * wsv.x;
+    for (const entry of this.colliderShapes) {
+      const relativeScale = this.physicsWorldScale(entry.collider, wsv) / entry.baseWorldScale;
+      entry.shape.radius = Math.min(entry.baseRadius, entry.radiusCap ?? Infinity) * relativeScale;
     }
     for (const entry of this.springSettings) {
-      entry.bone.getWorldScale(wsv);
-      entry.settings.stiffness = entry.settings.__matePetBaseStiffness * wsv.x;
-      entry.settings.hitRadius = entry.settings.__matePetBaseHitRadius * wsv.x;
-      entry.settings.gravityPower = entry.settings.__matePetBaseGravity * wsv.x;
+      const relativeScale = this.physicsWorldScale(entry.bone, wsv) / entry.baseWorldScale;
+      entry.settings.stiffness = entry.baseStiffness * relativeScale;
+      entry.settings.hitRadius = entry.baseHitRadius * relativeScale;
+      entry.settings.gravityPower = entry.baseGravity * relativeScale;
     }
 
     // 形变进行中每帧冻结弹簧（reset 把关节相对骨骼归位）：阻尼缩放每帧
@@ -1366,11 +1510,11 @@ class PetRig {
     // "teleport without a frame of flung hair"）。
     const morphing = Math.abs(this.chibi - this.chibiTarget) > 0.01;
     if (morphing) {
-      if (this.vrm.springBoneManager) this.vrm.springBoneManager.reset();
+      this.resetSpringBones();
       this.springResetPending = true;
     } else if (this.springResetPending) {
       this.springResetPending = false;
-      if (this.vrm.springBoneManager) this.vrm.springBoneManager.reset();
+      this.resetSpringBones();
     }
 
     if (Math.abs(this.chibi - this.lastChibiFit) > 0.015) {
@@ -1385,7 +1529,20 @@ class PetRig {
     this.root.position.y = 0;
     this.root.updateMatrixWorld(true);
     const box = new THREE.Box3().setFromObject(this.root);
-    this.groundOffset = Number.isFinite(box.min.y) ? -box.min.y : 0;
+    // 长发垂到脚以下是设计，不能拿发梢当落地基准：否则整只宠物被抬高，
+    // 头部会被顶出面板（「上半身消失」），发丝也会盖住下层的按钮。
+    // 地面只按非头发网格算。
+    const body = new THREE.Box3();
+    const part = new THREE.Box3();
+    this.root.traverse((object) => {
+      if (!object.isMesh || !object.geometry) return;
+      if (/^Hair/.test(object.name || '')) return;
+      object.geometry.computeBoundingBox();
+      part.copy(object.geometry.boundingBox).applyMatrix4(object.matrixWorld);
+      body.union(part);
+    });
+    const floor = body.isEmpty() ? box.min.y : Math.max(box.min.y, body.min.y);
+    this.groundOffset = Number.isFinite(floor) ? -floor : 0;
     // Real bounds drive the camera fit: hardcoded heights clipped the chibi
     // head because head-bone scaling changes the silhouette far more than a
     // uniform root scale suggests.
@@ -1416,8 +1573,8 @@ class PetRig {
     // void — "bubble nowhere near the pet". Box3 sees the root scale but
     // not the head bone's ×(1 + 1.7·chibi), so the chibi head top is
     // derived from the bind numbers captured in measureGround.
-    const scale = 1 - 0.68 * chibiMix;
-    const headScale = 1 + 1.7 * chibiMix;
+    const scale = 1 - 0.62 * chibiMix;
+    const headScale = 1 + 1.15 * chibiMix;
     let height = 1.55;
     let width = 1.35;
     if (Number.isFinite(this.bindHeadRestY) && Number.isFinite(this.bindHeadTopY)) {
@@ -1428,15 +1585,29 @@ class PetRig {
       height = Math.max(0.25, Math.max(scale * this.bindHeadTopY, headTop));
       width = Math.max(0.24, (Number.isFinite(this.bindWidth) ? this.bindWidth : 1.35) * scale);
     }
+    // 实测轮廓兜底：解析式只推了头骨放大，头发/头饰可能比它更高。
+    // 估小一点点，头顶就会被顶出面板（「看不到头」）。宁可略微拉远。
+    const measuredH = Number.isFinite(this.measuredHeight) ? this.measuredHeight : 0;
+    const measuredW = Number.isFinite(this.measuredWidth) ? this.measuredWidth : 0;
+    height = Math.max(height, measuredH * 1.06);
+    width = Math.max(width, measuredW * 1.06);
     const vFov = camera.fov * DEG;
     const hFov = 2 * Math.atan(Math.tan(vFov / 2) * camera.aspect);
-    const distanceV = (height * 0.5) / Math.tan(vFov / 2);
-    const distanceH = (width * 0.5) / Math.tan(hFov / 2);
-    const distance = Math.max(distanceV, distanceH) * 1.22;
-    // Chibi keeps a little floor margin: its baked clips dip the hips — the
-    // fitted stage must not push the feet through the bottom edge.
-    const lookY = height * (0.50 - 0.03 * chibiMix);
-    this.cameraGoal.set(0, lookY + height * 0.02, distance);
+    // 取景把「脚底」钉在视口下缘（只留一点点影子空间），而不是把人物垂直
+    // 居中。居中时面板一缩小，人物脚就会往上飘——缩放应该只改变大小，
+    // 脚的位置不动。
+    // 上下两端都要留在视口内：脚下留影子余量，头顶留 headroom。
+    // 只钉底边时，高度估算略小就会把头顶推出面板（「看不到头」）。
+    const footMargin = height * 0.05;
+    const headroom = height * 0.06;
+    const spanNeeded = height + footMargin + headroom;
+    const distanceV = (spanNeeded * 0.5) / Math.tan(vFov / 2);
+    const distanceH = (width * 0.5) / Math.tan(hFov / 2) * 1.22;
+    const distance = Math.max(distanceV, distanceH);
+    const halfVisible = distance * Math.tan(vFov / 2);
+    // 视口上缘 = height + headroom，下缘随之落在 -footMargin 或更低。
+    const lookY = height + headroom - halfVisible;
+    this.cameraGoal.set(0, lookY, distance);
     this.cameraLook.set(0, lookY, 0);
   }
 
@@ -1457,6 +1628,7 @@ class PetRig {
     this.modeY = 0;
     this.dragEnergy.x = damp(this.dragEnergy.x, 0, 7, dt);
     this.dragEnergy.y = damp(this.dragEnergy.y, 0, 7, dt);
+    this.restoreTransitionTarget();
     for (const name of Object.keys(this.offset)) this.offset[name].set(0, 0, 0);
     const procedural = !this.clipPlaying;
 
@@ -1490,6 +1662,7 @@ class PetRig {
       this.applyPoseToBones();
     }
     this.mixer.update(dt);
+    this.applyPoseTransition(dt);
     this.applyWingFold();
 
     if (this.clipPlaying && this.state === 'idle' && !this.mode
@@ -1510,7 +1683,7 @@ class PetRig {
     // AND clips the fitted stage at the apex (every bone motion shrinks with
     // chibi — the root offset must shrink with it). modeY stays in world
     // units: hide/appear must carry the whole pet out of the window.
-    const jumpY = this.jump * (1 - 0.68 * this.chibi);
+    const jumpY = this.jump * (1 - 0.62 * this.chibi);
     this.root.position.y = this.groundOffset + jumpY + this.modeY;
     // 转圈调试：绕自身竖轴匀速旋转（观察 360° 贴图/物理用）。
     if (this.spinSpeed) this.root.rotation.y += this.spinSpeed * dt;
@@ -1534,7 +1707,7 @@ class PetRig {
     // 翅膀和衣服——spin 是贴图/几何观察工具，每帧 reset 让 Hair/Skirt 静止
     // 在 rest 位（骨骼动画仍正常驱动），观察最干净。
     if (this.spinSpeed && this.vrm.springBoneManager) {
-      this.vrm.springBoneManager.reset();
+      this.resetSpringBones();
     }
     this.vrm.update(dt);
 
@@ -1638,9 +1811,9 @@ class PetRig {
     // 姿势摆成自然垂放后，在当前姿势重新捕获静止状态（setInitState 是
     // three-vrm 提供的「从姿势状态初始化弹簧」入口），袖布/羽翼从此以
     // 自然垂放为基准、摆动跟随手臂。
-    setTimeout(function () {
+    setTimeout(() => {
       try {
-        if (vrm.springBoneManager) vrm.springBoneManager.setInitState();
+        this.withSkirtSprings((manager) => manager.setInitState());
       } catch (error) {
         bridge.error(error);
       }
@@ -1664,9 +1837,51 @@ class PetRig {
     }
   }
 
+  beginPoseTransition() {
+    // stopAllAction restores mixer originals immediately. Capture the displayed
+    // normalized pose first, including fingers that a partial clip can omit.
+    // Consecutive commands before a frame share the same visible starting pose.
+    if (this.poseTransition && this.poseTransition.elapsed === 0) return;
+    const humanBones = this.vrm.humanoid.normalizedHumanBones;
+    const nodes = humanBones
+      ? Object.values(humanBones).map((entry) => entry.node)
+      : Object.values(this.bones);
+    const entries = nodes.filter(Boolean).map((node) => ({
+      node, fromRotation: node.quaternion.clone(), fromPosition: node.position.clone(),
+      targetRotation: node.quaternion.clone(), targetPosition: node.position.clone(),
+    }));
+    this.restoreTransitionTarget();
+    this.poseTransition = entries.length ? { elapsed: 0, entries } : null;
+  }
+
+  restoreTransitionTarget() {
+    // Blending must not become next frame's input: omitted tracks and procedural
+    // hips translation otherwise accumulate the previous blend instead of settling.
+    if (!this.poseTransition) return;
+    for (const entry of this.poseTransition.entries) {
+      entry.node.quaternion.copy(entry.targetRotation);
+      entry.node.position.copy(entry.targetPosition);
+    }
+  }
+
+  applyPoseTransition(dt) {
+    const transition = this.poseTransition;
+    if (!transition) return;
+    transition.elapsed += Math.max(0, dt);
+    const alpha = smooth(clamp(transition.elapsed / 0.25, 0, 1));
+    for (const entry of transition.entries) {
+      entry.targetRotation.copy(entry.node.quaternion);
+      entry.targetPosition.copy(entry.node.position);
+      entry.node.quaternion.slerpQuaternions(entry.fromRotation, entry.targetRotation, alpha);
+      entry.node.position.lerpVectors(entry.fromPosition, entry.targetPosition, alpha);
+    }
+    if (alpha >= 1) this.poseTransition = null;
+  }
+
   playClip(name, loops = true) {
     const clip = this.bakedClips[name];
     if (!clip) return false;
+    this.beginPoseTransition();
     this.mixer.stopAllAction();
     const action = this.mixer.clipAction(clip);
     action.reset();
@@ -1700,6 +1915,8 @@ class PetRig {
   }
 
   stopClip() {
+    if (!this.clipPlaying && !this.currentAction) return;
+    this.beginPoseTransition();
     this.mixer.stopAllAction();
     this.currentClip = null;
     this.currentAction = null;
@@ -2046,6 +2263,9 @@ function finishLoading() {
     }
   };
   const probeParams = new URLSearchParams(location.search);
+  if (probeParams.get('probe') === '1') {
+    window.__matePetProbe = { rig, scene, camera, renderer, THREE, setPaused: (value) => { paused = !!value; } };
+  }
   if (probeParams.has('probe')) {
     // 实验开关（机制取证用）：nocollide=1 关掉全部弹簧碰撞，allgrav=1 给
     // 所有弹簧布料上重力。用于判别外翻的力源是碰撞体还是零重力。
@@ -2084,18 +2304,11 @@ function finishLoading() {
       const hy = hipsNode ? hipsNode.getWorldPosition(new THREE.Vector3()).y : 0.8;
       const cap = capr * hy;
       let clamped = 0;
-      rig.vrm.springBoneManager.joints.forEach(function (j) {
-        (j.colliderGroups || []).forEach(function (grp) {
-          ((grp && grp.colliders) || []).forEach(function (col) {
-            if (col.shape && col.shape.radius != null) {
-              if (col.shape.__matePetBaseRadius != null && col.shape.__matePetBaseRadius > cap) {
-                col.shape.__matePetBaseRadius = cap;
-              }
-              if (col.shape.radius > cap) { col.shape.radius = cap; clamped++; }
-            }
-          });
-        });
-      });
+      for (const entry of rig.colliderShapes) {
+        // 保留原始半径；实验上限单独存储，不重捕获已缩放的 shape.radius。
+        entry.radiusCap = cap;
+        if (entry.shape.radius > cap) { entry.shape.radius = cap; clamped++; }
+      }
       bridge.log('probe: collider radius capped to ' + cap.toFixed(3) + ' hipsY=' + hy.toFixed(3) + ' clamped=' + clamped);
     }
     if (probeParams.get('dedupe') === '1' && rig.vrm.springBoneManager) {
@@ -2134,7 +2347,7 @@ function finishLoading() {
     // 再沉降 1.2s 截图——验证「T-pose 静止目标钉住袖布」的修复。
     const maybeReseedAndFinish = () => {
       if (probeParams.get('reseed') === '1' && rig.vrm.springBoneManager && !window.__probeReseeded) {
-        rig.vrm.springBoneManager.setInitState();
+        rig.withSkirtSprings((manager) => manager.setInitState());
         window.__probeReseeded = true;
         bridge.log('probe: spring init state re-captured, settling 1.2s');
         setTimeout(maybeReseedAndFinish, 1200);
@@ -2167,6 +2380,20 @@ function finishLoading() {
         camera.position.copy(rig.cameraGoal);
       }
       rig.update(1 / 60, performance.now());
+      // 头发链实测：chibi 下各段世界 Y，判断发帽覆盖与发梢是否穿地。
+      (function () {
+        const v = new THREE.Vector3();
+        const probe = [];
+        ['HairBack_K1', 'HairBack_K4', 'HairBack_K8', 'HairSide_A4_l', 'HairBangs_A2']
+          .forEach(function (nm) {
+            const b = rig.vrm.scene.getObjectByName(nm);
+            probe.push(nm + '=' + (b ? b.getWorldPosition(v.clone()).y.toFixed(3) : 'x'));
+          });
+        const ground = rig.groundOffset.toFixed(3);
+        bridge.log('probe: hairY ' + probe.join(' ') + ' ground=' + ground
+          + ' chibi=' + rig.chibi.toFixed(2) + ' chainNodes=' + rig.hairChainNodes.length
+          + ' lenFactor=' + rig.hairLengthFactor.toFixed(3));
+      })();
       window.__matePetDumpDiag();
       renderer.render(scene, camera);
       const mask = computeHitMask();
@@ -2297,6 +2524,8 @@ loader.load(
       rig.clipLoadPromise = rig.loadBakedClips(vrm, animationLoader);
       const params = new URLSearchParams(location.search);
       if (params.get('chibi') === '1' || window.__matePetWantedChibi === true) rig.setChibi(true, true);
+      // 头发缩放比例（1 = 完全跟随头部；越小发量越接近正常模式的比例）。
+      if (params.has('hairk')) rig.hairRootFactor = parseFloat(params.get('hairk'));
       if (params.get('muted') === '1') audio.setMuted(true);
       // 转圈调试：?spin=<rad/s>（--spin 启动参数映射而来），或运行时 setSpin 命令。
       if (params.get('spin')) rig.spinSpeed = Math.abs(parseFloat(params.get('spin'))) || 0.6;
@@ -2304,6 +2533,11 @@ loader.load(
       const probeState = params.get('state');
       if (probeState === 'dance') rig.play('dance');
       else if (probeState) rig.setState(probeState);
+      if (params.has('hairf')) rig.hairFactorOverride = parseFloat(params.get('hairf'));
+      // 临时调试开关：宠物背面朝我，方便检查头发缩放/发帽覆盖。
+      // 检查完把 PET_YAW_DEG 改回 0 即恢复正常朝向。
+      const PET_YAW_DEG = 0;
+      if (PET_YAW_DEG) rig.root.rotation.y = PET_YAW_DEG * Math.PI / 180;
       rig.resize();
       finishLoading();
     } catch (error) {
@@ -2336,7 +2570,7 @@ function animate() {
   const now = performance.now();
   const dt = Math.min(0.05, Math.max(0.001, clock.getDelta()));
   if (rig) rig.update(dt, now);
-  shadow.visible = !!rig;
+  shadow.visible = SHOW_GROUND_SHADOW && !!rig;
   renderer.render(scene, camera);
   // 800ms 节流刷新轮廓网格：摆动/呼吸/姿态漂移 ≤1 格，命中层有一格 padding 兜底。
   if (now - lastMaskAt > 800) { lastMaskAt = now; computeHitMask(); }

@@ -96,9 +96,9 @@ enum SafetyGuard {
 
     /// Returned for an EXISTING whitelist file whose bytes are not readable
     /// UTF-8 (the user's editor wrote UTF-16, or the file cannot be read).
-    /// The single-segment `*` matches every path's first ancestor —
-    /// `globMatchesPathOrAncestor` walks up to it — so an unreadable
-    /// protection file fails CLOSED (deletions denied) instead of silently
+    /// `globMatchesPathOrAncestor` explicitly treats this sentinel as a
+    /// match for every candidate, so an unreadable protection file fails
+    /// CLOSED (deletions denied) instead of silently
     /// degrading to "no patterns", which would fail every whitelisted path
     /// OPEN for as long as the mtime stood still. The sentinel is also
     /// visible to pattern renderers (Settings editor, whitelist_list), so
@@ -281,6 +281,10 @@ enum SafetyGuard {
     /// whitelisting a folder protects its whole subtree (the old `pattern/*`
     /// fallback only covered ONE extra level).
     static func globMatchesPathOrAncestor(_ pattern: String, _ path: String) -> Bool {
+        // This reserved internal pattern represents a protection file that
+        // could not be decoded. It must deny every candidate, including
+        // absolute paths whose ancestors contain '/'.
+        if pattern == unreadableWhitelistSentinel { return true }
         if glob(pattern, matches: path) { return true }
         var components = path.split(separator: "/").map(String.init)
         while !components.isEmpty {

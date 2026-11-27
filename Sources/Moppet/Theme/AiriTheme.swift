@@ -44,6 +44,32 @@ enum Airi {
     )
     static let pageBackground = dynamicColor(light: "#FFFFFF", dark: "#121212")
 
+    // PrototypeShell-aligned surfaces for shared feature-page components. These
+    // stay scoped to the shared UI primitives so Pet-specific surfaces retain
+    // their existing appearance.
+    static let prototypeCardBackground = dynamicColor(
+        light: NSColor.white.withAlphaComponent(0.70),
+        dark: NSColor(srgbRed: 52.0 / 255, green: 56.0 / 255, blue: 64.0 / 255, alpha: 0.74)
+    )
+    static let prototypeGroupedBackground = dynamicColor(
+        light: NSColor(srgbRed: 243.0 / 255, green: 245.0 / 255, blue: 247.0 / 255, alpha: 0.62),
+        dark: NSColor(srgbRed: 42.0 / 255, green: 46.0 / 255, blue: 53.0 / 255, alpha: 0.64)
+    )
+    static let prototypeOpaqueCardBackground = dynamicColor(
+        light: NSColor.windowBackgroundColor,
+        dark: NSColor.controlBackgroundColor
+    )
+    static let prototypeSeparator = dynamicColor(
+        light: NSColor(srgbRed: 35.0 / 255, green: 43.0 / 255, blue: 56.0 / 255, alpha: 0.14),
+        dark: NSColor(srgbRed: 232.0 / 255, green: 237.0 / 255, blue: 246.0 / 255, alpha: 0.17)
+    )
+    static let prototypeAccent = dynamicColor(light: "#2469CA", dark: "#2D6BC5")
+
+    /// Opaque action fills paired with white button labels. Kept separate from
+    /// the semantic accent and danger colors used for indicators and charts.
+    static let actionBlue = dynamicColor(light: "#2469CA", dark: "#2D6BC5")
+    static let actionRed = dynamicColor(light: "#C62828", dark: "#C83A3A")
+
     // MARK: - Accent (single dynamic hue, default 220.44 → Tailwind blue approximation)
 
     static let primary300 = dynamicColor(light: "#93C5FD", dark: "#BFDBFE")
@@ -159,7 +185,7 @@ enum Airi {
     // `.system(size:)` calls (down to 9pt — below comfortable legibility);
     // new code must use these tokens. 9pt is gone: the floor is 10.
 
-    static let pageTitleFont = Font.system(size: 30, weight: .regular)
+    static let pageTitleFont = Font.system(size: 30, weight: .semibold)
     static let titleFont = Font.system(size: 17, weight: .medium)
     static let emphasisFont = Font.system(size: 15, weight: .medium)
     /// Dashboard metric ladder — big rounded numerals. Keep the two sizes

@@ -1,7 +1,7 @@
 import SwiftUI
 import AppKit
 import MarkdownUI
-import MatePet
+import Pet
 
 // MARK: - Pet interaction (AppKit layer)
 
@@ -20,6 +20,16 @@ struct HitRegion: NSViewRepresentable {
 /// transparent space must fall through to the apps underneath instead of
 /// swallowing clicks. A click only belongs to Moppet when it lands on real
 /// content (a hit-region marker or the avatar interaction layer).
+/// 判断窗口内某点是否落在「可点击区域」（模型不透明像素 / 气泡卡片 / 功能按钮）。
+///
+/// 只靠 `hitTest` 返回 nil 并不能把点击让给下面的 App：点击先按窗口排层派发，
+/// 窗口自身仍会吃掉它。PetPanelController 用这个协议按光标位置动态切换
+/// `ignoresMouseEvents`，实现真正的穿透。
+@MainActor
+protocol PetHitRegionProviding: AnyObject {
+    func acceptsClick(atWindowPoint point: NSPoint) -> Bool
+}
+
 final class PetPanelHostingView<Content: View>: NSHostingView<Content> {
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard let superview else { return super.hitTest(point) }
@@ -30,13 +40,26 @@ final class PetPanelHostingView<Content: View>: NSHostingView<Content> {
 
     private func containsHitRegion(_ point: NSPoint) -> Bool {
         func walk(_ view: NSView) -> Bool {
-            if view is HitRegionView || view is MatePetInteractionNSView,
+            if let interaction = view as? MatePetInteractionNSView {
+                // NSView.hitTest expects a point in its superview's coordinates.
+                // The avatar owns only opaque model pixels, not its whole frame.
+                let parentPoint = interaction.superview?.convert(point, from: self) ?? point
+                return interaction.hitTest(parentPoint) != nil
+            }
+            if view is HitRegionView,
                view.bounds.contains(view.convert(point, from: self)) {
                 return true
             }
             return view.subviews.contains(where: walk)
         }
         return walk(self)
+    }
+}
+
+extension PetPanelHostingView: PetHitRegionProviding {
+    func acceptsClick(atWindowPoint point: NSPoint) -> Bool {
+        let local = convert(point, from: nil)
+        return bounds.contains(local) && containsHitRegion(local)
     }
 }
 
@@ -313,7 +336,7 @@ enum PetBubbleProbe {
 // MARK: - PetState → MatePet mapping
 
 extension PetState {
-    /// The MatePet module deliberately does not import Moppet's Core types;
+    /// The Pet module deliberately does not import Moppet's Core types;
     /// the app maps its richer bus state onto the renderer's small vocabulary.
     var matePetState: MatePetState {
         switch self {
@@ -756,6 +779,21 @@ struct PetView: View {
         guard let panel else { return }
         let frame = panel.frame
         guard abs(frame.width - size.width) > 0.5 || abs(frame.height - size.height) > 0.5 else { return }
+        // A size change (Settings slider) is anchored on the pet itself:
+        // feet and horizontal centre stay put, the panel grows/shrinks around
+        // them. Pin the right edge only for layout changes (bubble opening
+        // or closing), where the pet rides the panel centre by design.
+        if let anchor = PetPanelController.shared.consumeScaleAnchor() {
+            let target = NSRect(x: anchor.x - size.width / 2, y: anchor.y,
+                                width: size.width, height: size.height)
+            // Instant: animating each slider tick would lag behind the drag
+            // and read as the pet drifting. No screen-edge clamping either —
+            // that was what shoved the pet sideways when it grew near a
+            // display edge; with the centre anchored the pet stays visible.
+            panel.setFrame(target, display: true)
+            PetSettings.savedFrame = target
+            return
+        }
         let target = NSRect(x: frame.maxX - size.width, y: frame.minY,
                             width: size.width, height: size.height)
         // Streaming answers resize the panel repeatedly — an in-flight window
@@ -766,6 +804,7 @@ struct PetView: View {
             context.allowsImplicitAnimation = true
             panel.setFrame(target, display: true)
         }
+        PetSettings.savedFrame = panel.frame
     }
 
     /// Viewport height for a long answer when the screen itself is the limit

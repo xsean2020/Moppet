@@ -90,13 +90,20 @@ enum PurgeEngine {
                 }
             }
         }
-        for root in roots { walk(root, depth: 1) }
+        for root in roots {
+            progress(root.path)
+            walk(root, depth: 1)
+        }
+        progress("\(candidates.count)")
 
         // Sliding window of 8 (same ceiling as parallelSize's fan-out):
         // `cachedSize` walks the tree synchronously, so one unbounded task
         // per candidate parked a cooperative thread per artifact on cold
         // caches. The final bytes sort makes collection order irrelevant.
         let sizeOne = { @Sendable (url: URL, kind: String) -> Artifact? in
+            // A huge target/ can take tens of seconds to stat — report which
+            // candidate is being measured so the caller's UI stays alive.
+            progress(url.path)
             let summary = ScanEngine.cachedSize(of: url)
             guard summary.bytes > 0 else { return nil }
             return Artifact(

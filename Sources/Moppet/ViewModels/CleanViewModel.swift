@@ -251,9 +251,11 @@ final class CleanViewModel {
     }
 
     @MainActor
-    func clean() async {
+    func clean(findings confirmedFindings: [Finding]? = nil) async {
         guard !isCleaning else { return }
-        let findings = selectedFindings
+        // A confirmation review owns a value snapshot. Use it through execution
+        // and audit recording so later UI state cannot widen the confirmed set.
+        let findings = confirmedFindings ?? selectedFindings
         guard !findings.isEmpty else { return }
         isCleaning = true
         defer { isCleaning = false }

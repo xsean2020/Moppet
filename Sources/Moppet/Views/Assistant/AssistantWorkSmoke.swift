@@ -1,0 +1,798 @@
+import Foundation
+
+/// Offline integration checks for AssistantWorkspaceStore. No provider, credential
+/// store, network transport, or user project is used; an empty result means success.
+enum AssistantWorkSmoke {
+    @MainActor
+    static func run() async -> [String] {
+        await run(root: FileManager.default.temporaryDirectory)
+    }
+
+    /// Always create a unique fixture below `root`; it is never itself an
+    /// authorized Work directory.
+    @MainActor
+    static func run(root: URL) async -> [String] {
+        let fm = FileManager.default
+        let scratch = root.appendingPathComponent("assistant-work-smoke-\(UUID().uuidString)",
+                                                   isDirectory: true)
+        let projectAURL = scratch.appendingPathComponent("project-a", isDirectory: true)
+        let projectBURL = scratch.appendingPathComponent("project-b", isDirectory: true)
+        let rollouts = scratch.appendingPathComponent("rollouts", isDirectory: true)
+        var failures: [String] = []
+        do {
+            try fm.createDirectory(at: scratch, withIntermediateDirectories: false)
+            try fm.createDirectory(at: projectAURL, withIntermediateDirectories: false)
+            try fm.createDirectory(at: projectBURL, withIntermediateDirectories: false)
+            try fm.createDirectory(at: rollouts, withIntermediateDirectories: false)
+            try "offline fixture\n".write(
+                to: projectAURL.appendingPathComponent("fixture.txt"), atomically: true, encoding: .utf8)
+            try "offline fixture\n".write(
+                to: projectBURL.appendingPathComponent("fixture.txt"), atomically: true, encoding: .utf8)
+        } catch {
+            try? fm.removeItem(at: scratch)
+            return ["Assistant Work smoke fixture setup failed: \(error.localizedDescription)"]
+        }
+
+        let savedWorkspaceRoot = AssistantWorkspaceStore.rootOverride
+        let savedRolloutRoot = BrainRollout.rootOverride
+        let savedHarnessRoot = HarnessStore.rootOverride
+        let savedGrowthRoot = GrowthPaths.rootOverride
+        let savedGrowthEnabled = GrowthSettings.enabledOverride
+        let savedGrowthEvolve = GrowthSettings.evolveOverride
+        AssistantWorkspaceStore.rootOverride = scratch.appendingPathComponent("workspace-store", isDirectory: true)
+        BrainRollout.rootOverride = rollouts
+        HarnessStore.rootOverride = scratch.appendingPathComponent("harness", isDirectory: true)
+        GrowthPaths.rootOverride = scratch.appendingPathComponent("growth", isDirectory: true)
+        GrowthSettings.enabledOverride = false
+        GrowthSettings.evolveOverride = false
+
+        let runtimeTracker = RuntimeTracker()
+        var stores: [AssistantWorkspaceStore] = []
+        let gatedModel = GatedModel()
+        let cwdGatedModel = GatedModel()
+
+        func expect(_ condition: Bool, _ message: String) {
+            if !condition { failures.append(message) }
+        }
+
+        func makeStore(root: URL, model: BrainModel) -> AssistantWorkspaceStore {
+            AssistantWorkspaceStore(
+                mode: .live,
+                rootOverride: root,
+                runtimeFactory: {
+                    let runtime = WorkCodingRuntime(model: model)
+                    runtimeTracker.append(runtime)
+                    return runtime
+                },
+                settingsResolver: { configuration in
+                    // Explicitly keyless/offline even when fixture configuration names a vendor.
+                    AISettings(vendor: configuration.provider, baseURL: "", model: configuration.model,
+                               apiKey: "", activeProfileID: nil)
+                })
+        }
+
+        func waitUntil(timeout: TimeInterval = 5, _ condition: () -> Bool) async -> Bool {
+            let deadline = Date().addingTimeInterval(timeout)
+            while !condition(), Date() < deadline {
+                try? await Task.sleep(nanoseconds: 10_000_000)
+            }
+            return condition()
+        }
+
+        // Negative assertions still yield the executor repeatedly, but never
+        // use an unbounded wait or assume one sleep lets a queued task run.
+        func remainsTrue(timeout: TimeInterval = 0.2, _ condition: () -> Bool) async -> Bool {
+            let deadline = Date().addingTimeInterval(timeout)
+            while Date() < deadline {
+                guard condition() else { return false }
+                try? await Task.sleep(nanoseconds: 10_000_000)
+            }
+            return condition()
+        }
+
+        func submit(_ store: AssistantWorkspaceStore, prompt: String,
+                    projectID: String, workspaceID: String,
+                    configuration: AssistantWorkConfiguration) throws -> String {
+            guard let project = store.workspace(workspaceID)?.projects.first(where: { $0.id == projectID }),
+                  !project.activeSessionID.isEmpty else {
+                throw SmokeFailure(description: "fixture project has no active conversation: \(projectID)")
+            }
+            return try store.submitWork(prompt: prompt, conversationID: project.activeSessionID,
+                                        projectID: projectID, workspaceID: workspaceID,
+                                        attachments: [], configuration: configuration)
+        }
+
+        func drainRuntimes() async {
+            for runtime in runtimeTracker.snapshot { await runtime.stopAndWait() }
+        }
+
+        do {
+            let workspaceRoot = scratch.appendingPathComponent("workspace-store", isDirectory: true)
+            let store = makeStore(root: workspaceRoot, model: gatedModel)
+            stores.append(store)
+            let workspace = store.createEmptyWorkspace(named: "Smoke workspace")
+            let projectA = try store.openProject(at: projectAURL, named: "Project A", in: workspace.id)
+            let projectB = try store.openProject(at: projectBURL, named: "Project B", in: workspace.id)
+            let configurationA = AssistantWorkConfiguration(
+                provider: .glm, baseURL: "", model: "offline-project-a", profileID: nil,
+                depth: "low", sandboxMode: .workspaceWrite, approvalPolicy: .never, networkAccess: false)
+            let configurationB = AssistantWorkConfiguration(
+                provider: .glm, baseURL: "", model: "offline-project-b", profileID: nil,
+                depth: "high", sandboxMode: .workspaceWrite, approvalPolicy: .never, networkAccess: false)
+            try store.updateWorkConfiguration(configurationA, for: projectA.id)
+            try store.updateWorkConfiguration(configurationB, for: projectB.id)
+
+            let restoredConfigurationStore = AssistantWorkspaceStore(
+                mode: .live, rootOverride: workspaceRoot,
+                runtimeFactory: {
+                    let runtime = WorkCodingRuntime(model: ScriptedModel(scripted: []))
+                    runtimeTracker.append(runtime)
+                    return runtime
+                },
+                settingsResolver: { configuration in
+                    AISettings(vendor: configuration.provider, baseURL: "", model: configuration.model,
+                               apiKey: "", activeProfileID: nil)
+                })
+            stores.append(restoredConfigurationStore)
+            let restoredA = restoredConfigurationStore.workspace(workspace.id)?.projects.first { $0.id == projectA.id }
+            let restoredB = restoredConfigurationStore.workspace(workspace.id)?.projects.first { $0.id == projectB.id }
+            expect(restoredA?.modelConfiguration == configurationA
+                && restoredB?.modelConfiguration == configurationB,
+                   "separate project work configurations survive persistence and reload")
+
+            do {
+                let legacyRoot = scratch.appendingPathComponent("legacy-store", isDirectory: true)
+                let legacyState: [String: Any] = [
+                    "workspaces": [[
+                        "id": "legacy-workspace",
+                        "name": "Legacy workspace",
+                        "activeProjectID": "legacy-project",
+                        "projects": [[
+                            "id": "legacy-project",
+                            "name": "Legacy project",
+                            "authorizedRoots": [projectAURL.path],
+                            "grants": [projectAURL.path],
+                            "activeSessionID": "legacy-conversation",
+                            "demoGrant": false,
+                            "conversations": [[
+                                "id": "legacy-conversation",
+                                "title": "Legacy conversation",
+                                "messages": [[
+                                    "id": "00000000-0000-0000-0000-000000000001",
+                                    "role": "user",
+                                    "text": "legacy message",
+                                ]],
+                            ]],
+                        ]],
+                    ]],
+                    "activeWorkspaceID": "legacy-workspace",
+                    "tasks": [[
+                        "id": "legacy-task",
+                        "title": "Legacy task",
+                        "prompt": "legacy prompt",
+                        "status": "success",
+                        "steps": [["id": "legacy-step", "label": "Legacy", "detail": "Done"]],
+                        "config": [
+                            "sessionID": "legacy-conversation",
+                            "projectID": "legacy-project",
+                            "model": "legacy-model",
+                            "depth": "low",
+                            "workspaceName": "Legacy workspace",
+                            "projectName": "Legacy project",
+                            "rootCount": 1,
+                        ],
+                        "snapshotRoots": [projectAURL.path],
+                    ]],
+                ]
+                let data = try JSONSerialization.data(withJSONObject: legacyState, options: [.sortedKeys])
+                let legacyURL = legacyRoot.appendingPathComponent("assistant-work.json")
+                try fm.createDirectory(at: legacyRoot, withIntermediateDirectories: true)
+                try data.write(to: legacyURL)
+                let legacyStore = makeStore(root: legacyRoot, model: ScriptedModel(scripted: []))
+                stores.append(legacyStore)
+                let legacyProject = legacyStore.workspace("legacy-workspace")?.projects.first
+                let legacyConversation = legacyProject?.conversations.first
+                let legacyTask = legacyStore.tasks.first { $0.id == "legacy-task" }
+                expect(legacyProject?.rootBookmarks.isEmpty == true
+                    && legacyProject?.modelConfiguration == nil,
+                       "legacy projects load without bookmarks or a saved model configuration")
+                expect(legacyConversation?.draft == "" && legacyConversation?.sendKind == "new"
+                    && legacyConversation?.messages.first?.provenance == ""
+                    && legacyConversation?.selectedTaskID == "" && legacyConversation?.planExpanded == false
+                    && legacyConversation?.inspectorOpen == true
+                    && legacyConversation?.capabilitySelection.skillID == ""
+                    && legacyConversation?.capabilitySelection.toolKey == ""
+                    && legacyConversation?.attachments.isEmpty == true
+                    && legacyConversation?.workingDirectory == nil,
+                       "legacy conversations load with current default selections and empty optional state")
+                expect(legacyTask?.config.workConfiguration == AssistantWorkConfiguration(
+                    provider: .glm, model: "legacy-model", depth: "low")
+                    && legacyTask?.steps.first?.status == .pending
+                    && !legacyStore.drawerOpen && !legacyStore.drawerAll,
+                       "legacy task configuration and state metadata decode with compatible defaults")
+            } catch {
+                failures.append("legacy Assistant Work persistence fixture failed: \(error.localizedDescription)")
+            }
+
+            // Use the repository's ScriptedModel through the injected runtime
+            // factory for a full successful store -> runtime -> persistence turn.
+            let scriptedModel = ScriptedModel(scripted: [[
+                .completed(finalMessage: "scripted offline completion", usage: nil),
+            ]])
+            let scriptedRoot = scratch.appendingPathComponent("scripted-store", isDirectory: true)
+            let scriptedStore = makeStore(root: scriptedRoot, model: scriptedModel)
+            stores.append(scriptedStore)
+            let scriptedWorkspace = scriptedStore.createEmptyWorkspace(named: "Scripted workspace")
+            let scriptedProject = try scriptedStore.openProject(
+                at: projectAURL, named: "Scripted project", in: scriptedWorkspace.id)
+            let scriptedTaskID = try submit(scriptedStore, prompt: "scripted offline turn",
+                                            projectID: scriptedProject.id,
+                                            workspaceID: scriptedWorkspace.id,
+                                            configuration: configurationA)
+            expect(await waitUntil {
+                scriptedStore.tasks.first(where: { $0.id == scriptedTaskID })?.status == .success
+            }, "injected ScriptedModel completes a Work-store task offline")
+            expect(scriptedModel.receivedUserTexts.contains("scripted offline turn"),
+                   "the scripted runtime receives only its submitted fixture prompt")
+
+            // Tasks in one project are serialized. Cancelling a queued task
+            // removes it without submitting it to the model.
+            let firstID = try submit(store, prompt: "serial-first", projectID: projectA.id,
+                                     workspaceID: workspace.id, configuration: configurationA)
+            expect(await waitUntil { gatedModel.receivedPrompts.contains("serial-first") },
+                   "the first same-project task reaches the gated offline model")
+            let secondID = try submit(store, prompt: "serial-second", projectID: projectA.id,
+                                      workspaceID: workspace.id, configuration: configurationA)
+            let cancelledID = try submit(store, prompt: "serial-cancelled", projectID: projectA.id,
+                                         workspaceID: workspace.id, configuration: configurationA)
+            store.cancelTask(cancelledID)
+            expect(store.tasks.first(where: { $0.id == secondID })?.status == .pending
+                && store.tasks.first(where: { $0.id == cancelledID })?.status == .cancelled
+                && gatedModel.receivedPrompts == ["serial-first"],
+                   "same-project work queues serially and a pending task cancels without running")
+            gatedModel.complete("serial-first")
+            expect(await waitUntil { gatedModel.receivedPrompts.contains("serial-second") },
+                   "the next same-project task starts only after the first finishes")
+            gatedModel.complete("serial-second")
+            expect(await waitUntil {
+                [firstID, secondID, cancelledID].allSatisfy { id in
+                    store.tasks.first(where: { $0.id == id })?.status.isTerminal == true
+                }
+            }, "same-project task outcomes settle")
+            expect(!gatedModel.receivedPrompts.contains("serial-cancelled"),
+                   "a cancelled pending task is never submitted")
+
+            // A second project owns a separate drain and may run while the
+            // first project's model turn remains gated.
+            let parallelAID = try submit(store, prompt: "parallel-project-a", projectID: projectA.id,
+                                         workspaceID: workspace.id, configuration: configurationA)
+            expect(await waitUntil { gatedModel.receivedPrompts.contains("parallel-project-a") },
+                   "project A starts its independent gated task")
+            let parallelBID = try submit(store, prompt: "parallel-project-b", projectID: projectB.id,
+                                         workspaceID: workspace.id, configuration: configurationB)
+            expect(await waitUntil {
+                gatedModel.receivedPrompts.contains("parallel-project-b")
+            }, "project B runs independently while project A is still active")
+            gatedModel.complete("parallel-project-a")
+            gatedModel.complete("parallel-project-b")
+            expect(await waitUntil {
+                [parallelAID, parallelBID].allSatisfy { id in
+                    store.tasks.first(where: { $0.id == id })?.status == .success
+                }
+            }, "independent project tasks complete")
+
+            let drainJoinPathA = projectAURL.appendingPathComponent("drain-join-a.txt")
+                .standardizedFileURL.resolvingSymlinksInPath()
+            let drainJoinPathB = projectBURL.appendingPathComponent("drain-join-b.txt")
+                .standardizedFileURL.resolvingSymlinksInPath()
+            try "drain join baseline A\n".write(to: drainJoinPathA, atomically: true, encoding: .utf8)
+            try "drain join baseline B\n".write(to: drainJoinPathB, atomically: true, encoding: .utf8)
+            let drainJoinFinalA = "late drain join write A\n"
+            let drainJoinFinalB = "late drain join write B\n"
+            gatedModel.writeOnRelease(drainJoinFinalA, to: drainJoinPathA, for: "drain-join-a")
+            gatedModel.writeOnRelease(drainJoinFinalB, to: drainJoinPathB, for: "drain-join-b")
+            let drainJoinAID = try submit(store, prompt: "drain-join-a", projectID: projectA.id,
+                                          workspaceID: workspace.id, configuration: configurationA)
+            let drainJoinBID = try submit(store, prompt: "drain-join-b", projectID: projectB.id,
+                                          workspaceID: workspace.id, configuration: configurationB)
+            expect(await waitUntil { gatedModel.isHeld("drain-join-a") },
+                   "runtime-drain join fixture holds project A")
+            expect(await waitUntil { gatedModel.isHeld("drain-join-b") },
+                   "runtime-drain join fixture holds independent project B")
+            store.cancelTask(drainJoinAID)
+            var drainJoinCompleted = false
+            let drainJoin = Task { @MainActor in
+                await store.awaitRuntimeDrain()
+                drainJoinCompleted = true
+            }
+            await Task.yield()
+            expect(await remainsTrue(timeout: 0.1) { !drainJoinCompleted },
+                   "runtime-drain join waits while the first executor is still held")
+            store.cancelTask(drainJoinBID)
+            gatedModel.complete("drain-join-a")
+            expect(await waitUntil {
+                store.tasks.first(where: { $0.id == drainJoinAID })?.changedFiles.contains(where: {
+                    $0.path == "drain-join-a.txt" && $0.after == drainJoinFinalA
+                }) == true
+            }, "first runtime drain records its late file write")
+            expect(await remainsTrue(timeout: 0.1) {
+                !drainJoinCompleted && gatedModel.isHeld("drain-join-b")
+                    && !gatedModel.hasReturned("drain-join-b")
+            }, "runtime-drain join stays pending for the later project drain")
+            gatedModel.complete("drain-join-b")
+            await drainJoin.value
+            expect(drainJoinCompleted
+                && [drainJoinAID, drainJoinBID].allSatisfy { id in
+                    store.tasks.first(where: { $0.id == id })?.status == .cancelled
+                }
+                && store.tasks.first(where: { $0.id == drainJoinAID })?.changedFiles.contains(where: {
+                    $0.path == "drain-join-a.txt" && $0.after == drainJoinFinalA
+                }) == true
+                && store.tasks.first(where: { $0.id == drainJoinBID })?.changedFiles.contains(where: {
+                    $0.path == "drain-join-b.txt" && $0.after == drainJoinFinalB
+                }) == true,
+                   "runtime-drain join includes a second project drain scheduled while it waits")
+
+            // The cancelled executor remains inside streamTurn until release.
+            // B must advance during that drain; A's next baseline must not.
+            let fixtureA = projectAURL.appendingPathComponent("fixture.txt")
+                .standardizedFileURL.resolvingSymlinksInPath()
+            let cancelledFinal = "final write from cancelled project A\n"
+            gatedModel.writeOnRelease(cancelledFinal, to: fixtureA, for: "cancel-active-a")
+            let cancelledActiveID = try submit(store, prompt: "cancel-active-a", projectID: projectA.id,
+                                              workspaceID: workspace.id, configuration: configurationA)
+            expect(await waitUntil { gatedModel.isHeld("cancel-active-a") },
+                   "active cancellation fixture explicitly enters the suspended model call")
+            let afterCancelID = try submit(store, prompt: "after-cancel-a", projectID: projectA.id,
+                                          workspaceID: workspace.id, configuration: configurationA)
+            let cancellationReason = "offline cancellation must survive late executor completion"
+            store.cancelTask(cancelledActiveID, reason: cancellationReason)
+            expect(store.tasks.first(where: { $0.id == cancelledActiveID })?.status == .cancelled
+                && gatedModel.isHeld("cancel-active-a") && !gatedModel.hasReturned("cancel-active-a"),
+                   "cancellation settles the UI while the checked-continuation executor is still held")
+            let whileDrainingBID = try submit(store, prompt: "while-cancel-draining-b", projectID: projectB.id,
+                                             workspaceID: workspace.id, configuration: configurationB)
+            expect(await waitUntil { gatedModel.isHeld("while-cancel-draining-b") },
+                   "independent project B enters its model while cancelled A is still draining")
+            gatedModel.complete("while-cancel-draining-b")
+            expect(await waitUntil {
+                store.tasks.first(where: { $0.id == whileDrainingBID })?.status == .success
+            }, "project B completes without releasing project A's cancelled executor")
+            expect(await remainsTrue {
+                gatedModel.isHeld("cancel-active-a") && !gatedModel.hasReturned("cancel-active-a")
+                    && !gatedModel.receivedPrompts.contains("after-cancel-a")
+                    && store.tasks.first(where: { $0.id == afterCancelID })?.status == .pending
+                    && store.tasks.first(where: { $0.id == afterCancelID })?.changeBaselineComplete == false
+                    && store.tasks.first(where: { $0.id == afterCancelID })?.changeBaseline.isEmpty == true
+            }, "same-project work and baseline capture wait throughout the cancelled executor drain")
+            gatedModel.complete("cancel-active-a")
+            expect(await waitUntil { gatedModel.isHeld("after-cancel-a") },
+                   "same-project queued work starts after the cancelled executor is explicitly released")
+            expect(gatedModel.hasReturned("cancel-active-a")
+                && gatedModel.returnedAfterCancellation("cancel-active-a"),
+                   "the active executor really survived Task.cancel and returned only after release")
+            let cancelledEvidence = store.tasks.first { $0.id == cancelledActiveID }
+            expect(cancelledEvidence?.status == .cancelled
+                && cancelledEvidence?.response == cancellationReason
+                && cancelledEvidence?.error == cancellationReason
+                && cancelledEvidence?.steps.allSatisfy { $0.status == .cancelled } == true
+                && cancelledEvidence?.changeSnapshotComplete == true
+                && cancelledEvidence?.changedFiles.contains(where: {
+                    $0.path == "fixture.txt" && $0.before == "offline fixture\n" && $0.after == cancelledFinal
+                }) == true,
+                   "final cancelled evidence records the late write without replacing the cancellation outcome")
+            expect(store.tasks.first(where: { $0.id == afterCancelID })?.changeBaseline[fixtureA.path] == cancelledFinal
+                && store.tasks.first(where: { $0.id == afterCancelID })?.changeBaselineComplete == true,
+                   "the next same-project baseline includes the cancelled executor's final write")
+            gatedModel.complete("after-cancel-a")
+            expect(await waitUntil {
+                store.tasks.first(where: { $0.id == afterCancelID })?.status == .success
+            }, "same-project successor completes after cancellation cleanup")
+            expect(store.tasks.first(where: { $0.id == afterCancelID })?.changedFiles.isEmpty == true,
+                   "the successor does not claim the cancelled predecessor's file change")
+
+            // Reopen immediately, before releasing the old executor. New same-
+            // project work must wait; the discarded old queue stays historical.
+            let interruptedFinal = "final write from interrupted project A\n"
+            gatedModel.writeOnRelease(interruptedFinal, to: fixtureA, for: "close-active")
+            let closingActiveID = try submit(store, prompt: "close-active", projectID: projectA.id,
+                                             workspaceID: workspace.id, configuration: configurationA)
+            expect(await waitUntil { gatedModel.isHeld("close-active") },
+                   "close/reopen fixture explicitly holds an unfinished executor")
+            let closingPendingID = try submit(store, prompt: "close-pending", projectID: projectA.id,
+                                              workspaceID: workspace.id, configuration: configurationA)
+            expect(store.tasks.first(where: { $0.id == closingPendingID })?.status == .pending,
+                   "close/reopen fixture includes queued unfinished work")
+            store.closeWork()
+            let interruptedResponse = store.tasks.first(where: { $0.id == closingActiveID })?.response
+            let interruptedError = store.tasks.first(where: { $0.id == closingActiveID })?.error
+            expect([closingActiveID, closingPendingID].allSatisfy { id in
+                store.tasks.first(where: { $0.id == id })?.status == .interrupted
+            } && gatedModel.isHeld("close-active"),
+                   "closing Work interrupts active and queued history before the old executor drains")
+            store.reopenWork()
+            let reopenedTaskID = try submit(store, prompt: "close-reopened-a", projectID: projectA.id,
+                                           workspaceID: workspace.id, configuration: configurationA)
+            let reopenedBID = try submit(store, prompt: "close-reopened-b", projectID: projectB.id,
+                                        workspaceID: workspace.id, configuration: configurationB)
+            expect(await waitUntil { gatedModel.isHeld("close-reopened-b") },
+                   "reopened independent project B advances while the old project A executor is held")
+            gatedModel.complete("close-reopened-b")
+            expect(await waitUntil {
+                store.tasks.first(where: { $0.id == reopenedBID })?.status == .success
+            }, "reopened project B completes independently of the old executor drain")
+            expect(await remainsTrue {
+                gatedModel.isHeld("close-active") && !gatedModel.hasReturned("close-active")
+                    && !gatedModel.receivedPrompts.contains("close-reopened-a")
+                    && !gatedModel.receivedPrompts.contains("close-pending")
+                    && store.tasks.first(where: { $0.id == reopenedTaskID })?.status == .pending
+                    && store.tasks.first(where: { $0.id == reopenedTaskID })?.changeBaselineComplete == false
+                    && [closingActiveID, closingPendingID].allSatisfy { id in
+                        store.tasks.first(where: { $0.id == id })?.status == .interrupted
+                    }
+            }, "immediate reopen holds new same-project work and never requeues interrupted history")
+            gatedModel.complete("close-active")
+            expect(await waitUntil { gatedModel.isHeld("close-reopened-a") },
+                   "reopened same-project task starts only after the old executor drains")
+            expect(gatedModel.returnedAfterCancellation("close-active")
+                && store.tasks.first(where: { $0.id == reopenedTaskID })?.changeBaseline[fixtureA.path] == interruptedFinal,
+                   "reopened same-project baseline includes the interrupted executor's final write")
+            let interruptedEvidence = store.tasks.first { $0.id == closingActiveID }
+            expect(interruptedEvidence?.status == .interrupted
+                && interruptedEvidence?.response == interruptedResponse
+                && interruptedEvidence?.error == interruptedError
+                && interruptedEvidence?.steps.allSatisfy { $0.status == .cancelled } == true
+                && interruptedEvidence?.changeSnapshotComplete == true
+                && interruptedEvidence?.changedFiles.contains(where: {
+                    $0.path == "fixture.txt" && $0.before == cancelledFinal && $0.after == interruptedFinal
+                }) == true,
+                   "late close-drain evidence preserves the original interrupted outcome and history")
+            gatedModel.complete("close-reopened-a")
+            expect(await waitUntil {
+                store.tasks.first(where: { $0.id == reopenedTaskID })?.status == .success
+            }, "new work completes after an immediate close/reopen drain")
+            expect(store.tasks.first(where: { $0.id == reopenedTaskID })?.changedFiles.isEmpty == true
+                && !gatedModel.receivedPrompts.contains("close-pending"),
+                   "reopened work neither claims the old write nor resurrects the old queued task")
+
+            // Revoke B while it has an executor and queued work. Finishing the
+            // old executor must not dispatch any task with the revoked grant.
+            let revokedActiveID = try submit(store, prompt: "revoke-active-b", projectID: projectB.id,
+                                            workspaceID: workspace.id, configuration: configurationB)
+            expect(await waitUntil { gatedModel.isHeld("revoke-active-b") },
+                   "root revocation fixture explicitly enters its active executor")
+            let revokedQueuedID = try submit(store, prompt: "revoke-queued-b", projectID: projectB.id,
+                                            workspaceID: workspace.id, configuration: configurationB)
+            store.removeRoot(projectBURL.path, from: projectB.id)
+            expect([revokedActiveID, revokedQueuedID].allSatisfy { id in
+                guard let task = store.tasks.first(where: { $0.id == id }) else { return false }
+                return task.status == .cancelled && task.scopeRevoked
+            }, "revoking a root cancels both active and queued captured authorizations")
+            do {
+                _ = try submit(store, prompt: "revoke-new-b", projectID: projectB.id,
+                               workspaceID: workspace.id, configuration: configurationB)
+                failures.append("new Work submission unexpectedly accepted a revoked project root")
+            } catch let error as AssistantWorkStoreError {
+                expect(error == .noAuthorizedRoots, "revoked root rejects new work with noAuthorizedRoots")
+            }
+            expect(await remainsTrue {
+                gatedModel.isHeld("revoke-active-b") && !gatedModel.receivedPrompts.contains("revoke-queued-b")
+            }, "revoked queued work stays undispatched while its predecessor drains")
+            gatedModel.complete("revoke-active-b")
+            expect(await waitUntil {
+                gatedModel.returnedAfterCancellation("revoke-active-b")
+                    && store.tasks.first(where: { $0.id == revokedActiveID })?.changeSnapshotComplete == true
+            }, "the revoked active executor drains and its terminal evidence is merged")
+            expect(await remainsTrue {
+                !gatedModel.receivedPrompts.contains("revoke-queued-b")
+                    && !gatedModel.receivedPrompts.contains("revoke-new-b")
+                    && [revokedActiveID, revokedQueuedID].allSatisfy { id in
+                        store.tasks.first(where: { $0.id == id })?.status == .cancelled
+                    }
+            }, "releasing a revoked executor never runs the old queue or a rejected new task")
+
+            // Revoking only the selected conversation's root clears its cwd;
+            // the next submission freezes to the project's remaining grant.
+            let remainingRootID = try submit(store, prompt: "remaining-root-check", projectID: projectA.id,
+                                             workspaceID: workspace.id, configuration: configurationA)
+            expect(await waitUntil { gatedModel.isHeld("remaining-root-check") },
+                   "working-directory revocation fixture holds its active executor")
+            let remainingRootConversation = store.workspace(workspace.id)?.projects
+                .first(where: { $0.id == projectA.id })?.activeSessionID ?? ""
+            let remainingRootPath = projectBURL.standardizedFileURL.resolvingSymlinksInPath().path
+            try store.addRoot(at: projectBURL, to: projectA.id)
+            try store.setWorkingDirectory(projectAURL, conversationID: remainingRootConversation,
+                                          projectID: projectA.id)
+            store.removeRoot(projectAURL.path, from: projectA.id)
+            let remainingRootsTaskID = try submit(store, prompt: "remaining-root-submit", projectID: projectA.id,
+                                                  workspaceID: workspace.id, configuration: configurationA)
+            let remainingTask = store.tasks.first { $0.id == remainingRootsTaskID }
+            expect(remainingTask?.config.workingDirectory == remainingRootPath
+                && remainingTask?.snapshotRoots == [remainingRootPath],
+                   "revoking a cwd root clears it and falls back to the remaining authorized root")
+            store.removeRoot(projectBURL.path, from: projectA.id)
+            do {
+                _ = try submit(store, prompt: "all-roots-revoked", projectID: projectA.id,
+                               workspaceID: workspace.id, configuration: configurationA)
+                failures.append("new Work submission unexpectedly accepted a project with all roots revoked")
+            } catch let error as AssistantWorkStoreError {
+                expect(error == .noAuthorizedRoots,
+                       "new work rejects submission after the last remaining root is revoked")
+            }
+            expect(store.tasks.first(where: { $0.id == remainingRootID })?.scopeRevoked == true
+                && store.tasks.first(where: { $0.id == remainingRootsTaskID })?.scopeRevoked == true,
+                   "revoking both captured roots marks their work history as revoked")
+
+            // stopAndWait must include the real executor, not just its already-
+            // delivered stop callback, before persisted terminal evidence is read.
+            // All lifecycle prompts are done; release unexpected late entrants as
+            // well so a failed assertion cannot strand fixture cleanup.
+            gatedModel.completeAll()
+            await drainRuntimes()
+            await store.awaitRuntimeDrain()
+            expect(store.tasks.first(where: { $0.id == cancelledActiveID })?.changedFiles.contains(where: {
+                $0.path == "fixture.txt" && $0.after == cancelledFinal
+            }) == true, "stopAndWait retains the cancelled executor's final file evidence")
+
+            let reopenedStore = makeStore(root: workspaceRoot, model: gatedModel)
+            stores.append(reopenedStore)
+            let persistedCancelled = reopenedStore.tasks.first { $0.id == cancelledActiveID }
+            let persistedInterrupted = reopenedStore.tasks.first { $0.id == closingActiveID }
+            expect(persistedCancelled?.status == .cancelled
+                && persistedCancelled?.response == cancellationReason
+                && persistedCancelled?.error == cancellationReason
+                && persistedCancelled?.changeSnapshotComplete == true
+                && persistedCancelled?.changedFiles.contains(where: { $0.after == cancelledFinal }) == true,
+                   "final cancelled evidence and cancellation outcome survive persistence and reload")
+            expect(persistedInterrupted?.status == .interrupted
+                && persistedInterrupted?.response == interruptedResponse
+                && persistedInterrupted?.error == interruptedError
+                && persistedInterrupted?.changeSnapshotComplete == true
+                && persistedInterrupted?.changedFiles.contains(where: { $0.after == interruptedFinal }) == true
+                && reopenedStore.tasks.first(where: { $0.id == closingPendingID })?.status == .interrupted,
+                   "final interrupted evidence and discarded queue history survive persistence and reload")
+            let beforeReloadPromptCount = gatedModel.receivedPrompts.count
+            expect(await remainsTrue {
+                gatedModel.receivedPrompts.count == beforeReloadPromptCount
+                    && !gatedModel.receivedPrompts.contains("close-pending")
+                    && !gatedModel.receivedPrompts.contains("revoke-queued-b")
+            }, "loading history never restarts interrupted or revoked tasks")
+        } catch {
+            failures.append("Assistant Work smoke failed: \(error.localizedDescription)")
+        }
+
+        do {
+            // Cwd is a per-conversation choice inside existing grants, not a
+            // replacement authorization root. Isolate this fixture's snapshots.
+            let cwdRoot = scratch.appendingPathComponent("cwd-project", isDirectory: true)
+            let nested = cwdRoot.appendingPathComponent("nested", isDirectory: true)
+            let alternate = cwdRoot.appendingPathComponent("alternate", isDirectory: true)
+            let sibling = scratch.appendingPathComponent("cwd-project-sibling", isDirectory: true)
+            let additional = scratch.appendingPathComponent("cwd-additional", isDirectory: true)
+            for directory in [cwdRoot, nested, alternate, sibling, additional] {
+                try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+            }
+            try "nested relative fixture\n".write(to: nested.appendingPathComponent("relative.txt"),
+                                                  atomically: true, encoding: .utf8)
+            let parentFile = cwdRoot.appendingPathComponent("parent.txt")
+            let additionalFile = additional.appendingPathComponent("additional.txt")
+            try "authorized parent fixture\n".write(to: parentFile, atomically: true, encoding: .utf8)
+            try "additional grant fixture\n".write(to: additionalFile, atomically: true, encoding: .utf8)
+            func readCall(_ id: String, _ path: String) throws -> BrainStreamEvent {
+                let data = try JSONSerialization.data(withJSONObject: ["path": path], options: [.sortedKeys])
+                return .toolCall(BrainToolCall(callID: id, name: "read_file",
+                                               argumentsJSON: String(decoding: data, as: UTF8.self)))
+            }
+            let cwdModel = ScriptedModel(scripted: [
+                [try readCall("cwd-relative", "relative.txt"),
+                 try readCall("cwd-parent", parentFile.path),
+                 try readCall("cwd-additional", additionalFile.path),
+                 .completed(finalMessage: nil, usage: nil)],
+                [.completed(finalMessage: "cwd fixture complete", usage: nil)],
+            ])
+            var cwdRuntimeStarts = 0
+            let cwdPersistenceRoot = scratch.appendingPathComponent("cwd-store", isDirectory: true)
+            let cwdStore = AssistantWorkspaceStore(
+                mode: .live, rootOverride: cwdPersistenceRoot,
+                runtimeFactory: {
+                    let model: BrainModel = cwdRuntimeStarts == 0 ? cwdGatedModel : cwdModel
+                    cwdRuntimeStarts += 1
+                    let runtime = WorkCodingRuntime(model: model)
+                    runtimeTracker.append(runtime)
+                    return runtime
+                },
+                settingsResolver: { configuration in
+                    AISettings(vendor: configuration.provider, baseURL: "", model: configuration.model,
+                               apiKey: "", activeProfileID: nil)
+                })
+            stores.append(cwdStore)
+            let cwdWorkspace = cwdStore.createEmptyWorkspace(named: "Cwd workspace")
+            let cwdProject = try cwdStore.openProject(at: cwdRoot, named: "Cwd project", in: cwdWorkspace.id)
+            try cwdStore.addRoot(at: additional, to: cwdProject.id)
+            try cwdStore.setWorkingDirectory(nested, conversationID: cwdProject.activeSessionID,
+                                             projectID: cwdProject.id)
+            let nestedPath = nested.standardizedFileURL.resolvingSymlinksInPath().path
+            func selectedCwd(_ store: AssistantWorkspaceStore) -> String? {
+                store.workspace(cwdWorkspace.id)?.projects.first(where: { $0.id == cwdProject.id })?
+                    .conversations.first(where: { $0.id == cwdProject.activeSessionID })?.workingDirectory
+            }
+            expect(selectedCwd(cwdStore) == nestedPath,
+                   "an existing nested directory inside an authorized root is accepted as cwd")
+            let cwdReload = makeStore(root: cwdPersistenceRoot, model: gatedModel)
+            stores.append(cwdReload)
+            expect(selectedCwd(cwdReload) == nestedPath,
+                   "conversation cwd survives persistence and reload")
+            for outside in [sibling, scratch] {
+                do {
+                    try cwdStore.setWorkingDirectory(outside, conversationID: cwdProject.activeSessionID,
+                                                     projectID: cwdProject.id)
+                    failures.append("cwd selection unexpectedly accepted an outside or sibling fixture: \(outside.lastPathComponent)")
+                } catch let error as AssistantWorkStoreError {
+                    expect(error.kind == .invalidRoot && selectedCwd(cwdStore) == nestedPath,
+                           "outside and prefix-sibling cwd choices are rejected without changing selection")
+                }
+            }
+            let cwdConfiguration = AssistantWorkConfiguration(
+                provider: .glm, baseURL: "", model: "offline-cwd", profileID: nil,
+                depth: "low", sandboxMode: .workspaceWrite, approvalPolicy: .never, networkAccess: false)
+            let cwdBlockerID = try submit(cwdStore, prompt: "cwd-blocker", projectID: cwdProject.id,
+                                         workspaceID: cwdWorkspace.id, configuration: cwdConfiguration)
+            expect(await waitUntil { cwdGatedModel.isHeld("cwd-blocker") },
+                   "cwd freezing fixture holds the preceding same-project executor")
+            let cwdTaskID = try submit(cwdStore, prompt: "cwd-frozen", projectID: cwdProject.id,
+                                      workspaceID: cwdWorkspace.id, configuration: cwdConfiguration)
+            try cwdStore.setWorkingDirectory(alternate, conversationID: cwdProject.activeSessionID,
+                                             projectID: cwdProject.id)
+            expect(cwdStore.tasks.first(where: { $0.id == cwdTaskID })?.status == .pending
+                && cwdStore.tasks.first(where: { $0.id == cwdTaskID })?.config.workingDirectory == nestedPath
+                && selectedCwd(cwdStore) == alternate.standardizedFileURL.resolvingSymlinksInPath().path,
+                   "a queued task freezes cwd while later conversation cwd changes affect only future work")
+            cwdGatedModel.complete("cwd-blocker")
+            expect(await waitUntil {
+                cwdStore.tasks.first(where: { $0.id == cwdBlockerID })?.status == .success
+                    && cwdStore.tasks.first(where: { $0.id == cwdTaskID })?.status == .success
+            }, "the queued frozen-cwd runtime completes its offline read checks")
+            let cwdTask = cwdStore.tasks.first { $0.id == cwdTaskID }
+            let expectedRoots = Set([cwdRoot, additional].map {
+                $0.standardizedFileURL.resolvingSymlinksInPath().path
+            })
+            expect(cwdTask?.config.workingDirectory == nestedPath
+                && cwdTask?.runtimeSessionID.flatMap { BrainRollout.load(sessionID: $0)?.lastTurnContext?.cwd } == nestedPath,
+                   "the runtime uses the submitted cwd rather than the later conversation selection")
+            expect(Set(cwdTask?.snapshotRoots ?? []) == expectedRoots
+                && runtimeTracker.snapshot.last?.snapshot.map { Set($0.roots.map(\.path)) } == expectedRoots,
+                   "choosing a nested cwd preserves all original authorized runtime roots")
+            for (id, output) in [("cwd-relative", "nested relative fixture"),
+                                 ("cwd-parent", "authorized parent fixture"),
+                                 ("cwd-additional", "additional grant fixture")] {
+                expect(cwdTask?.toolRecords.contains(where: {
+                    $0.id == id && !$0.isError && $0.output.contains(output)
+                }) == true, "frozen cwd resolves \(id) while retaining the full project grants")
+            }
+        } catch {
+            failures.append("Assistant Work cwd smoke failed: \(error.localizedDescription)")
+        }
+
+        for store in stores { store.closeWork() }
+        // closeWork cancels live runtimes synchronously; drain their executor
+        // tasks before restoring process-wide overrides or deleting fixtures.
+        gatedModel.completeAll()
+        cwdGatedModel.completeAll()
+        await drainRuntimes()
+        for store in stores { await store.awaitRuntimeDrain() }
+        AssistantWorkspaceStore.rootOverride = savedWorkspaceRoot
+        BrainRollout.rootOverride = savedRolloutRoot
+        HarnessStore.rootOverride = savedHarnessRoot
+        GrowthPaths.rootOverride = savedGrowthRoot
+        GrowthSettings.enabledOverride = savedGrowthEnabled
+        GrowthSettings.evolveOverride = savedGrowthEvolve
+        try? fm.removeItem(at: scratch)
+        return failures
+    }
+
+    @MainActor
+    private final class RuntimeTracker {
+        private(set) var runtimes: [WorkCodingRuntime] = []
+        var snapshot: [WorkCodingRuntime] { runtimes }
+        func append(_ runtime: WorkCodingRuntime) { runtimes.append(runtime) }
+    }
+
+    private struct SmokeFailure: Error, LocalizedError {
+        let description: String
+        var errorDescription: String? { description }
+    }
+
+    /// Hold streamTurn itself, not iteration of its returned stream: cancelling
+    /// AsyncThrowingStream would otherwise finish immediately and never exercise
+    /// the Store's executor drain. Only complete/completeAll resumes these checked
+    /// continuations, including after Task.cancel(). All writes stay in fixtures.
+    private final class GatedModel: BrainModel, @unchecked Sendable {
+        private struct FinalWrite {
+            let url: URL
+            let text: String
+        }
+
+        private let lock = NSLock()
+        private var prompts: [String] = []
+        private var pending: [String: CheckedContinuation<Void, Never>] = [:]
+        private var released = Set<String>()
+        private var returned = Set<String>()
+        private var cancelledOnReturn = Set<String>()
+        private var finalWrites: [String: FinalWrite] = [:]
+        private var finishingAll = false
+
+        var receivedPrompts: [String] { lock.withLock { prompts } }
+        func isHeld(_ prompt: String) -> Bool { lock.withLock { pending[prompt] != nil } }
+        func hasReturned(_ prompt: String) -> Bool { lock.withLock { returned.contains(prompt) } }
+        func returnedAfterCancellation(_ prompt: String) -> Bool {
+            lock.withLock { cancelledOnReturn.contains(prompt) }
+        }
+
+        func writeOnRelease(_ text: String, to url: URL, for prompt: String) {
+            lock.withLock { finalWrites[prompt] = FinalWrite(url: url, text: text) }
+        }
+
+        func streamTurn(system: String, developer: String,
+                        history: [BrainResponseItem], specs: [BrainTools.Spec]) async throws
+            -> AsyncThrowingStream<BrainStreamEvent, Error> {
+            let prompt = history.reversed().compactMap { item -> String? in
+                if case .message("user", let text) = item { return text }
+                return nil
+            }.first ?? "<missing prompt>"
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                let releaseNow = lock.withLock {
+                    prompts.append(prompt)
+                    if finishingAll || released.contains(prompt) { return true }
+                    pending[prompt] = continuation
+                    return false
+                }
+                if releaseNow { continuation.resume() }
+            }
+            defer {
+                let wasCancelled = Task.isCancelled
+                lock.withLock {
+                    returned.insert(prompt)
+                    if wasCancelled { cancelledOnReturn.insert(prompt) }
+                }
+            }
+            if let write = lock.withLock({ finalWrites[prompt] }) {
+                // A final executor side effect must precede the Store's final
+                // evidence and the next same-project task's baseline capture.
+                try write.text.write(to: write.url, atomically: true, encoding: .utf8)
+            }
+            return AsyncThrowingStream { continuation in
+                continuation.yield(.completed(finalMessage: "completed: \(prompt)", usage: nil))
+                continuation.finish()
+            }
+        }
+
+        func complete(_ prompt: String) {
+            let continuation = lock.withLock {
+                released.insert(prompt)
+                return pending.removeValue(forKey: prompt)
+            }
+            continuation?.resume()
+        }
+
+        func completeAll() {
+            let continuations = lock.withLock {
+                // Also release a late entrant after an earlier assertion fails;
+                // cleanup must never strand a checked continuation.
+                finishingAll = true
+                let values = Array(pending.values)
+                pending.removeAll()
+                return values
+            }
+            for continuation in continuations { continuation.resume() }
+        }
+    }
+}
+
+private extension AssistantWorkspaceStore.TaskStatus {
+    var isTerminal: Bool {
+        switch self {
+        case .success, .partial, .cancelled, .interrupted: true
+        case .pending, .running, .paused: false
+        }
+    }
+}

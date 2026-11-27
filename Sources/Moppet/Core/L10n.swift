@@ -520,6 +520,11 @@ private let zh: [String: String] = [
         "构建产物会在下次构建时重新生成——但这里的删除是立即的，不经过废纸篓。",
     "Removed %lld directories · %@ freed": "已移除 %1$lld 个目录 · 释放 %2$@",
     "Found %lld artifact dirs (%@)": "找到 %1$lld 个产物目录（%2$@）",
+    "Found %lld artifact folders — measuring sizes…": "找到 %1$lld 个产物目录——正在测量体积…",
+    "No regenerable build artifacts found": "未发现可再生的构建产物",
+    "The scanned folders contain no regenerable build directories (node_modules, build, target, DerivedData…) right now.":
+        "当前扫描的文件夹里没有可再生的构建目录（node_modules、build、target、DerivedData…）。",
+    "Scanning %@…": "正在扫描 %@…",
     "No artifacts found ✨": "没有找到构建产物 ✨",
     "Purged %@": "已清理 %@",
     "Folder not found: %@": "找不到文件夹：%@",

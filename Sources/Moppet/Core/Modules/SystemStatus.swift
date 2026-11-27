@@ -57,13 +57,16 @@ enum SystemStatus {
     /// torn reads of the delta state produced negative/spiky numbers.
     private static let sampleLock = NSLock()
 
-    static var cpu: CPU {
+    static var cpu: CPU { cpuReading().value }
+
+    static func cpuReading() -> (value: CPU, available: Bool) {
         sampleLock.lock()
         defer { sampleLock.unlock() }
         // host_statistics reads `count` as the INPUT buffer size — it must be
         // pre-set to HOST_CPU_LOAD_INFO_COUNT or the call fails (was 0 → the
         // metric silently returned zeros).
-        var count = natural_t(MemoryLayout<host_cpu_load_info>.size / MemoryLayout<integer_t>.size)
+        let expectedCount = natural_t(MemoryLayout<host_cpu_load_info>.size / MemoryLayout<integer_t>.size)
+        var count = expectedCount
         let cpuLoad = host_cpu_load_info_t.allocate(capacity: 1)
         defer { cpuLoad.deallocate() }
 
@@ -73,9 +76,9 @@ enum SystemStatus {
                                 loadPointer, countPointer)
             }
         }
-        guard result == KERN_SUCCESS else {
-            return CPU(usage: 0, cores: ProcessInfo.processInfo.activeProcessorCount,
-                       userShare: 0, systemShare: 0)
+        guard result == KERN_SUCCESS, count == expectedCount else {
+            return (CPU(usage: 0, cores: ProcessInfo.processInfo.activeProcessorCount,
+                        userShare: 0, systemShare: 0), false)
         }
 
         let user = Double(cpuLoad[0].cpu_ticks.0)      // TICKS_USER
@@ -84,12 +87,15 @@ enum SystemStatus {
         let nice = Double(cpuLoad[0].cpu_ticks.3)
         let total = user + system + idle + nice
 
+        var available = total > 0
         var usage: Double = 0
         var userShare = 0.0
         var systemShare = 0.0
         if let last = lastTicks {
             let idleDelta = idle - last.idle
             let totalDelta = total - (last.user + last.system + last.idle + last.nice)
+            available = totalDelta > 0 && user >= last.user && system >= last.system
+                && idle >= last.idle && nice >= last.nice
             if totalDelta > 0 { usage = 1 - (idleDelta / totalDelta) }
             // Busy-time split over the SAME window as `usage`.
             let userDelta = max(0, user - last.user)
@@ -110,27 +116,31 @@ enum SystemStatus {
         }
         lastTicks = (user, system, idle, nice)
         lastSampleTime = Date()
-        return CPU(usage: max(0, min(1, usage)), cores: ProcessInfo.processInfo.activeProcessorCount,
-                   userShare: max(0, min(1, userShare)),
-                   systemShare: max(0, min(1, systemShare)))
+        return (CPU(usage: max(0, min(1, usage)), cores: ProcessInfo.processInfo.activeProcessorCount,
+                    userShare: max(0, min(1, userShare)),
+                    systemShare: max(0, min(1, systemShare))), available)
     }
 
     // MARK: - Memory
 
-    static var memory: Memory {
+    static var memory: Memory { memoryReading().value }
+
+    static func memoryReading() -> (value: Memory, available: Bool) {
         var total: Int64 = 0
         var size = MemoryLayout<UInt64>.size
-        sysctlbyname("hw.memsize", &total, &size, nil, 0)
+        let totalAvailable = sysctlbyname("hw.memsize", &total, &size, nil, 0) == 0
+            && size == MemoryLayout<UInt64>.size && total > 0
 
         var vmStats = vm_statistics64_data_t()
-        var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64_data_t>.stride / MemoryLayout<integer_t>.size)
+        let expectedCount = mach_msg_type_number_t(MemoryLayout<vm_statistics64_data_t>.stride / MemoryLayout<integer_t>.size)
+        var count = expectedCount
         let result = withUnsafeMutablePointer(to: &vmStats) { ptr in
             ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { intPtr in
                 host_statistics64(mach_host_self(), HOST_VM_INFO64, intPtr, &count)
             }
         }
         guard result == KERN_SUCCESS else {
-            return Memory(totalBytes: total, usedBytes: 0, freeBytes: total, pressure: 0, compressedBytes: 0)
+            return (Memory(totalBytes: total, usedBytes: 0, freeBytes: total, pressure: 0, compressedBytes: 0), false)
         }
         let pageSize = Int64(vm_kernel_page_size)
         let freePages: Int64 = Int64(vmStats.free_count) + Int64(vmStats.inactive_count)
@@ -139,22 +149,28 @@ enum SystemStatus {
         let free = freePages * pageSize
         let used = max(0, usedPages * pageSize)
         let pressure: Double = total > 0 ? Double(used) / Double(total) : 0
-        return Memory(totalBytes: total, usedBytes: used, freeBytes: free, pressure: pressure,
-                      compressedBytes: max(0, Int64(vmStats.compressor_page_count) * pageSize))
+        return (Memory(totalBytes: total, usedBytes: used, freeBytes: free, pressure: pressure,
+                       compressedBytes: max(0, Int64(vmStats.compressor_page_count) * pageSize)),
+                totalAvailable && count == expectedCount && pageSize > 0)
     }
 
     // MARK: - Network (getifaddrs deltas)
 
-    private static var lastNet: (in: Int64, out: Int64, at: Date)?
+    private static var lastNet: (in: Int64, out: Int64, at: Date, available: Bool)?
 
-    static var network: Network {
+    static var network: Network { networkReading().value }
+
+    static func networkReading() -> (value: Network, totalsAvailable: Bool, ratesAvailable: Bool) {
         sampleLock.lock()
         defer { sampleLock.unlock() }
         var totalIn: Int64 = 0
         var totalOut: Int64 = 0
+        var totalsAvailable = false
         var ifap: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&ifap) == 0, let first = ifap else {
-            return Network(bytesIn: 0, bytesOut: 0, rateIn: 0, rateOut: 0)
+            // Keep the legacy numeric baseline, but require two usable reads for UI rates.
+            lastNet?.available = false
+            return (Network(bytesIn: 0, bytesOut: 0, rateIn: 0, rateOut: 0), false, false)
         }
         defer { freeifaddrs(ifap) }
         var ptr: UnsafeMutablePointer<ifaddrs>? = first
@@ -165,36 +181,50 @@ enum SystemStatus {
             // same packets as en*, summing both inflates the real rate.
             guard name.hasPrefix("en"),
                   let data = current.pointee.ifa_data else { continue }
+            totalsAvailable = true
             let ifData = data.assumingMemoryBound(to: if_data.self)
             totalIn += Int64(ifData.pointee.ifi_ibytes)
             totalOut += Int64(ifData.pointee.ifi_obytes)
         }
 
         var rateIn = 0.0, rateOut = 0.0
+        var ratesAvailable = false
         let now = Date()
         if let last = lastNet {
             let dt = now.timeIntervalSince(last.at)
             if dt > 0.2 {
-                // Counter reset (interface restart) → negative delta → 0.
+                // Preserve the legacy clamp on reset, but a reset is not a measured zero.
                 rateIn = max(0, Double(totalIn - last.in) / dt)
                 rateOut = max(0, Double(totalOut - last.out) / dt)
+                ratesAvailable = totalsAvailable && last.available && totalIn >= last.in && totalOut >= last.out
             }
         }
-        lastNet = (totalIn, totalOut, now)
-        return Network(bytesIn: totalIn, bytesOut: totalOut, rateIn: rateIn, rateOut: rateOut)
+        lastNet = (totalIn, totalOut, now, totalsAvailable)
+        return (Network(bytesIn: totalIn, bytesOut: totalOut, rateIn: rateIn, rateOut: rateOut),
+                totalsAvailable, ratesAvailable)
     }
 
     // MARK: - Battery (IOKit power sources)
 
-    static var battery: Battery {
+    static var battery: Battery { batteryReading(includeAbsent: true).value }
+
+    static func batteryReading(includeAbsent: Bool = false) -> (value: Battery, available: Bool) {
+        let absent = Battery(percentage: 0, plugged: false, charging: false, full: false, present: false)
         guard let snapshot = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
               let sources = IOPSCopyPowerSourcesList(snapshot)?.takeRetainedValue() as? [CFTypeRef]
-        else { return Battery(percentage: 0, plugged: false, charging: false, full: false, present: false) }
+        else { return (absent, false) }
+        var readAllSources = true
         for source in sources {
             guard let desc = IOPSGetPowerSourceDescription(snapshot, source)?
-                .takeUnretainedValue() as? [String: Any] else { continue }
-            let current = desc[kIOPSCurrentCapacityKey] as? Int ?? 0
-            let max = desc[kIOPSMaxCapacityKey] as? Int ?? 100
+                .takeUnretainedValue() as? [String: Any] else {
+                readAllSources = false
+                continue
+            }
+            if !includeAbsent, (desc[kIOPSIsPresentKey] as? Bool) == false { continue }
+            let currentCapacity = desc[kIOPSCurrentCapacityKey] as? Int
+            let maxCapacity = desc[kIOPSMaxCapacityKey] as? Int
+            let current = currentCapacity ?? 0
+            let max = maxCapacity ?? 100
             let state = desc[kIOPSPowerSourceStateKey] as? String ?? ""
             let plugged = state == kIOPSACPowerValue
             // "Charging" is the charge FLOW, not the plug: a full pack on AC
@@ -202,15 +232,15 @@ enum SystemStatus {
             // sub-caption says "充电中" only while current actually flows.
             let charging = (desc[kIOPSIsChargingKey] as? Bool) ?? false
             let full = (desc[kIOPSIsChargedKey] as? Bool) ?? false
-            return Battery(
+            return (Battery(
                 percentage: max > 0 ? Double(current) / Double(max) : 0,
                 plugged: plugged,
                 charging: charging,
                 full: full,
                 present: true
-            )
+            ), currentCapacity != nil && maxCapacity != nil && max > 0)
         }
-        return Battery(percentage: 0, plugged: false, charging: false, full: false, present: false)
+        return (absent, readAllSources)
     }
 
     // MARK: - Disk I/O (IORegistry block-storage driver counters)

@@ -32,6 +32,8 @@ struct BrainTask: Identifiable, Equatable {
     /// 结账摘要（finishTask 写入）：依赖本任务的后继者启动时以此注入上下文，
     /// 让「基于上一步」类任务真正拿到上一步的产出。
     var resultSummary: String?
+    /// 助手能力选择器（Skills）注入的指令（developer 通道，子 agent 开跑前设置）。
+    var instructions: String?
     /// 任务开跑时刻（startChild 写）：任务记忆的 wallSeconds 排除排队时间。
     var startedAt: Date?
     /// 三态裁决 enrich 改写前的原始 prompt（transcript 里的用户输入行本就
@@ -95,6 +97,8 @@ final class BrainTaskScheduler {
         let id = UUID()
         let text: String
         let images: [String]
+        /// 助手能力选择器（Skills）注入的当回合指令（developer 通道）。
+        var instructions: String?
         /// 任务账本里的对应记录 id（被丢弃/送达时更新它的终态）。
         var ledgerID: String?
         /// flush 已为本消息发起 trySubmit（占位竞速中，占位成功即已开跑）：
@@ -141,7 +145,7 @@ final class BrainTaskScheduler {
     /// 用户立刻看到自己发了什么；纯任务会话重启后历史不丢；与排队取消的
     /// cancelled 结果行首尾呼应。
     @discardableResult
-    func submitTask(_ text: String, images: [String]) -> String {
+    func submitTask(_ text: String, images: [String], instructions: String? = nil) -> String {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !images.isEmpty else { return "" }
         let firstLine = trimmed.split(separator: "\n").first.map(String.init) ?? trimmed
@@ -151,6 +155,7 @@ final class BrainTaskScheduler {
             prompt: text,
             images: images,
             createdAt: Date())
+        task.instructions = instructions
         // 依赖分析先于入队（§依赖调度）：pump 据此决定立即并行还是排队接续。
         task.dependencies = analyzeDependencies(prompt: trimmed)
         // 问题台账（P1 上下文关联）：先落账，裁决器的热窗口据此判断指代。
@@ -297,15 +302,15 @@ final class BrainTaskScheduler {
                 let firstLine = rewritten.split(separator: "\n").first.map(String.init) ?? rewritten
                 tasks[index].title = String(firstLine.trimmingCharacters(in: .whitespaces).prefix(48))
                 tasks[index].contextNote = note
-            } else if !existingTargets(decision.targets).isEmpty {
+            } else if !existingTargets(taskID: taskID, targets: decision.targets).isEmpty {
                 // 改写不自足但有可等的目标 → 降级 wait：等待有界，结果注入兜底背景。
-                tasks[index].dependencies += existingTargets(decision.targets)
+                tasks[index].dependencies += existingTargets(taskID: taskID, targets: decision.targets)
                 tasks[index].contextNote = note
             } else {
                 tasks[index].contextNote = note
             }
         case .wait:
-            tasks[index].dependencies += existingTargets(decision.targets)
+            tasks[index].dependencies += existingTargets(taskID: taskID, targets: decision.targets)
             tasks[index].contextNote = note
         }
     }
@@ -313,16 +318,42 @@ final class BrainTaskScheduler {
     /// wait 的 targets 落地：只接受现存任务 id 与虚拟主回合依赖；目标已不
     /// 存在（recentEnded 滚出/解析期结束）则忽略——全部忽略 ≈ independent
     /// （dependenciesSatisfied 对未知 id 视为已满足，不会卡死）。
-    private func existingTargets(_ targets: [String]) -> [String] {
+    private func existingTargets(taskID: String, targets: [String]) -> [String] {
+        let dependencyMap = tasks.reduce(into: [String: [String]]()) { map, task in
+            map[task.id] = task.dependencies
+        }
+        return Self.filterDependencyTargets(
+            taskID: taskID, targets: targets, activeDependencies: dependencyMap,
+            endedIDs: Set(recentEnded.map(\.id)))
+    }
+
+    static func filterDependencyTargets(taskID: String, targets: [String],
+                                        activeDependencies: [String: [String]],
+                                        endedIDs: Set<String>) -> [String] {
         var out: [String] = []
-        for target in targets where !out.contains(target) {
-            if target == Self.mainTurnDependency
-                || tasks.contains(where: { $0.id == target })
-                || recentEnded.contains(where: { $0.id == target }) {
+        for target in targets where target != taskID && !out.contains(target) {
+            if target == mainTurnDependency || endedIDs.contains(target)
+                || (activeDependencies[target] != nil
+                    && !dependencyWouldCycle(taskID: taskID, candidateID: target,
+                                             dependencies: activeDependencies)) {
                 out.append(target)
             }
         }
         return out
+    }
+
+    /// A dependency is safe only if walking its existing prerequisites cannot
+    /// reach the task that is about to wait on it.
+    static func dependencyWouldCycle(taskID: String, candidateID: String,
+                                     dependencies: [String: [String]]) -> Bool {
+        var visited = Set<String>()
+        var pending = [candidateID]
+        while let current = pending.popLast() {
+            guard visited.insert(current).inserted else { continue }
+            if current == taskID { return true }
+            pending += dependencies[current] ?? []
+        }
+        return false
     }
 
     /// 依赖结果注入的总量闸（纯函数，smoke 直测）：超预算从旧到新整块丢弃，
@@ -428,6 +459,7 @@ final class BrainTaskScheduler {
                 + contextBlocks.joined(separator: "\n\n")
                 + "\n\n---\n\n本次任务：\n" + task.prompt
         let run = Task { [weak self, child, task, effectivePrompt] in
+            child.turnInstructions = task.instructions
             var prompt = effectivePrompt
             var images = task.images
             var attempt = 0
@@ -707,7 +739,7 @@ final class BrainTaskScheduler {
     // MARK: - 人车道（§5.3）
 
     /// 人车道唯一入口：主 agent 空闲即发，忙即排队——不吞消息。
-    func submitPerson(_ text: String, images: [String]) {
+    func submitPerson(_ text: String, images: [String], instructions: String? = nil) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !images.isEmpty else { return }
         // 问题台账（P1）：人车道的提问也进热窗口——「我在研究 a 公司」之后
@@ -720,7 +752,8 @@ final class BrainTaskScheduler {
             id: ledgerID, sessionID: mainAgent?.sessionID ?? "-", lane: "person",
             title: String(titleLine.prefix(48)), prompt: trimmed,
             hasImages: !images.isEmpty, stage: "queued")
-        pendingPerson.append(PendingPersonMessage(text: text, images: images, ledgerID: ledgerID))
+        pendingPerson.append(PendingPersonMessage(text: text, images: images,
+                                                  instructions: instructions, ledgerID: ledgerID))
         flushPerson()
     }
 
@@ -742,6 +775,7 @@ final class BrainTaskScheduler {
         pendingPerson[0].claimed = true
         Task { [weak self] in
             guard let self else { return }
+            agent.turnInstructions = first.instructions
             let ok = await agent.trySubmit(first.text, images: first.images)
             guard ok else {
                 // 占位失败：留在队列，复位回「待发送」。

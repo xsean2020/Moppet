@@ -216,6 +216,7 @@ enum StatusQuadrant: CaseIterable, Identifiable {
 
 struct StatusView: View {
     var onClose: (() -> Void)?
+    var onAnalyzeDisk: (() -> Void)?
 
     /// The unified sampler owns ALL metric state (requirement: 数据采集与
     /// UI 解耦 · 统一采样调度器): this view never calls a system API for
@@ -247,8 +248,10 @@ struct StatusView: View {
     static var debugSelectedQuadrant: StatusQuadrant?
 
     init(onClose: (() -> Void)? = nil,
+         onAnalyzeDisk: (() -> Void)? = nil,
          provider: any StatusProviding = LiveStatusProvider()) {
         self.onClose = onClose
+        self.onAnalyzeDisk = onAnalyzeDisk
         let engine = StatusEngine(provider: provider)
         _engine = State(initialValue: engine)
         if Self.debugSeed { engine.seedForProbe() }
@@ -282,18 +285,15 @@ struct StatusView: View {
                        onBack: onClose)
             Divider().overlay(Airi.neutral200.opacity(0.5))
             ScrollView {
-                VStack(spacing: Airi.space3) {
-                    gaugeBoard
-                    quadrantDetailCard
-                    processCard
-                }
-                .pageColumn()
-                // Adaptive sizing (requirement: 自适应窗口大小): the board's
-                // whole 440-pt coordinate system scales as ONE unit — every
-                // quadrant ratio, arc band and font keeps its designed
-                // proportion. The user-set 2/3 display size stays the
-                // CEILING; a narrow window only shrinks it further.
-                .modifier(BoardScaleReader(scale: $boardScale))
+                StatusDashboardContent(
+                    engine: engine,
+                    selectedMetric: $selectedQuadrant,
+                    killFeedback: killFeedback,
+                    isProbe: Self.debugSeed,
+                    onKill: killProcess,
+                    onAnalyzeDisk: onAnalyzeDisk
+                )
+                .pageColumn(maxWidth: 760)
             }
         }
         .background(Airi.pageBackground.opacity(0.001))
@@ -1259,6 +1259,14 @@ struct PurgeView: View {
     @State private var purgeProgress: BatchProgress?
     @State private var resultText: String?
     @State private var confirmingPurge = false
+    /// Live scan stage from the engine's progress callback — the current
+    /// root while walking, the candidate count, and which artifact dir is
+    /// being measured (an 18 GB target/ takes tens of seconds to stat, and
+    /// a scan that shows nothing during that reads as a dead button).
+    @State private var progressLine: String?
+    /// A scan has COMPLETED at least once — gates the honest zero-result
+    /// state so an untouched page doesn't read as "scan found nothing".
+    @State private var scannedOnce = false
 
     var selectedBytes: Int64 {
         artifacts.filter { selected.contains($0.id) }.reduce(0) { $0 + $1.bytes }
@@ -1274,12 +1282,24 @@ struct PurgeView: View {
                     if scanning {
                         HStack(spacing: 8) {
                             ProgressView().controlSize(.small)
-                            Text(L("Scanning project folders…")).font(Airi.captionFont).foregroundStyle(Airi.neutral500)
+                            Text(progressText)
+                                .font(Airi.captionFont).foregroundStyle(Airi.neutral500)
+                                .lineLimit(1).truncationMode(.middle)
                         }
                         .padding(.top, 20)
                     }
                     ForEach(Array(artifacts.enumerated()), id: \.element.id) { _, artifact in
                         artifactRow(artifact)
+                    }
+                    if scannedOnce, !scanning, artifacts.isEmpty {
+                        SettingsCard {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(L("No regenerable build artifacts found")).font(Airi.cardTitleFont)
+                                Text(L("The scanned folders contain no regenerable build directories (node_modules, build, target, DerivedData…) right now."))
+                                    .font(Airi.captionFont).foregroundStyle(Airi.neutral500)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
                     }
                     if !artifacts.isEmpty {
                         HStack {
@@ -1373,7 +1393,9 @@ struct PurgeView: View {
                     // typing a path only ever produced "not found" errors.
                     AiriButton(title: L("Add Folder…"), icon: "folder.badge.plus",
                                variant: .secondary) { pickRoots() }
-                    if roots.isEmpty {
+                    // Only when defaults exist: restoring onto an empty
+                    // default list would leave the same dead-end state.
+                    if roots.isEmpty && !PurgeEngine.defaultRoots().isEmpty {
                         Button(L("Restore default folders")) {
                             setRoots(PurgeEngine.defaultRoots())
                         }
@@ -1465,18 +1487,34 @@ struct PurgeView: View {
         .overlay(RoundedRectangle(cornerRadius: Airi.radiusCard).strokeBorder(Airi.neutral200.opacity(0.6)).allowsHitTesting(false))
     }
 
+    /// Live scan stage: which root is being walked, how many artifact dirs
+    /// were found, and which one is being measured right now.
+    private var progressText: String {
+        guard let line = progressLine else { return L("Scanning project folders…") }
+        if line.hasPrefix("candidates:") {
+            let count = Int(line.dropFirst("candidates:".count)) ?? 0
+            return String(format: L("Found %lld artifact folders — measuring sizes…"), count)
+        }
+        return String(format: L("Scanning %@…"), displayPath(URL(fileURLWithPath: line)))
+    }
+
     private func scan() async {
         scanning = true
         artifacts = []
         selected = []
+        progressLine = nil
         let rootsCopy = roots
         PetBus.shared.say(L("Scanning project folders…"), state: .scanning)
-        let found = await PurgeEngine.scan(roots: rootsCopy)
+        let found = await PurgeEngine.scan(roots: rootsCopy, progress: { line in
+            Task { @MainActor in progressLine = line }
+        })
         withAnimation(Airi.entranceCurve) {
             artifacts = found
             selected = Set(found.map(\.id))
         }
         scanning = false
+        scannedOnce = true
+        progressLine = nil
         let total = found.reduce(0) { $0 + $1.bytes }
         PetBus.shared.say(found.isEmpty ? L("No artifacts found ✨")
                           : String(format: L("Found %lld artifact dirs (%@)"), found.count, total.bytesFormatted),

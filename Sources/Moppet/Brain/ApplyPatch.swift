@@ -203,21 +203,39 @@ enum ApplyPatch {
         }
     }
 
+    static func targetPaths(in patch: String) -> [String] {
+        guard let changes = try? parse(patch) else { return [] }
+        return changes.flatMap { change -> [String] in
+            switch change {
+            case .add(let path, _), .update(let path, _), .delete(let path): [path]
+            case .move(let from, let to, _): [from, to]
+            }
+        }
+    }
+
     @discardableResult
-    static func apply(_ patch: String, workspaceRoot: URL) throws -> Result {
+    static func apply(_ patch: String, workspaceRoot: URL,
+                      allowedRoots: [URL]? = nil) throws -> Result {
         let changes = try parse(patch)
         let fm = FileManager.default
+        let base = URL(fileURLWithPath: workspaceRoot.path, isDirectory: true)
+            .standardizedFileURL.resolvingSymlinksInPath()
+        // Chat defaults to its single workspace. Work supplies its complete
+        // authorized set; the workspace is only the relative-path base.
+        let roots = (allowedRoots ?? [workspaceRoot]).map {
+            $0.standardizedFileURL.resolvingSymlinksInPath().path
+        }
 
         func resolve(_ path: String) throws -> URL {
-            // Resolve symlinks on BOTH sides: standardizedFileURL alone does
-            // not follow links, so a link inside the workspace could point
-            // the write outside it.
-            let root = workspaceRoot.resolvingSymlinksInPath().path
-            let url = URL(fileURLWithPath: path, relativeTo: workspaceRoot)
+            // Resolve symlinks on BOTH sides before checking containment.
+            let url = URL(fileURLWithPath: path, relativeTo: base)
                 .standardizedFileURL.resolvingSymlinksInPath()
-            // The workspace root itself is never a valid target —
-            // "Delete File: ." must not rm -rf the whole tree.
-            guard url.path.hasPrefix(root + "/") else {
+            // Never allow a patch to replace/remove an authorized root itself,
+            // even when that root is nested inside another authorized root.
+            guard url.path != base.path, !roots.contains(url.path),
+                  roots.contains(where: { root in
+                      url.path.hasPrefix(root.hasSuffix("/") ? root : root + "/")
+                  }) else {
                 throw PatchError.outsideWorkspace(path)
             }
             return url

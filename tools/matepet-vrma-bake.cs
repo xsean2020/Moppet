@@ -75,7 +75,7 @@ namespace UniVRM10
             }
 
             var outputDir = Path.GetFullPath(Path.Combine(Application.dataPath,
-                "../../Sources/MatePet/Resources/Animations"));
+                "../../Sources/Moppet/Pet/Resources/Animations"));
             Directory.CreateDirectory(outputDir);
             Debug.Log($"[MatePetBake] output: {outputDir}");
 
