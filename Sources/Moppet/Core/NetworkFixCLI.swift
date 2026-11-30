@@ -382,6 +382,28 @@ enum NetworkFixCLI {
                 error: success ? nil : (message.isEmpty ? "not kept" : message))],
             source: .network))
     }
+
+    /// One audit row for a one-click batch — the individual actions are the
+    /// items, so History still answers "what did it run?" and "did it stick?".
+    /// Skipped actions (already in target state, plan incomplete) wrote
+    /// nothing and are deliberately absent.
+    static func writeBatchHistory(_ report: NetworkOptimizer.BatchReport, host: String) {
+        let items: [CleanRecordItem] = report.steps.compactMap { step in
+            guard step.applied || step.rolledBack else { return nil }
+            let success = step.kept
+            let error = step.verificationProblem
+                ?? (step.rolledBack ? L("rolled back") : nil)
+            return CleanRecordItem(
+                path: step.plan.applyCommands.joined(separator: "; "),
+                bytes: 0, mode: .permanent, success: success, error: error)
+        }
+        guard !items.isEmpty else { return }
+        HistoryStore.append(CleanRecord(
+            date: Date(),
+            sectionTitles: ["One-click: " + host],
+            requestedBytes: 0, freedBytes: 0, itemCount: items.count,
+            items: items, source: .network))
+    }
 }
 
 extension NetworkFixCLI.State {

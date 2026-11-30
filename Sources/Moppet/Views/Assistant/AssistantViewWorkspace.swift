@@ -818,47 +818,14 @@ extension AssistantView {
         .buttonStyle(.plain)
     }
 
-    /// 时间线消息 + 任务卡（原型 renderWorkspaceTask）。
+    /// 时间线消息 + transcript 任务进程（对照参考图的紧凑行内样式）。
     @ViewBuilder
     private func workspaceMessage(_ message: AssistantWorkspaceStore.Message,
                                   conversation: AssistantWorkspaceStore.Conversation,
                                   project: AssistantWorkspaceStore.Project) -> some View {
         if let taskID = message.taskID,
            let task = wsStore.tasks.first(where: { $0.id == taskID }) {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 8) {
-                    Text("Moppet")
-                        .font(Airi.footnoteFont.weight(.medium))
-                        .foregroundStyle(PrototypeShell.muted)
-                    Text(task.status.label)
-                        .font(Airi.caption2Font)
-                        .foregroundStyle(PrototypeShell.muted)
-                }
-                Text(task.metadata)
-                    .font(Airi.caption2Font)
-                    .foregroundStyle(PrototypeShell.muted)
-                    .lineLimit(2)
-                Text(task.response)
-                    .font(Airi.bodyFont)
-                    .foregroundStyle(PrototypeShell.ink)
-                    .textSelection(.enabled)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(PrototypeShell.surface,
-                                in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(PrototypeShell.separator(increasedContrast: false), lineWidth: 1)
-                    }
-                if task.status == .partial || task.status == .interrupted || task.status == .cancelled {
-                    Text(PrototypeShell.text(
-                        "This run did not complete. Run again to start a new task with the same request.",
-                        "此任务未完成。可用相同请求重新启动一个完整任务。"))
-                        .font(Airi.captionFont)
-                        .foregroundStyle(PrototypeShell.warning)
-                }
-            }
+            WorkTranscriptTaskView(task: task)
         } else {
             VStack(alignment: .leading, spacing: 3) {
                 Text(message.role == "user" ? "你" : "Moppet")
@@ -866,7 +833,7 @@ extension AssistantView {
                     .foregroundStyle(PrototypeShell.muted)
                 Text(message.text)
                     .font(Airi.bodyFont)
-                    .foregroundStyle(message.role == "user" ? PrototypeShell.ink : PrototypeShell.ink)
+                    .foregroundStyle(PrototypeShell.ink)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 12)
@@ -1584,6 +1551,258 @@ extension AssistantView {
             }
     }
 
+}
+
+/// Work 任务的 transcript 样式：正文段落 + 紧凑工具行 + 可展开 diff。
+/// 对照参考图：信息按时间线平铺，工具只占一行，变更以内联 diff 呈现。
+private struct WorkTranscriptTaskView: View {
+    let task: AssistantWorkspaceStore.WorkTask
+
+    @State private var expanded: Set<String> = []
+
+    private var narrativeParagraphs: [String] {
+        task.response
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text("Moppet")
+                    .font(Airi.footnoteFont.weight(.medium))
+                    .foregroundStyle(PrototypeShell.muted)
+                Text(task.status.label)
+                    .font(Airi.caption2Font)
+                    .foregroundStyle(PrototypeShell.muted)
+            }
+
+            ForEach(narrativeParagraphs, id: \.self) { paragraph in
+                Text(paragraph)
+                    .font(Airi.bodyFont)
+                    .foregroundStyle(PrototypeShell.ink)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            if !task.toolRecords.isEmpty || !task.steps.isEmpty || !task.plan.steps.isEmpty {
+                Text(PrototypeShell.text("Thinking", "思考中"))
+                    .font(Airi.caption2Font)
+                    .foregroundStyle(PrototypeShell.muted)
+            }
+
+            ForEach(task.toolRecords) { record in
+                toolRow(record)
+            }
+
+            if !task.steps.isEmpty || !task.plan.steps.isEmpty {
+                taskListRow
+            }
+
+            ForEach(task.changedFiles, id: \.path) { diff in
+                diffRow(diff)
+            }
+
+            if task.status == .partial || task.status == .interrupted || task.status == .cancelled {
+                Text(PrototypeShell.text(
+                    "This run did not complete. Run again to start a new task with the same request.",
+                    "此任务未完成。可用相同请求重新启动一个完整任务。"))
+                    .font(Airi.captionFont)
+                    .foregroundStyle(PrototypeShell.warning)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private func toolRow(_ record: AssistantWorkToolRecord) -> some View {
+        let key = "tool-\(record.id)"
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 8) {
+                Image(systemName: record.isError ? "xmark.circle" : "circle")
+                    .font(Airi.caption2Font)
+                    .foregroundStyle(record.isError ? PrototypeShell.danger : PrototypeShell.muted)
+                Text(Self.toolLabel(record.name))
+                    .font(Airi.captionFont)
+                    .foregroundStyle(PrototypeShell.ink)
+                if let target = Self.toolTarget(record) {
+                    Text(": " + target)
+                        .font(Airi.captionFont)
+                        .foregroundStyle(PrototypeShell.muted)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                Spacer(minLength: 4)
+                if !record.output.isEmpty { disclosureButton(key: key) }
+            }
+            if isExpanded(key) && !record.output.isEmpty {
+                Text(record.output)
+                    .font(Airi.monoCaption2Font)
+                    .foregroundStyle(record.isError ? PrototypeShell.danger : PrototypeShell.muted)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(8)
+                    .background(PrototypeShell.canvas,
+                                in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+        }
+    }
+
+    private var taskListRow: some View {
+        let key = "task-list"
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Image(systemName: "doc.text")
+                    .font(Airi.caption2Font)
+                    .foregroundStyle(PrototypeShell.muted)
+                Text(PrototypeShell.text("Task list", "任务列表"))
+                    .font(Airi.captionFont)
+                    .foregroundStyle(PrototypeShell.ink)
+                Spacer(minLength: 4)
+                disclosureButton(key: key)
+            }
+            if isExpanded(key) {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(Array(task.steps.enumerated()), id: \.offset) { _, step in
+                        HStack(spacing: 6) {
+                            Image(systemName: step.status == .success ? "checkmark" : "circle")
+                                .font(Airi.caption2Font)
+                                .foregroundStyle(step.status == .success
+                                                 ? Airi.success : PrototypeShell.muted)
+                            Text(step.label)
+                                .font(Airi.caption2Font)
+                                .foregroundStyle(PrototypeShell.muted)
+                        }
+                    }
+                    ForEach(Array(task.plan.steps.enumerated()), id: \.offset) { _, step in
+                        HStack(spacing: 6) {
+                            Image(systemName: step.status == "completed" ? "checkmark" : "circle")
+                                .font(Airi.caption2Font)
+                                .foregroundStyle(step.status == "completed"
+                                                 ? Airi.success : PrototypeShell.muted)
+                            Text(step.step)
+                                .font(Airi.caption2Font)
+                                .foregroundStyle(PrototypeShell.muted)
+                        }
+                    }
+                }
+                .padding(.leading, 20)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func diffRow(_ diff: AssistantWorkspaceStore.WorkDiff) -> some View {
+        let key = "diff-\(diff.path)"
+        let changes = Self.diffLines(before: diff.before, after: diff.after)
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Image(systemName: "pencil")
+                    .font(Airi.caption2Font)
+                    .foregroundStyle(PrototypeShell.muted)
+                Text("Edit " + (diff.path as NSString).lastPathComponent)
+                    .font(Airi.captionFont)
+                    .foregroundStyle(PrototypeShell.ink)
+                Text("+\(changes.added.count) −\(changes.removed.count)")
+                    .font(Airi.caption2Font)
+                    .foregroundStyle(PrototypeShell.muted)
+                Spacer(minLength: 4)
+                disclosureButton(key: key)
+            }
+            if isExpanded(key) {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(changes.removed.prefix(6).enumerated()), id: \.offset) { _, line in
+                        Text("- " + line)
+                            .font(Airi.monoCaption2Font)
+                            .foregroundStyle(Airi.danger)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Airi.danger.opacity(0.10))
+                    }
+                    ForEach(Array(changes.added.prefix(6).enumerated()), id: \.offset) { _, line in
+                        Text("+ " + line)
+                            .font(Airi.monoCaption2Font)
+                            .foregroundStyle(Airi.success)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Airi.success.opacity(0.10))
+                    }
+                }
+                .padding(6)
+                .background(PrototypeShell.canvas,
+                            in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+        }
+    }
+
+    private func disclosureButton(key: String) -> some View {
+        Button {
+            if isExpanded(key) { expanded.remove(key) }
+            else { expanded.insert(key) }
+        } label: {
+            PrototypeIcon(name: .chevron, size: 10)
+                .rotationEffect(.degrees(isExpanded(key) ? 90 : 0))
+                .foregroundStyle(PrototypeShell.muted)
+                .frame(width: 18, height: 18)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(Text(isExpanded(key)
+                                 ? PrototypeShell.text("Collapse", "收起")
+                                 : PrototypeShell.text("Expand", "展开")))
+    }
+
+    private func isExpanded(_ key: String) -> Bool { expanded.contains(key) }
+
+    private static func toolLabel(_ name: String) -> String {
+        let n = name.lowercased()
+        if n.contains("plan") {
+            return PrototypeShell.text("Modify, Organize plan", "修改，整理计划")
+        }
+        if n.contains("read") || n.contains("view") || n.contains("cat") {
+            return PrototypeShell.text("Run checks, View files", "运行检查，查看文件")
+        }
+        if n.contains("search") || n.contains("grep") || n.contains("find") || n.contains("glob") {
+            return PrototypeShell.text("Run checks, Locate code", "运行检查，定位代码")
+        }
+        if n.contains("exec") || n.contains("run") || n.contains("shell") || n.contains("command") {
+            return PrototypeShell.text("Run checks, Run command", "运行检查，执行命令")
+        }
+        if n.contains("edit") || n.contains("write") || n.contains("patch") || n.contains("replace") {
+            return PrototypeShell.text("Modify, Edit file", "修改，编辑文件")
+        }
+        return PrototypeShell.text("Run checks", "运行检查") + ", " + name
+    }
+
+    private static func toolTarget(_ record: AssistantWorkToolRecord) -> String? {
+        if let command = record.command, !command.isEmpty { return shortened(command) }
+        guard let data = record.argumentsJSON.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data),
+              let object = json as? [String: Any] else { return nil }
+        for key in ["path", "file", "file_path", "query", "pattern", "command"] {
+            if let value = object[key] as? String, !value.isEmpty { return shortened(value) }
+        }
+        return nil
+    }
+
+    private static func shortened(_ value: String) -> String {
+        let flat = value.replacingOccurrences(of: "\n", with: " ")
+        return flat.count > 72 ? String(flat.prefix(69)) + "…" : flat
+    }
+
+    private static func diffLines(before: String, after: String) -> (added: [String], removed: [String]) {
+        let old = before.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        let new = after.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        var prefix = 0
+        while prefix < old.count && prefix < new.count && old[prefix] == new[prefix] { prefix += 1 }
+        var suffix = 0
+        while suffix < old.count - prefix && suffix < new.count - prefix,
+              old[old.count - 1 - suffix] == new[new.count - 1 - suffix] { suffix += 1 }
+        let removed = old[prefix..<(old.count - suffix)]
+            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        let added = new[prefix..<(new.count - suffix)]
+            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        return (added, removed)
+    }
 }
 
 

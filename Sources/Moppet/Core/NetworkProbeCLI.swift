@@ -29,6 +29,7 @@ enum NetworkProbeCLI {
 
         let args = CommandLine.arguments
         let samples = min(max(CLIArgs.int(args, "--samples") ?? 5, 1), 15)
+        let jobs = CLIArgs.int(args, "--jobs")
         let wantJSON = args.contains("--json")
         let wantThroughput = args.contains("--throughput")
         let wantProcesses = args.contains("--processes")
@@ -74,7 +75,7 @@ enum NetworkProbeCLI {
                                            throughput: wantThroughput, record: record,
                                            processes: wantProcesses,
                                            procInterval: procInterval,
-                                           appPath: wantAppPath)
+                                           appPath: wantAppPath, jobs: jobs)
                 if wantJSON {
                     print(report.jsonString)
                 } else {
@@ -100,6 +101,13 @@ enum NetworkProbeCLI {
             var mtu: Int?
             var proxy: String?
             var startedAt: String
+            /// Concurrent host lanes used for this pass. Printed so a number
+            /// from a 4-lane run is never mistaken for a serial measurement.
+            var jobs: Int = 1
+            var elapsedSeconds: Double = 0
+            /// Wall time by stage, so a "fast" probe cannot hide a 3s CoreWLAN
+            /// read or a 2s NWPathMonitor timeout.
+            var stageSeconds: [String: Double] = [:]
         }
         struct ThroughputResult: Codable {
             var mbps: Double
@@ -163,21 +171,44 @@ enum NetworkProbeCLI {
     /// so the printed number can no longer drift from the measured one.
     private static let throughputWindowSeconds: Int = 8
 
+    /// Bounded host concurrency. One connection per host is enough to overlap
+    /// the 1–2s TLS stalls that made the old serial probe take 30s; more than
+    /// three would put several handshakes on the same link and inflate the
+    /// very RTT we are measuring. `--jobs 1` restores the old serial path.
+    static let defaultJobs = 2
+    static let maxJobs = 4
+
+    static func normalizedJobs(_ requested: Int?, hostCount: Int) -> Int {
+        let raw = requested ?? defaultJobs
+        return max(1, min(raw, maxJobs, max(1, hostCount)))
+    }
+
     /// Shared with the `network_diagnose` MCP tool — one collection pass,
     /// no printing, fully Codable.
     static func collect(hosts: [String], samples: Int,
                         throughput: Bool, record: Bool,
                         processes: Bool = false, procInterval: Int = 5,
-                        appPath: Bool = false) async -> Report {
-        let path = await currentPath()
-        let route = await defaultRoute()
-        let proxy = await systemProxy()
+                        appPath: Bool = false, jobs: Int? = nil) async -> Report {
+        let started = Date()
+        let jobs = normalizedJobs(jobs, hostCount: hosts.count)
+        // These three reads used to be serial: NWPathMonitor's first callback
+        // and two shell launches are independent, so start them together.
+        async let pathTask = currentPath()
+        async let routeTask = defaultRoute()
+        async let proxyTask = systemProxy()
+        let path = await pathTask
+        let route = await routeTask
+        let proxy = await proxyTask
+        var stageStart = Date()
 
         // MTU comes from the route table itself; the networksetup fallback only
         // runs when that parse fails, so the steady state spawns no extra
         // process. Either way it happens once per run, never per sample.
         var mtu = route.mtu
         if mtu == nil, let iface = route.interface { mtu = await interfaceMTU(iface) }
+        var stages: [String: Double] = [:]
+        stages["environment"] = Date().timeIntervalSince(stageStart)
+        stageStart = Date()
 
         let environment = Report.Environment(
             interface: route.interface,
@@ -188,78 +219,38 @@ enum NetworkProbeCLI {
             gateway: route.gateway,
             mtu: mtu,
             proxy: proxy,
-            startedAt: ISO8601DateFormatter().string(from: Date())
+            startedAt: ISO8601DateFormatter().string(from: started),
+            jobs: jobs
         )
 
-        // 1. Phase table, one target at a time. Sequential on purpose: parallel
-        //    requests contend for the same link and inflate each other's RTT.
-        var rows: [TargetRow] = []
-        for host in hosts {
-            // DNS once per name, not per sample: the resolver caches after the
-            // first lookup, so a per-sample median would always read ~0 and
-            // hide the cold cost entirely.
-            let dnsOnce = await NetworkEngine.resolveMillisecondsAsync(host: host)
-            let ip = await NetworkEngine.resolveIPv4Async(host)
+        // 1+2+3. The slow parts now overlap: host lanes, the DNS-free control
+        // and the cold-resolver samples all start before the first await and
+        // run in bounded parallel. Within one host the samples stay serial —
+        // interleaving them would make one host's median measure queueing.
+        async let controlTask = measureControl(host: hosts.first, samples: samples)
+        async let coldTask = measureColdDNS(samples: samples)
+        async let wifiTask = NetworkEngine.wifiSnapshot()
 
-            var phases: [NetworkEngine.PhaseSample] = []
-            var failures = 0
-            for _ in 0..<samples {
-                var tcp: Double?
-                if let ip { tcp = await NetworkEngine.tcpConnectMillisecondsAsync(ip: ip) }
-                let (ready, ttfb, version) = await NetworkEngine.measureHandshake(host: host)
-                guard ready > 0 else { failures += 1; continue }
-                // TLS is the difference, not the whole handshake: `ready`
-                // already contains DNS + TCP.
-                let tls = tcp.map { max(0, ready - $0) } ?? ready
-                phases.append(NetworkEngine.PhaseSample(
-                    dns: dnsOnce, tcp: tcp, tls: tls, ttfb: ttfb,
-                    total: ready, httpVersion: version))
-            }
-            rows.append(TargetRow(
-                host: host,
-                n: phases.count,
-                failures: failures,
-                // One lookup per name, so n=1 — reporting it as 5 would claim
-                // five independent DNS samples where there was one.
-                dns: dnsOnce.map { StatsRow(n: 1, median: $0, mad: 0, p95: $0) },
-                tcp: stats(phases.compactMap(\.tcp)),
-                tls: stats(phases.compactMap(\.tls)),
-                ttfb: stats(phases.compactMap(\.ttfb)),
-                amplification: {
-                    guard let tcp = stats(phases.compactMap(\.tcp))?.median, tcp > 0,
-                          let tls = stats(phases.compactMap(\.tls))?.median, tls > 0
-                    else { return nil }
-                    return tls / tcp
-                }(),
-                proto: phases.compactMap(\.httpVersion).first
-            ))
-        }
-
-        // 2. Control: same measurement with DNS removed from the equation.
-        var control: ControlRow?
-        if let host = hosts.first, let ip = await NetworkEngine.resolveIPv4Async(host) {
-            var handshakes: [Double] = []
-            for _ in 0..<samples {
-                if let ms = await NetworkEngine.tcpConnectMillisecondsAsync(ip: ip) {
-                    handshakes.append(ms)
+        var rows = [TargetRow?](repeating: nil, count: hosts.count)
+        for start in stride(from: 0, to: hosts.count, by: jobs) {
+            let batch = start..<min(start + jobs, hosts.count)
+            await withTaskGroup(of: (Int, TargetRow).self) { group in
+                for index in batch {
+                    group.addTask {
+                        (index, await measureHost(host: hosts[index], samples: samples))
+                    }
                 }
-            }
-            control = ControlRow(ip: ip,
-                                 tcp: stats(handshakes),
-                                 synRetries: NetworkEngine.synRetryCount(handshakes))
-        }
-
-        // 3. Cold DNS: never cached, so it measures the resolver rather than
-        //    mDNSResponder's memory.
-        var coldSamples: [Double] = []
-        for _ in 0..<samples {
-            if let ms = await NetworkEngine.coldDNSMillisecondsAsync() {
-                coldSamples.append(ms)
+                for await (index, row) in group { rows[index] = row }
             }
         }
-        let coldDNS = stats(coldSamples)
+        let targets = rows.compactMap { $0 }
+        let control = await controlTask
+        let coldDNS = await coldTask
+        stages["latency"] = Date().timeIntervalSince(stageStart)
+        stageStart = Date()
 
-        // 4. Throughput is opt-in: it moves real data.
+        // 4. Throughput stays after the latency pass: four bulk streams would
+        // inflate every TTFB above. It is opt-in and moves real data.
         var throughputResult: Report.ThroughputResult?
         if throughput,
            let result = await NetworkEngine.measureDownload(
@@ -270,9 +261,11 @@ enum NetworkProbeCLI {
                 streams: result.streams, endpoint: result.endpoint)
         }
 
-        // L0.5 — Wi-Fi quality: one CoreWLAN read, no permission beyond what
-        // the app already has. SSID may be nil (no location grant) by design.
-        let wifi = await NetworkEngine.wifiSnapshot()
+        // L0.5 — Wi-Fi quality was started with the latency lanes; CoreWLAN
+        // can cost seconds on its own and has no reason to wait for TTFB.
+        let wifi = await wifiTask
+        stages["throughput"] = Date().timeIntervalSince(stageStart)
+        stageStart = Date()
 
         // L5 — per-process interval traffic: opt-in because it costs the
         // sampling interval in wall time (two nettop passes).
@@ -294,12 +287,13 @@ enum NetworkProbeCLI {
             }
             appRows = probes.isEmpty ? nil : probes
         }
+        stages["auxiliary"] = Date().timeIntervalSince(stageStart)
 
         // Historical reference: what this interface looked like at this hour.
         // Silent until there are enough samples — a "baseline" of two readings
         // is worse than none, because it looks authoritative.
         var history: HistoryRow?
-        if let first = rows.first, let iface = environment.interface {
+        if let first = targets.first, let iface = environment.interface {
             let hour = Calendar.current.component(.hour, from: Date())
             if let bucket = NetworkReference.NetworkSampleStore.bucket(
                 interface: iface, host: first.host, hour: hour) {
@@ -312,7 +306,7 @@ enum NetworkProbeCLI {
 
         if record, let iface = environment.interface {
             let hour = Calendar.current.component(.hour, from: Date())
-            for row in rows {
+            for row in targets {
                 guard let dns = row.dns?.median, let tcp = row.tcp?.median,
                       let tls = row.tls?.median, let ttfb = row.ttfb?.median else { continue }
                 NetworkReference.NetworkSampleStore.append(.init(
@@ -321,17 +315,91 @@ enum NetworkProbeCLI {
             }
         }
 
-        return Report(environment: environment, wifi: wifi, targets: rows, control: control,
+        var finalEnvironment = environment
+        finalEnvironment.elapsedSeconds = Date().timeIntervalSince(started)
+        finalEnvironment.stageSeconds = stages
+        return Report(environment: finalEnvironment, wifi: wifi, targets: targets, control: control,
                       coldDNS: coldDNS, throughput: throughputResult,
                       processes: procFlows, appPath: appRows,
                       history: history,
-                      findings: findings(rows: rows, control: control, coldDNS: coldDNS,
+                      findings: findings(rows: targets, control: control, coldDNS: coldDNS,
                                          wifi: wifi, processes: procFlows,
                                          appPath: appRows,
                                          procInterval: procInterval))
     }
 
+    /// One host, serial samples. Extracted from `collect` so task groups can
+    /// run several hosts without duplicating the phase math.
+    private static func measureHost(host: String, samples: Int) async -> TargetRow {
+        // DNS once per name, not per sample: the resolver caches after the
+        // first lookup, so a per-sample median would always read ~0 and hide
+        // the cold cost entirely.
+        let dnsOnce = await NetworkEngine.resolveMillisecondsAsync(host: host)
+        let ip = await NetworkEngine.resolveIPv4Async(host)
+
+        var phases: [NetworkEngine.PhaseSample] = []
+        var failures = 0
+        for _ in 0..<samples {
+            var tcp: Double?
+            if let ip { tcp = await NetworkEngine.tcpConnectMillisecondsAsync(ip: ip) }
+            let (ready, ttfb, version) = await NetworkEngine.measureHandshake(host: host)
+            guard ready > 0 else { failures += 1; continue }
+            // TLS is the difference, not the whole handshake: `ready` already
+            // contains DNS + TCP.
+            let tls = tcp.map { max(0, ready - $0) } ?? ready
+            phases.append(NetworkEngine.PhaseSample(
+                dns: dnsOnce, tcp: tcp, tls: tls, ttfb: ttfb,
+                total: ready, httpVersion: version))
+        }
+        return TargetRow(
+            host: host,
+            n: phases.count,
+            failures: failures,
+            // One lookup per name, so n=1 — reporting it as 5 would claim five
+            // independent DNS samples where there was one.
+            dns: dnsOnce.map { StatsRow(n: 1, median: $0, mad: 0, p95: $0) },
+            tcp: stats(phases.compactMap(\.tcp)),
+            tls: stats(phases.compactMap(\.tls)),
+            ttfb: stats(phases.compactMap(\.ttfb)),
+            amplification: {
+                guard let tcp = stats(phases.compactMap(\.tcp))?.median, tcp > 0,
+                      let tls = stats(phases.compactMap(\.tls))?.median, tls > 0
+                else { return nil }
+                return tls / tcp
+            }(),
+            proto: phases.compactMap(\.httpVersion).first
+        )
+    }
+
+    private static func measureControl(host: String?, samples: Int) async -> ControlRow? {
+        guard let host, let ip = await NetworkEngine.resolveIPv4Async(host) else { return nil }
+        var handshakes: [Double] = []
+        for _ in 0..<samples {
+            if let ms = await NetworkEngine.tcpConnectMillisecondsAsync(ip: ip) {
+                handshakes.append(ms)
+            }
+        }
+        return ControlRow(ip: ip, tcp: stats(handshakes),
+                          synRetries: NetworkEngine.synRetryCount(handshakes))
+    }
+
+    private static func measureColdDNS(samples: Int) async -> StatsRow? {
+        var coldSamples: [Double] = []
+        for _ in 0..<samples {
+            if let ms = await NetworkEngine.coldDNSMillisecondsAsync() {
+                coldSamples.append(ms)
+            }
+        }
+        return stats(coldSamples)
+    }
+
     // MARK: - Comparison (the reference frame)
+
+    /// GUI-facing A/A self-test: same path as `--net-probe --compare` with no
+    /// between-rounds command, so the card cannot drift from the terminal.
+    static func selfTest(host: String, rounds: Int = 6) async -> String {
+        await runComparison(host: host, rounds: rounds, command: nil, controlIP: nil)
+    }
 
     /// A/A (no `--run`): rounds alternate A,B,A,B so drift cancels in the paired
     /// difference. A/B (`--run`): measure, change, measure — unpaired, wider
@@ -549,6 +617,16 @@ enum NetworkProbeCLI {
                      + (env.interfaceKind.map { " (\($0))" } ?? "")
                      + (env.ipv4.map { "  \($0)" } ?? ""))
         lines.append("  gateway    \(env.gateway ?? "?")   mtu \(env.mtu.map(String.init) ?? "?")")
+        lines.append("  probe      jobs \(env.jobs) · \(String(format: "%.1f", env.elapsedSeconds))s"
+                     + " · \(String(describing: report.targets.count)) targets")
+        if !env.stageSeconds.isEmpty {
+            let stages = ["environment", "latency", "throughput", "auxiliary"]
+                .compactMap { name -> String? in
+                    guard let seconds = env.stageSeconds[name] else { return nil }
+                    return "\(name) \(String(format: "%.1f", seconds))s"
+                }
+            lines.append("  stages     \(stages.joined(separator: " · "))")
+        }
         if let proxy = env.proxy {
             lines.append("  proxy      \(proxy)")
         }

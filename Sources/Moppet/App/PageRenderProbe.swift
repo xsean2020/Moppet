@@ -58,7 +58,7 @@ struct ProbeSwitch: View {
 @MainActor
 enum PageRenderProbe {
 
-    static let supportedPages = "home|dashboard|chat|assistant|assistant-sidebar-check|assistant-separation-check|assistant-work-empty|assistant-workspace|assistant-directory|assistant-inspector|assistant-capabilities|skillsmcp|chat-conversation|assistant-conversation|assistant-thinking|assistant-stopped|analyze|analyze-deleting|clean|optimize|status|spacehogs|startup|settings"
+    static let supportedPages = "home|dashboard|chat|assistant|assistant-sidebar-check|assistant-separation-check|assistant-work-empty|assistant-workspace|assistant-directory|assistant-inspector|assistant-capabilities|skillsmcp|chat-conversation|assistant-conversation|assistant-thinking|assistant-stopped|analyze|analyze-deleting|clean|optimize|status|network|spacehogs|startup|settings"
 
     /// Chat is a separate 900pt window in MoppetApp, not a sidebar route.
     static func isAssistantPage(_ page: String) -> Bool {
@@ -182,6 +182,10 @@ enum PageRenderProbe {
             // covers the click-through detail card.
             if expandFirst { StatusView.debugSelectedQuadrant = .cpu }
             return AnyView(StatusView())
+        case "network":
+            // Synthetic measurements only: the probe must never touch the
+            // network or the user's sample store just to draw a screenshot.
+            return AnyView(NetworkView(fixture: NetworkView.debugReport()))
         case "spacehogs":
             SystemHogsView.debugSeed = true
             return AnyView(SystemHogsView())
@@ -284,6 +288,7 @@ enum WindowRenderProbe {
         case "clean": route = .clean
         case "optimize": route = .optimize
         case "status": route = .status
+        case "network": route = .network
         case "spacehogs": route = .hogs
         case "startup": route = .startup
         case "settings": route = .settings

@@ -37,6 +37,87 @@ enum SmokeTest {
         // forcing it here fails the suite instead of crashing the GUI.
         expect("L10n zh table sane (no duplicate keys, known mappings)", L10n.selfCheck())
 
+        // MARK: One-time administrator helper (closed command vocabulary)
+
+        // The wrapper is a root-owned file under a NOPASSWD sudo rule, so the
+        // app-side parser is the first gate: every command Moppet already
+        // sends to shellWithAdmin must map to exactly one whitelisted
+        // operation, and anything else must fall back to the AppleScript
+        // prompt rather than reaching the privileged side.
+        do {
+            func parse(_ command: String) -> AdminAuthorization.Operation? {
+                AdminAuthorization.Operation.parse(command: command)
+            }
+
+            expect("admin helper: flush DNS maps to one fixed operation",
+                   parse("dscacheutil -flushcache; killall -HUP mDNSResponder") == .flushDNS)
+            expect("admin helper: purge maps to purgeMemory",
+                   parse("purge") == .purgeMemory)
+            expect("admin helper: Spotlight maps to rebuildSpotlight",
+                   parse("mdutil -E /") == .rebuildSpotlight)
+            expect("admin helper: DNS servers keep the service and list",
+                   parse("networksetup -setdnsservers \"Wi-Fi\" 1.1.1.1 8.8.8.8")
+                       == .setDNSServers(service: "Wi-Fi", servers: ["1.1.1.1", "8.8.8.8"]))
+            expect("admin helper: DNS restore to DHCP keeps Empty",
+                   parse("networksetup -setdnsservers \"USB 10/100/1000 LAN\" Empty")
+                       == .setDNSServers(service: "USB 10/100/1000 LAN", servers: ["Empty"]))
+            expect("admin helper: PAC off keeps the service",
+                   parse("networksetup -setautoproxystate \"Wi-Fi\" off")
+                       == .setAutoProxy(service: "Wi-Fi", enabled: false))
+            expect("admin helper: MTU keeps device and value",
+                   parse("networksetup -setMTU en0 1400") == .setMTU(device: "en0", mtu: 1400))
+            expect("admin helper: MTU outside 1…1500 is not sent to the helper",
+                   parse("networksetup -setMTU en0 9000") == nil)
+
+            let plistPath = "/Library/LaunchAgents/com.example.o'brien.plist"
+            let quotedPlist = "'" + plistPath.replacingOccurrences(of: "'", with: "'\\''") + "'"
+            expect("admin helper: a quoted plist path with an apostrophe round-trips",
+                   parse("plutil -replace Disabled -bool true \(quotedPlist)")
+                       == .setLaunchPlistDisabled(path: plistPath, disabled: true))
+            expect("admin helper: launchctl enable keeps the gui/uid domain",
+                   parse("launchctl enable gui/501/com.example.agent")
+                       == .launchctlSetEnabled(domain: "gui/501", label: "com.example.agent", enabled: true))
+            expect("admin helper: launchctl bootout accepts the app's `|| true` suffix",
+                   parse("launchctl bootout system '/Library/LaunchDaemons/com.example.daemon.plist' || true")
+                       == .launchctlBootout(domain: "system", path: "/Library/LaunchDaemons/com.example.daemon.plist"))
+            expect("admin helper: system-leftover removal is allowed",
+                   parse("rm -rf '/Library/Application Support/com.example'")
+                       == .removeSystemPath(path: "/Library/Application Support/com.example"))
+            expect("admin helper: an app bundle under /Applications is allowed",
+                   parse("rm -rf '/Applications/Example.app'")
+                       == .removeSystemPath(path: "/Applications/Example.app"))
+            expect("admin helper: a user-folder removal falls back to the password prompt",
+                   parse("rm -rf '/Users/x/Applications/Example.app'") == nil)
+            expect("admin helper: arbitrary shell is not accepted",
+                   parse("defaults write com.example.key value") == nil)
+            expect("admin helper: chained shell is not accepted",
+                   parse("ls; rm -rf /") == nil)
+        }
+
+        // `sh -n` catches a syntax error in the installed wrapper without
+        // running it or touching sudoers. The script is embedded in the app,
+        // so a typo would otherwise only appear on the user's first grant.
+        do {
+            let scriptURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("moppet-admin-smoke-\(UUID().uuidString).sh")
+            let wrote = (try? AdminAuthorization.helperScript.write(
+                to: scriptURL, atomically: true, encoding: .utf8)) != nil
+            let process = Process()
+            let pipe = Pipe()
+            process.executableURL = URL(fileURLWithPath: "/bin/sh")
+            process.arguments = ["-n", scriptURL.path]
+            process.standardOutput = pipe
+            process.standardError = pipe
+            let started = (try? process.run()) != nil
+            if started { process.waitUntilExit() }
+            let detail = String(
+                data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            try? FileManager.default.removeItem(at: scriptURL)
+            expect("admin helper: embedded wrapper is valid POSIX sh",
+                   wrote && started && process.terminationStatus == 0,
+                   detail.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+
         // MARK: Pet bubble (never blank)
 
         // The bubble is the quick bar's only surface, so a blank message used
@@ -2281,6 +2362,77 @@ enum SmokeTest {
             expect("net fix: optimize tool dry-run returns the plan JSON",
                    optimizePlan.contains("plan") && optimizePlan.contains("noop"),
                    String(optimizePlan.prefix(120)))
+
+            // 17. Network GUI wiring — presentation logic is pure so the
+            //     render fixture and the cards can be asserted without a
+            //     window, and the route must be reachable from every switch
+            //     over Route (a missing case is a compile error, a missing
+            //     sidebar group is not).
+            expect("net ui: network route is registered in Insights",
+                   Route.allCases.contains(.network)
+                   && RouteGroup.insights.flatMap(\.routes).contains(.network)
+                   && Route.network.icon == "wifi")
+            expect("net ui: one scale spans all timeline phases",
+                   NetworkViewFormat.timelineScale(current: [2, 1, 1800, 212],
+                                                   reference: [4, 2, 160, 195]) > 1900
+                   && NetworkViewFormat.timelineScale(current: [2, 1, 3, 4],
+                                                      reference: []) == 4.32)
+            expect("net ui: missing and non-finite latencies render as a dash",
+                   NetworkViewFormat.ms(nil) == "—"
+                   && NetworkViewFormat.ms(Double.nan) == "—"
+                   && NetworkViewFormat.ms(Double.infinity) == "—"
+                   && NetworkViewFormat.ms(12.34) == "12.3")
+            expect("net ui: traffic uses decimal MB/KB like the CLI",
+                   NetworkViewFormat.mb(1_500_000) == "1.5 MB"
+                   && NetworkViewFormat.mb(20_000) == "20 KB")
+            expect("net ui: all four verdicts have a label",
+                   !NetworkViewFormat.verdict(.improved).isEmpty
+                   && !NetworkViewFormat.verdict(.unchanged).isEmpty
+                   && !NetworkViewFormat.verdict(.regressed).isEmpty
+                   && !NetworkViewFormat.verdict(.inconclusive).isEmpty)
+            let fixtureReport = NetworkView.debugReport()
+            expect("net ui: render fixture carries findings, history and a proxy gap",
+                   fixtureReport.targets.count == 3
+                   && fixtureReport.findings.count >= 3
+                   && fixtureReport.history != nil
+                   && fixtureReport.appPath?.first?.proxy == true
+                   && fixtureReport.findings.contains { $0.contains("proxy/PAC") })
+
+            // 17b. Parallel probe lanes and one-click mapping. Both paths are
+            //      pure, so the smoke test can assert them without a socket or
+            //      a system configuration write.
+            expect("net probe: jobs are bounded by hosts and the hard cap",
+                   NetworkProbeCLI.normalizedJobs(nil, hostCount: 3) == 2
+                   && NetworkProbeCLI.normalizedJobs(9, hostCount: 3) == 3
+                   && NetworkProbeCLI.normalizedJobs(2, hostCount: 1) == 1
+                   && NetworkProbeCLI.normalizedJobs(1, hostCount: 0) == 1)
+            let proxySteps = NetworkOneClick.steps(from: fixtureReport)
+            expect("net one-click: proxy gap proposes only the proxy action",
+                   proxySteps.map(\.action) == [.proxyOff]
+                   && NetworkOneClick.hasProxyGap(fixtureReport))
+            var severe = fixtureReport
+            severe.coldDNS = NetworkProbeCLI.StatsRow(n: 5, median: 180, mad: 8, p95: 210)
+            severe.appPath = nil
+            severe.targets[0].tls = NetworkProbeCLI.StatsRow(n: 5, median: 900, mad: 40, p95: 980)
+            if var control = severe.control {
+                control.synRetries = 2
+                severe.control = control
+            }
+            let severeSteps = NetworkOneClick.steps(from: severe)
+            expect("net one-click: severe DNS + SYN loss maps to sorted, unique actions",
+                   severeSteps.map(\.action) == [.dnsFlush, .dnsSwitch, .mtuFix]
+                   && severeSteps[1].targets == ["1.1.1.1", "8.8.8.8"]
+                   && !NetworkOneClick.hasProxyGap(severe))
+            let dryBatch = awaitSync {
+                await NetworkOptimizer.runBatch(
+                    [NetworkOneClick.Step(action: .noop, reason: "smoke")],
+                    rounds: 2, host: "www.apple.com", privilege: .direct, apply: false)
+            }
+            expect("net one-click: dry run returns a plan and changes nothing",
+                   dryBatch.steps.count == 1
+                   && dryBatch.notes.count == 1 && !dryBatch.notes[0].isEmpty
+                   && dryBatch.appliedCount == 0,
+                   "steps=\(dryBatch.steps.count) notes=\(dryBatch.notes)")
 
             // 16. P3 — nettop CSV parsing. macOS 26 emits CSV, not the JSON
             //     the design doc assumed; the sample below is a captured real

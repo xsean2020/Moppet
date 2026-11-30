@@ -13,7 +13,8 @@ enum RouteGroup {
         [(L("Maintenance"), [.hogs, .optimize, .startup])]
     }
     static var insights: [(label: String, routes: [Route])] {
-        [(L("Insights"), [.status, .analyze, .history])]
+        // Network is a read-only diagnostic, not a cleanup action.
+        [(L("Insights"), [.status, .analyze, .network, .history])]
     }
     static var bottom: [(label: String, routes: [Route])] {
         // 原型主壳侧栏顺序：操作历史 → Skills 与 MCP → 设置。
@@ -176,6 +177,7 @@ extension Route {
         case .startup: .power
         case .status: .cpu
         case .analyze: .chart
+        case .network: .wifi
         case .history: .clock
         case .skillsMcp: .box
         case .settings: .settings

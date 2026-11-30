@@ -24,6 +24,12 @@ struct SettingsView: View {
     @State private var schedule = Scheduler.Settings.load()
     @State private var scheduleBusy = false
     @State private var scheduleStatus: String?
+    /// One-time admin helper state (Settings → Data & Safety). `needsRepair`
+    /// means the wrapper exists but `sudo -n` no longer works.
+    @State private var adminStatus = AdminAuthorization.Status.notInstalled
+    @State private var adminBusy = false
+    @State private var adminError: String?
+    @State private var adminNotice: String?
     /// Explicit focus plumbing for every text input (see labeledField).
     private enum Field: Hashable { case petName, persona, baseURL, model, apiKey, whitelist }
     @FocusState private var focusedField: Field?
@@ -80,6 +86,7 @@ struct SettingsView: View {
                         BrainGrowthCard()
                     }
                     if section == .data {
+                        adminAuthorizationCard
                         whitelistCard
                         mcpCard
                         cacheCard
@@ -97,6 +104,9 @@ struct SettingsView: View {
         .background(Airi.pageBackground.opacity(0.001))
         .onAppear {
             whitelistText = SafetyGuard.loadWhitelistPatterns().joined(separator: "\n")
+        }
+        .task {
+            await refreshAdminStatus()
         }
     }
 
@@ -979,6 +989,167 @@ struct SettingsView: View {
         let settings = ai
         Task {
             aiTestResult = await AIConnectionTest.test(settings)
+        }
+    }
+
+    private var adminAuthorizationCard: some View {
+        SettingsCard {
+            VStack(alignment: .leading, spacing: Airi.space2) {
+                HStack(spacing: Airi.space2) {
+                    Label(L("Administrator Authorization"), systemImage: "lock.shield")
+                        .font(Airi.cardTitleFont)
+                        .foregroundStyle(Airi.neutral950)
+                    Spacer(minLength: Airi.space2)
+                    HStack(spacing: 5) {
+                        Image(systemName: adminStatusIcon)
+                        Text(adminStatusLabel)
+                    }
+                    .font(Airi.caption2Font.weight(.medium))
+                    .foregroundStyle(adminStatusTint)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Capsule().fill(adminStatusTint.opacity(0.12)))
+                    .fixedSize()
+                }
+
+                Text(L("Install a one-time, limited helper so Flush DNS, purge, Spotlight reindex, network fixes, startup items and system-leftover removal stop asking for your administrator password."))
+                    .font(Airi.captionFont)
+                    .foregroundStyle(Airi.neutral500)
+
+                Text(L("The helper accepts only Moppet's fixed maintenance commands — it is not a general root shell. You can revoke it at any time."))
+                    .font(Airi.captionFont)
+                    .foregroundStyle(Airi.neutral500)
+
+                Text(L("It installs /Library/PrivilegedHelperTools/moppet-admin and one user-specific rule in /etc/sudoers.d/moppet-admin."))
+                    .font(Airi.monoCaption2Font)
+                    .foregroundStyle(Airi.neutral500)
+                    .textSelection(.enabled)
+
+                Text(L("Covers: Flush DNS · Purge · Spotlight · Network fixes · Global startup items · System leftovers"))
+                    .font(Airi.caption2Font)
+                    .foregroundStyle(Airi.neutral500)
+
+                if adminStatus == .notInstalled {
+                    Label(L("The first authorization shows the macOS administrator password dialog once."), systemImage: "info.circle")
+                        .font(Airi.caption2Font)
+                        .foregroundStyle(Airi.neutral500)
+                }
+                if adminStatus == .needsRepair {
+                    Label(L("The helper files exist but the sudo rule is not working. Reinstall to repair it, or revoke to clean up."), systemImage: "exclamationmark.triangle.fill")
+                        .font(Airi.caption2Font)
+                        .foregroundStyle(Airi.warning)
+                }
+
+                if let adminError {
+                    Label(adminError, systemImage: "exclamationmark.triangle.fill")
+                        .font(Airi.caption2Font)
+                        .foregroundStyle(Airi.danger)
+                        .textSelection(.enabled)
+                }
+                if let adminNotice {
+                    Label(adminNotice, systemImage: "checkmark.circle.fill")
+                        .font(Airi.caption2Font)
+                        .foregroundStyle(Airi.success)
+                }
+
+                HStack(spacing: Airi.space2) {
+                    AiriButton(
+                        title: adminStatus == .notInstalled ? L("Authorize Once…") : L("Reinstall…"),
+                        icon: "key.fill",
+                        busy: adminBusy
+                    ) {
+                        authorizeAdmin()
+                    }
+                    if adminStatus != .notInstalled {
+                        AiriButton(
+                            title: L("Revoke"),
+                            icon: "trash",
+                            variant: .secondary,
+                            disabled: adminBusy
+                        ) {
+                            revokeAdmin()
+                        }
+                    }
+                    Spacer(minLength: Airi.space2)
+                    AiriButton(
+                        title: L("Re-check"),
+                        icon: "arrow.clockwise",
+                        variant: .secondary,
+                        disabled: adminBusy
+                    ) {
+                        Task { @MainActor in await refreshAdminStatus() }
+                    }
+                }
+            }
+        }
+    }
+
+    private var adminStatusLabel: String {
+        switch adminStatus {
+        case .installed: return L("Authorized")
+        case .notInstalled: return L("Not authorized")
+        case .needsRepair: return L("Needs repair")
+        }
+    }
+
+    private var adminStatusIcon: String {
+        switch adminStatus {
+        case .installed: return "checkmark.seal.fill"
+        case .notInstalled: return "lock.open"
+        case .needsRepair: return "exclamationmark.triangle.fill"
+        }
+    }
+
+    private var adminStatusTint: Color {
+        switch adminStatus {
+        case .installed: return Airi.success
+        case .notInstalled: return Airi.neutral500
+        case .needsRepair: return Airi.warning
+        }
+    }
+
+    @MainActor
+    private func refreshAdminStatus() async {
+        adminStatus = await AdminAuthorization.probeStatus()
+    }
+
+    private func authorizeAdmin() {
+        adminBusy = true
+        adminError = nil
+        adminNotice = nil
+        Task { @MainActor in
+            do {
+                try await AdminAuthorization.install()
+                adminStatus = await AdminAuthorization.probeStatus()
+                if adminStatus == .installed {
+                    adminNotice = L("Helper installed. Admin tasks will run without a prompt.")
+                } else {
+                    adminError = L("The helper was written but the sudo rule did not verify. Try Reinstall, or check /etc/sudoers.d/moppet-admin.")
+                }
+            } catch {
+                adminError = (error as? AdminAuthorization.Failure)?.userMessage
+                    ?? error.localizedDescription
+                adminStatus = await AdminAuthorization.probeStatus()
+            }
+            adminBusy = false
+        }
+    }
+
+    private func revokeAdmin() {
+        adminBusy = true
+        adminError = nil
+        adminNotice = nil
+        Task { @MainActor in
+            do {
+                try await AdminAuthorization.uninstall()
+                adminStatus = await AdminAuthorization.probeStatus()
+                adminNotice = L("Helper removed. Admin tasks will ask for your password again.")
+            } catch {
+                adminError = (error as? AdminAuthorization.Failure)?.userMessage
+                    ?? error.localizedDescription
+                adminStatus = await AdminAuthorization.probeStatus()
+            }
+            adminBusy = false
         }
     }
 

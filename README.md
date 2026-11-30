@@ -559,7 +559,7 @@ $ swift run Moppet --brain-smoke
 - **VRM 皮肤需要自备 `.vrm`**：仓库里的 `idle_loop.vrma` 只是待机动作片段，不含角色模型（上游 airi 因授权限制也不分发模型）。当前宠物是代码生成的 3D 角色。
 - **App Store 不可直接上架**：管理员提权、任意删除、本地 HTTP 监听与沙箱冲突，详见 [`APPSTORE_PLAN.md`](APPSTORE_PLAN.md)。
 - **Brain 的范围是"桌宠大脑"**：多 agent、云端任务、语音不在其中。
-- **系统关键项**需要管理员密码（AppleScript 提权，等价 `sudo`）；普通项不需要。
+- **系统关键项**需要管理员权限：可在「设置 → 数据与安全」一次性授权一个受限助手，之后刷新 DNS、purge、网络修复、全局启动项与系统残留删除都免密；未授权时仍回退到 AppleScript 密码框。普通项不需要管理员权限。
 - **AI 功能需要你自己的 key 或 ChatGPT 订阅**；不配置时清理功能完全可用。
 
 ---

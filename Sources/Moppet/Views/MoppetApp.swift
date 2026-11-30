@@ -28,7 +28,7 @@ struct MoppetApp: App {
                                        "--probe-imk", "--probe-analyze",
                                        "--probe-analyze-render", "--probe-render", "--probe-sidebar", "--probe-home",
                                        "--net-probe",
-                                       "--samples", "--hosts", "--json", "--throughput",
+                                       "--samples", "--hosts", "--json", "--throughput", "--jobs",
                                        "--compare", "--run", "--rounds", "--control-ip", "--no-record",
                                        "--net-fix", "--action", "--dns", "--mtu", "--dry-run", "--host",
                                        "--net-report", "--net-trend", "--net-checkup",
@@ -442,6 +442,9 @@ private struct MenuBarContent: View {
         // every user tries first.
         Button(L("Settings…")) { WindowRouter.shared.showMain(); DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { NotificationCenter.default.post(name: .moppetNavigateSettings, object: nil) } }
             .keyboardShortcut(",", modifiers: .command)
+        // Same route as the sidebar's Insights row — the menu bar is the
+        // entry point when the main window is closed (monitoring check-ins).
+        Button(L("Network Diagnostics…")) { WindowRouter.shared.showMain(); DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { NotificationCenter.default.post(name: .moppetNavigateNetwork, object: nil) } }
         Divider()
         Button(L("Quick Scan & Clean…")) { QuickScan.run() }
             .keyboardShortcut("s", modifiers: .command)
@@ -478,6 +481,7 @@ struct WindowIdentifierTagger: NSViewRepresentable {
 /// open yet — showMain() above reopens it first).
 extension Notification.Name {
     static let moppetNavigateSettings = Notification.Name("moppet.navigate.settings")
+    static let moppetNavigateNetwork = Notification.Name("moppet.navigate.network")
     static let moppetNavigateClean = Notification.Name("moppet.navigate.clean")
     static let moppetNavigateChat = Notification.Name("moppet.navigate.chat")
     static let moppetLanguageChanged = Notification.Name("moppet.language.changed")
@@ -487,7 +491,7 @@ extension Notification.Name {
 
 enum Route: String, Hashable, CaseIterable, Identifiable {
     case dashboard, clean, orphans, uninstall, optimize, startup, analyze, status,
-         purge, slim, hogs, largeFiles, history, skillsMcp, settings
+         purge, slim, hogs, largeFiles, history, skillsMcp, network, settings
 
     var id: String { rawValue }
 
@@ -509,6 +513,7 @@ enum Route: String, Hashable, CaseIterable, Identifiable {
         case .orphans: L("Orphans")
         case .history: L("History")
         case .skillsMcp: PrototypeShell.text("Skills & MCP", "Skills 与 MCP")
+        case .network: L("Network")
         case .settings: L("Settings")
         }
     }
@@ -532,6 +537,7 @@ enum Route: String, Hashable, CaseIterable, Identifiable {
         case .largeFiles: "doc.text.magnifyingglass"
         case .orphans: "tray"
         case .history: "clock.arrow.circlepath"
+        case .network: "wifi"
         case .skillsMcp: "puzzlepiece.extension"
         case .settings: "gearshape"
         }
@@ -547,6 +553,7 @@ enum Route: String, Hashable, CaseIterable, Identifiable {
         case .analyze: PrototypeShell.text("Disk Analysis", "磁盘分析")
         case .slim: PrototypeShell.text("App Slimming", "应用瘦身")
         case .history: PrototypeShell.text("Operation History", "操作历史")
+        case .network: PrototypeShell.text("Network Diagnostics", "网络诊断")
         default: title
         }
     }
@@ -578,6 +585,9 @@ struct RootView: View {
             .id(languageRevision)
             .onReceive(NotificationCenter.default.publisher(for: .moppetNavigateSettings)) { _ in
                 route = .settings
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .moppetNavigateNetwork)) { _ in
+                route = .network
             }
             .task {
                 await routePerfProbe()
@@ -721,6 +731,8 @@ struct RootView: View {
             LargeFilesView(onClose: backToDashboard)
         case .history:
             HistoryView(onClose: backToDashboard)
+        case .network:
+            NetworkView(onClose: backToDashboard)
         case .skillsMcp:
             CapabilitiesView(onBack: { WindowRouter.shared.showChat() })
         case .settings:

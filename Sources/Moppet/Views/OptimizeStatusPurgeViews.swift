@@ -13,7 +13,7 @@ struct OptimizeView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            PageHeader(title: L("Optimize"), subtitle: L("Maintenance tasks — admin tasks prompt for your password"), onBack: onClose)
+            PageHeader(title: L("Optimize"), subtitle: L("Maintenance tasks — admin tasks need administrator rights"), onBack: onClose)
             Divider().overlay(Airi.neutral200.opacity(0.5))
             ScrollView {
                 VStack(spacing: Airi.space3) {
@@ -49,7 +49,7 @@ struct OptimizeView: View {
         } message: {
             Text(confirmTask.map { task in
                 task.requiresAdmin
-                    ? L("This maintenance task changes system state and will prompt for your administrator password.")
+                    ? L("This maintenance task changes system state and needs administrator rights.")
                     : L("This maintenance task changes system state.")
             } ?? "")
         }
@@ -63,7 +63,7 @@ struct OptimizeView: View {
         return HStack(spacing: 6) {
             Image(systemName: "wrench.and.screwdriver")
                 .font(Airi.caption2Font.weight(.medium))
-            Text(String(format: L("%1$lld tasks · %2$lld need an admin password"),
+            Text(String(format: L("%1$lld tasks · %2$lld need administrator rights"),
                         OptimizeEngine.catalog.count, adminCount))
                 .font(Airi.captionFont)
                 .monospacedDigit()
@@ -96,7 +96,7 @@ struct OptimizeView: View {
                         Image(systemName: "lock.fill")
                             .font(Airi.caption2Font.weight(.semibold))
                             .foregroundStyle(Airi.warning)
-                            .help(L("Asks for your administrator password"))
+                            .help(L("Needs administrator rights"))
                     }
                 }
                 Text(task.detail)

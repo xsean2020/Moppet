@@ -6,7 +6,7 @@ import SwiftUI
 /// reference instead of substituting SF Symbols.
 enum PrototypeIconName: String, CaseIterable {
     case grid, brush, trash, box, scissors, drive, file, wand, power
-    case chart, cpu, clock, settings, chat, search, chevron, arrow
+    case chart, cpu, clock, settings, chat, search, chevron, arrow, wifi
     case plus, minus, check, close, warning, info, shield, folder
     case download, copy, refresh, play, pause, moon, sun, menu, eye
     case send, stop, lock, bell, external, more, chevrondown
@@ -114,6 +114,9 @@ enum PrototypeIconArt {
         .chart: ["M4 19V5M4 19h17", "m7 15 3-4 3 2 5-7"],
         .cpu: ["M9 9h6v6H9zM9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"],
         .clock: ["M12 7v5l3 2"],
+        // Same linear wifi glyph the prototype uses: three arcs plus a dot.
+        .wifi: ["M2 8.8a15 15 0 0 1 20 0", "M5 12.9a10 10 0 0 1 14 0",
+                "M8.5 16.4a5 5 0 0 1 7 0", "M12 20h.01"],
         .settings: ["m12 2 1.2 2.4 2.7.5 2.1-1.7 1.8 1.8-1.7 2.1.5 2.7L21 11v2l-2.4 1.2-.5 2.7 1.7 2.1-1.8 1.8-2.1-1.7-2.7.5L12 22l-1.2-2.4-2.7-.5L6 20.8l-1.8-1.8 1.7-2.1-.5-2.7L3 13v-2l2.4-1.2.5-2.7-1.7-2.1L6 3.2l2.1 1.7 2.7-.5z"],
         .chat: ["M4 5h16v11H8l-4 4z", "M8 9h8M8 12h5"],
         .search: ["m16 16 5 5"],

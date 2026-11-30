@@ -153,8 +153,8 @@ private let zh: [String: String] = [
     "Scan %lld rules": "扫描 %lld 条规则",
     "Read-only scan — files are removed only after you confirm": "只读扫描——确认后才会删除文件",
     // optimize page layout round (grouped list + task summary)
-    "%1$lld tasks · %2$lld need an admin password": "共 %1$lld 个任务 · %2$lld 个需要管理员密码",
-    "Asks for your administrator password": "运行时会要求输入管理员密码",
+    "%1$lld tasks · %2$lld need administrator rights": "共 %1$lld 个任务 · %2$lld 个需要管理员权限",
+    "Needs administrator rights": "需要管理员权限",
     "Nothing selected — open Clean and pick what to scan.": "没有选中任何项目——请到「清理」页勾选要扫描的内容。",
     // audit-round additions (agent/Brain + status + slim)
     "Uninstall %1$lld apps (%2$@)": "卸载 %1$lld 个应用(%2$@)",
@@ -178,6 +178,70 @@ private let zh: [String: String] = [
     // sidebar bands — umbrella labels, deliberately different from row titles
     "Space Cleanup": "空间清理", "Maintenance": "系统维护", "Insights": "洞察",
     "Settings": "设置",
+    // Network diagnostics (sidebar Insights row + menu bar + NetworkView)
+    "Network Diagnostics": "网络诊断", "Network Diagnostics…": "网络诊断…",
+    "Run probe": "运行探测", "Self-test": "自检",
+    "Never measured on this Mac": "本机尚未测量过",
+    "Run a probe to see DNS, TCP, TLS and first-byte latency with a reference from your own history.":
+        "运行探测，查看 DNS、TCP、TLS 与首字节延迟，并对照你自己的历史记录。",
+    "Read-only — no network setting is changed.": "只读探测——不会修改任何网络设置。",
+    "Throughput": "吞吐量", "Downloads ~16 MB — off by default": "将下载约 16 MB——默认关闭",
+    "samples": "样本数", "Findings": "发现", "Results": "结果",
+    "No obvious bottleneck": "未发现明显瓶颈",
+    "Phase timeline": "阶段时间线", "current": "本次", "history": "历史",
+    "no history yet": "暂无历史", "Monitoring": "监控",
+    "Daily medians · last 7 days": "每日中位数 · 最近 7 天", "Weekly checkup": "每周自检",
+    "Install": "安装", "On": "开启", "Off": "关闭", "no samples yet": "暂无样本",
+    "Details": "详情", "Environment": "环境", "Interface": "接口", "Gateway": "网关",
+    "MTU": "MTU", "Proxy": "代理", "Wi-Fi": "Wi-Fi",
+    "Control (fixed IP)": "对照（固定 IP）", "Cold DNS": "冷 DNS",
+    "App path (proxy-aware)": "应用路径（含代理）", "Process traffic": "进程流量",
+    "Optimizations": "优化动作",
+    "Plan first — nothing changes until you confirm": "先看计划——确认前不会修改任何设置",
+    "Review plan": "查看计划", "Apply & measure": "应用并测量",
+    "DNS target": "DNS 目标", "verdict metric: %@": "判定指标：%@",
+    "Switch DNS servers": "切换 DNS 服务器", "Flush DNS cache": "刷新 DNS 缓存",
+    "Turn off stale PAC/proxy": "关闭失效的 PAC/代理", "Lower interface MTU": "降低接口 MTU",
+    "No-op (self test)": "空操作（自检）",
+    "history · n=%lld": "历史 · n=%lld",
+    "A measurement decides: if the change does not improve its verdict metric, the rollback above runs automatically.":
+        "由测量决定：如果改动没有改善判定指标，上面的回滚命令会自动执行。",
+    // one-click: findings → measured actions
+    "One-click optimize": "一键优化", "Batch optimization": "批量优化",
+    "Preparing…": "正在准备…", "No safe action matches these findings": "没有与检查结果匹配的安全动作",
+    "Combined edits cannot be attributed to one action. Each is kept only if its own verdict metric improves; the rest are rolled back.":
+        "多项改动无法精确归因到单个动作。只有判定指标改善的动作会被保留，其余自动回滚。",
+    "cold DNS %@ is slow": "冷 DNS %@ 偏慢",
+    "resolver stays slow after a cold lookup": "解析器持续偏慢",
+    "app path is much slower than the direct path": "应用路径明显慢于直连路径",
+    "TCP connects show SYN retransmissions": "TCP 连接出现 SYN 重传",
+    "TLS handshake is amplifying far beyond TCP": "TLS 握手耗时远超 TCP",
+    "first byte is slow without a specific cause": "首字节偏慢但没有明确原因",
+    "Wi-Fi signal %lld dBm — move closer to the access point": "Wi-Fi 信号 %lld dBm——请靠近路由器",
+    "Wi-Fi noise %lld dBm — interference needs a channel or placement change":
+        "Wi-Fi 噪声 %lld dBm——干扰需要调整信道或位置",
+    "%@ is using most of the uplink — stop it before changing settings":
+        "%@ 占用了大部分上行带宽——先停止它再改设置",
+    "plan only — nothing changed": "仅预览计划——未修改任何设置",
+    "no safe action to apply": "没有可安全执行的动作",
+    "baseline measurement failed — nothing was changed": "基线测量失败——未修改任何设置",
+    "no change survived verification": "没有改动通过验证",
+    "after measurement failed — all changes restored": "复测失败——所有改动已恢复",
+    "kept only actions whose verdict metric improved; the rest were restored":
+        "只保留判定指标改善的动作，其余已恢复",
+    "kept only actions whose verdict metric improved; reversible actions were restored":
+        "只保留判定指标改善的动作；可逆的改动已恢复",
+    "no improvement; this action has no inverse": "没有改善；该动作没有反向操作",
+    "kept %1$lld of %2$lld actions": "保留 %1$lld / %2$lld 个动作",
+    "Current": "当前", "Target": "目标",
+    "Apply command": "执行命令", "Rollback command": "回滚命令",
+    "measurement": "测量", "kept": "保留", "rolled back": "已回滚",
+    "unchanged": "无变化", "improved": "改善", "regressed": "变差",
+    "inconclusive": "无法判定", "Copy report": "复制报告", "Copied": "已复制",
+    "Open sample log": "打开样本日志",
+    "A/A self-test: nothing changes — every row should read unchanged":
+        "A/A 自检：不做任何改变——每一行都应显示无变化",
+    "Source: ~/.moppet/network/samples.jsonl": "来源：~/.moppet/network/samples.jsonl",
     // dashboard
     "Zome · desktop pet": "Zome · 桌宠",
     "Show / hide the pet": "显示 / 隐藏宠物",
@@ -298,7 +362,7 @@ private let zh: [String: String] = [
     // startup items
     "Startup": "启动项", "Enable": "启用", "Disable": "禁用",
     "user agent": "用户代理", "global agent": "全局代理", "daemon": "守护进程",
-    "Needs an administrator password to change": "修改需要管理员密码",
+    "Needs administrator rights to change": "修改需要管理员权限",
     "Yours — no password needed": "你的项目——无需密码",
     // slim (mo slim parity)
     "Slim": "瘦身",
@@ -421,7 +485,7 @@ private let zh: [String: String] = [
     "Scanning launch folders…": "正在扫描启动项…",
     "No third-party launch items found": "未发现第三方启动项",
     "How this works": "工作原理",
-    "Each row is a launchd plist from ~/Library/LaunchAgents, /Library/LaunchAgents or /Library/LaunchDaemons. Disabling sets its Disabled flag (persistent) and unloads it right away — reversible, nothing is deleted. Global items need an administrator password. Apple system items are hidden (disabling boot daemons can wedge macOS).": "每一行对应 ~/Library/LaunchAgents、/Library/LaunchAgents 或 /Library/LaunchDaemons 中的一个 launchd 配置。禁用会写入 Disabled 标志（持久生效）并立即卸载——完全可逆，不删除任何东西。全局项目需要管理员密码。Apple 系统项已隐藏（禁用系统守护进程可能搞挂 macOS）。",
+    "Each row is a launchd plist from ~/Library/LaunchAgents, /Library/LaunchAgents or /Library/LaunchDaemons. Disabling sets its Disabled flag (persistent) and unloads it right away — reversible, nothing is deleted. Global items need administrator rights. Apple system items are hidden (disabling boot daemons can wedge macOS).": "每一行对应 ~/Library/LaunchAgents、/Library/LaunchAgents 或 /Library/LaunchDaemons 中的一个 launchd 配置。禁用会写入 Disabled 标志（持久生效）并立即卸载——完全可逆，不删除任何东西。全局项目需要管理员权限。Apple 系统项已隐藏（禁用系统守护进程可能搞挂 macOS）。",
     // slim
     "Scanning applications…": "正在扫描应用…",
     "%1$lld selected · %2$@": "已选 %1$lld 个 · %2$@",
@@ -513,8 +577,8 @@ private let zh: [String: String] = [
     "Trashed %lld paths 🗑": "已把 %lld 个路径移入废纸篓 🗑",
     // optimize / purge
     "Run “%@”?": "运行“%@”？",
-    "This maintenance task changes system state and will prompt for your administrator password.":
-        "此维护任务会更改系统状态，并需要管理员密码。",
+    "This maintenance task changes system state and needs administrator rights.":
+        "此维护任务会更改系统状态，需要管理员权限。",
     "This maintenance task changes system state.": "此维护任务会更改系统状态。",
     "Purge %lld directories (%@)?": "清理 %1$lld 个目录（%2$@）？",
     "Build artifacts are regenerated on the next build — but deletion here is immediate and NOT routed through the Trash.":
@@ -833,7 +897,7 @@ private let zh: [String: String] = [
     "Hide Pet": "隐藏桌宠",
     "Homebrew": "Homebrew",
     "How many tasks can run at once. Extra tasks queue until a slot opens up.": "最多同时运行多少个任务；超出的任务会排队等待空闲。",
-    "Maintenance tasks — admin tasks prompt for your password": "维护任务——管理员任务会要求输入密码",
+    "Maintenance tasks — admin tasks need administrator rights": "维护任务——管理员任务需要管理员权限",
     "Max parallel tasks": "最大并行任务数",
     "Moving to the Trash…": "正在移入废纸篓…",
     "Not installed": "未安装",
@@ -883,4 +947,38 @@ private let zh: [String: String] = [
     "Finder": "访达",
     "Spotlight": "聚焦",
     "Diagnostics": "诊断",
+    // MARK: one-time administrator helper (Settings → Data & Safety)
+    "Administrator Authorization": "管理员授权",
+    "Authorized": "已授权",
+    "Not authorized": "未授权",
+    "Needs repair": "需要修复",
+    "Authorize Once…": "一次性授权…",
+    "Reinstall…": "重新安装…",
+    "Re-check": "重新检查",
+    "Revoke": "撤销授权",
+    "Install a one-time, limited helper so Flush DNS, purge, Spotlight reindex, network fixes, startup items and system-leftover removal stop asking for your administrator password.":
+        "安装一个一次性的受限助手，让刷新 DNS、清理磁盘缓存、重建聚焦索引、网络修复、启动项和系统残留删除不再反复询问管理员密码。",
+    "The helper accepts only Moppet's fixed maintenance commands — it is not a general root shell. You can revoke it at any time.":
+        "助手只接受 Moppet 固定的维护命令，不是通用 root shell；你可以随时撤销。",
+    "It installs /Library/PrivilegedHelperTools/moppet-admin and one user-specific rule in /etc/sudoers.d/moppet-admin.":
+        "会安装 /Library/PrivilegedHelperTools/moppet-admin，并写入仅限当前用户的 /etc/sudoers.d/moppet-admin 规则。",
+    "Covers: Flush DNS · Purge · Spotlight · Network fixes · Global startup items · System leftovers":
+        "覆盖：刷新 DNS · 清理磁盘缓存 · 聚焦索引 · 网络修复 · 全局启动项 · 系统残留",
+    "The first authorization shows the macOS administrator password dialog once.":
+        "首次授权只会弹出一次 macOS 管理员密码框。",
+    "The helper files exist but the sudo rule is not working. Reinstall to repair it, or revoke to clean up.":
+        "助手文件还在，但 sudo 规则未生效。可重新安装修复，或撤销以清理。",
+    "Helper installed. Admin tasks will run without a prompt.":
+        "助手已安装，管理员操作不再询问密码。",
+    "The helper was written but the sudo rule did not verify. Try Reinstall, or check /etc/sudoers.d/moppet-admin.":
+        "助手已写入，但 sudo 规则校验未通过。请尝试重新安装，或检查 /etc/sudoers.d/moppet-admin。",
+    "Helper removed. Admin tasks will ask for your password again.":
+        "助手已移除，管理员操作会重新询问密码。",
+    "Administrator authorization was not granted — the task will ask for your password.":
+        "未获得管理员授权——该操作会改为询问你的密码。",
+    "The helper is not installed or was modified. Use Authorize Once in Data & Safety.":
+        "助手未安装或被修改。请在「数据与安全」中使用「一次性授权」。",
+    "Authorization cancelled.": "已取消授权。",
+    "Could not install the helper: %@": "无法安装助手：%@",
+    "Could not remove the helper: %@": "无法移除助手：%@",
 ]

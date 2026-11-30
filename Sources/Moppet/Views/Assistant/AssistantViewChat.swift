@@ -876,15 +876,24 @@ extension AssistantView {
     var currentWorkConfiguration: AssistantWorkConfiguration {
         if preview != nil {
             guard let conversationID = wsStore.activeConversation?.id else {
-                return AssistantWorkConfiguration()
+                return workConfiguration
             }
             return previewWorkConfigurations[conversationID] ?? AssistantWorkConfiguration()
         }
+        // Conversation-scoped settings win. A project's last-used configuration
+        // is the fallback for conversations that have no stored presentation
+        // yet (new conversations, upgrades, restarts). Finally, use the
+        // in-memory selection: Work settings can be edited before a project or
+        // conversation exists, and returning a fresh default here discarded
+        // that edit — the picker then snapped back on the next render.
         if let conversation = wsStore.activeConversation,
            let saved = AssistantWorkPresentationStore.load(conversationID: conversation.id) {
             return saved
         }
-        return AssistantWorkConfiguration()
+        if let saved = wsStore.activeProject?.modelConfiguration {
+            return saved
+        }
+        return workConfiguration
     }
 
     func restoreWorkConfiguration(for conversationID: String?) {
@@ -894,9 +903,16 @@ extension AssistantView {
             captureNavigation()
             return
         }
-        workConfiguration = conversationID.flatMap {
-            AssistantWorkPresentationStore.load(conversationID: $0)
-        } ?? AssistantWorkConfiguration()
+        if let conversationID,
+           let saved = AssistantWorkPresentationStore.load(conversationID: conversationID) {
+            workConfiguration = saved
+        } else if let saved = wsStore.activeProject?.modelConfiguration {
+            // No per-conversation record yet: inherit the project's last-used
+            // configuration instead of silently resetting to the default.
+            workConfiguration = saved
+        } else {
+            workConfiguration = AssistantWorkConfiguration()
+        }
         captureNavigation()
     }
 
@@ -909,11 +925,16 @@ extension AssistantView {
             captureNavigation()
             return
         }
-        guard let conversation = wsStore.activeConversation else {
-            captureNavigation()
-            return
+        // Persist even when there is no active conversation (Work landing page
+        // or a project without a selected conversation). Previously the guard
+        // returned early, so the picker's change was thrown away and the next
+        // render restored the old provider/model.
+        if let conversation = wsStore.activeConversation {
+            AssistantWorkPresentationStore.save(configuration, conversationID: conversation.id)
         }
-        AssistantWorkPresentationStore.save(configuration, conversationID: conversation.id)
+        if let project = wsStore.activeProject {
+            try? wsStore.updateWorkConfiguration(configuration, for: project.id)
+        }
         captureNavigation()
     }
 

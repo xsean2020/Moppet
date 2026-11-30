@@ -192,21 +192,35 @@ struct LargeFilesView: View {
         SettingsCard(padding: Airi.space3) {
             VStack(alignment: .leading, spacing: Airi.space2) {
                 HStack(spacing: Airi.space3) {
-                    Picker(L("Min size"), selection: $minSize) {
-                        ForEach(MinSize.allCases) { size in
-                            Text(size.rawValue).tag(size)
+                    // A Picker's inline label shares the control's width
+                    // budget, so the Chinese caption "最小大小" was squeezed
+                    // into a one-character-wide vertical column beside the
+                    // segmented control. The captions are separate,
+                    // fixedSize views now; the pickers only carry their own
+                    // width and keep their label for accessibility.
+                    HStack(spacing: Airi.space2) {
+                        filterCaption(L("Min size"))
+                        Picker(L("Min size"), selection: $minSize) {
+                            ForEach(MinSize.allCases) { size in
+                                Text(size.rawValue).tag(size)
+                            }
                         }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .frame(maxWidth: 280)
                     }
-                    .pickerStyle(.segmented)
-                    .frame(maxWidth: 300)
-                    Picker(L("Scope"), selection: $scope) {
-                        ForEach(LargeFilesEngine.Scope.allCases, id: \.self) { scope in
-                            Text(scopeTitle(scope)).tag(scope)
+                    HStack(spacing: Airi.space2) {
+                        filterCaption(L("Scope"))
+                        Picker(L("Scope"), selection: $scope) {
+                            ForEach(LargeFilesEngine.Scope.allCases, id: \.self) { scope in
+                                Text(scopeTitle(scope)).tag(scope)
+                            }
                         }
+                        .pickerStyle(.menu)
+                        .labelsHidden()
+                        .frame(maxWidth: 200)
                     }
-                    .pickerStyle(.menu)
-                    .frame(maxWidth: 220)
-                    Spacer()
+                    Spacer(minLength: Airi.space2)
                     AiriButton(title: L("Scan"), icon: "magnifyingglass",
                                disabled: scope == .custom && customRoots.isEmpty,
                                busy: scanning) {
@@ -260,6 +274,16 @@ struct LargeFilesView: View {
                 }
             }
         }
+    }
+
+    /// Compact caption beside a filter control. `fixedSize` is the point:
+    /// the caption keeps its intrinsic width instead of collapsing into a
+    /// one-character-per-line column when the row runs out of space.
+    private func filterCaption(_ title: String) -> some View {
+        Text(title)
+            .font(Airi.captionFont)
+            .foregroundStyle(Airi.neutral500)
+            .fixedSize()
     }
 
     // MARK: - Custom scope

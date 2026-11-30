@@ -877,7 +877,7 @@ enum ToolRegistry {
         // ---- Network diagnostics & fixes (docs/NETWORK-DIAGNOSTICS-DESIGN.md) ----
         list.append(Tool(
             name: "network_diagnose",
-            description: "Layered network diagnosis: interface/path (L0), gateway & MTU (L1), cold DNS resolution (L2), per-phase TCP/TLS/TTFB handshake timings with amplification ratio (L3/L4) and rule-based findings. Optional: Wi-Fi quality (RSSI/noise/channel), per-process traffic over a sampling window, and the app path (URLSession, proxy-aware) vs the direct path. Read-only, records nothing. Sequential per host — 1–4 hosts at 3–15 samples runs ~5–30s; throughput is opt-in and moves real data.",
+            description: "Layered network diagnosis: interface/path (L0), gateway & MTU (L1), cold DNS resolution (L2), per-phase TCP/TLS/TTFB handshake timings with amplification ratio (L3/L4) and rule-based findings. Optional: Wi-Fi quality (RSSI/noise/channel), per-process traffic over a sampling window, and the app path (URLSession, proxy-aware) vs the direct path. Read-only, records nothing. Hosts run in two bounded parallel lanes (serial within each host) — 1–4 hosts at 3–15 samples runs ~3–15s; throughput is opt-in and moves real data.",
             params: [
                 Param("hosts", "array", "1–4 hostnames to probe (default speed.cloudflare.com, www.apple.com, www.baidu.com)"),
                 Param("samples", "number", "Samples per phase, 3–15 (default 5)"),
@@ -891,7 +891,7 @@ enum ToolRegistry {
                 .map { $0.trimmingCharacters(in: .whitespaces) }
                 .filter { !$0.isEmpty }
             guard requested.count <= 4 else {
-                throw ToolError(message: "hosts takes at most 4 — probes are sequential and every host costs samples × ~2s")
+                throw ToolError(message: "hosts takes at most 4 — every host still costs samples × ~2s in its own lane")
             }
             let samples = min(max(Int((num(args, "samples") ?? 5).rounded()), 3), 15)
             let report = await NetworkProbeCLI.collect(

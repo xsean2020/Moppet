@@ -81,7 +81,38 @@ enum OptimizeEngine {
     /// ("main actor-isolated default value in a nonisolated context" — a
     /// warning in Swift 5 and a hard ERROR in Swift 6 language mode).
     /// NSAppleScript itself still runs on the main thread via MainActor.run.
+    ///
+    /// Free first, prompt only as a fallback: once the user grants the
+    /// one-time helper in Settings → Data & Safety, known admin commands run
+    /// through `AdminAuthorization` with `sudo -n` and never show a password
+    /// dialog. If the helper is absent, broken, or the command is not in the
+    /// closed operation vocabulary, this falls back to the original AppleScript
+    /// prompt — so every existing call site keeps its exact behavior and a new
+    /// command can never silently widen the privileged helper.
     static func shellWithAdmin(_ command: String) async throws -> String {
+        if AdminAuthorization.isHelperInstalled,
+           let operation = AdminAuthorization.Operation.parse(command: command) {
+            do {
+                return try await AdminAuthorization.run(operation)
+            } catch let failure as AdminAuthorization.Failure {
+                switch failure {
+                case .notAuthorized, .helperUnavailable:
+                    // Grant revoked / rule broken: ask once through the old
+                    // path instead of turning a missing grant into a task
+                    // failure.
+                    break
+                case .failed, .cancelled, .installFailed, .uninstallFailed:
+                    throw failure
+                }
+            }
+        }
+        return try await appleScriptAdmin(command)
+    }
+
+    /// The original per-operation AppleScript elevation. Kept as the
+    /// compatibility path for first-run/uninstalled users and for commands the
+    /// limited helper deliberately does not cover.
+    private static func appleScriptAdmin(_ command: String) async throws -> String {
         try await MainActor.run {
             let escaped = command.replacingOccurrences(of: "\\", with: "\\\\")
                 .replacingOccurrences(of: "\"", with: "\\\"")

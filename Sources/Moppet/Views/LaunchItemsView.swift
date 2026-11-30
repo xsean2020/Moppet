@@ -129,7 +129,7 @@ struct LaunchItemsView: View {
             Text(L("How this works"))
                 .font(Airi.cardTitleFont)
                 .foregroundStyle(Airi.neutral950)
-            Text(L("Each row is a launchd plist from ~/Library/LaunchAgents, /Library/LaunchAgents or /Library/LaunchDaemons. Disabling sets its Disabled flag (persistent) and unloads it right away — reversible, nothing is deleted. Global items need an administrator password. Apple system items are hidden (disabling boot daemons can wedge macOS)."))
+            Text(L("Each row is a launchd plist from ~/Library/LaunchAgents, /Library/LaunchAgents or /Library/LaunchDaemons. Disabling sets its Disabled flag (persistent) and unloads it right away — reversible, nothing is deleted. Global items need administrator rights. Apple system items are hidden (disabling boot daemons can wedge macOS)."))
                 .font(Airi.captionFont)
                 .foregroundStyle(Airi.neutral700)
                 .fixedSize(horizontal: false, vertical: true)
@@ -333,7 +333,7 @@ private struct LaunchItemRow: View {
                         Image(systemName: "lock.fill")
                             .font(Airi.caption2Font.weight(.semibold))
                             .foregroundStyle(Airi.warning)
-                            .help(L("Needs an administrator password to change"))
+                            .help(L("Needs administrator rights to change"))
                     }
                 }
                 Text("\(item.label) · \(item.path.replacingOccurrences(of: NSHomeDirectory(), with: "~"))")
@@ -400,7 +400,7 @@ private struct LaunchItemRow: View {
         if item.runAtLoad { parts.append("RunAtLoad") }
         if item.keepAlive { parts.append("KeepAlive") }
         if item.loaded { parts.append(L("loaded")) }
-        if item.scope.needsAdmin { parts.append(L("Needs an administrator password to change")) }
+        if item.scope.needsAdmin { parts.append(L("Needs administrator rights to change")) }
         return parts.joined(separator: " · ")
     }
 }
