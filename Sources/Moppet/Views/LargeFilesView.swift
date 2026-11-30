@@ -128,7 +128,7 @@ struct LargeFilesView: View {
         .overlay {
             if let batch { BatchProgressOverlay(progress: batch) }
         }
-        .animation(Airi.controlAnimation, value: batch == nil)
+        .airiAnimation(Airi.controlAnimation, value: batch == nil)
         // Picking "自定义目录" for the first time jumps straight into the
         // folder chooser — otherwise the scope menu would select an empty
         // list and the Scan button would just be disabled with no next step.
@@ -249,7 +249,7 @@ struct LargeFilesView: View {
                         .font(Airi.caption2Font)
                         .foregroundStyle(Airi.neutral500)
                         .monospacedDigit()
-                        .animation(.spring(response: 0.4, dampingFraction: 0.9), value: scanProgress?.done ?? 0)
+                        .airiAnimation(.spring(response: 0.4, dampingFraction: 0.9), value: scanProgress?.done ?? 0)
                     }
                     Text(String(format: L("%1$@ selected of %2$@ total"),
                                 selectedFiles.reduce(0) { $0 + $1.bytes }.bytesFormatted,
@@ -292,7 +292,7 @@ struct LargeFilesView: View {
         let exists = Self.isDirectory(path)
         return HStack(spacing: Airi.space2) {
             Image(systemName: exists ? "folder.fill" : "folder.badge.questionmark")
-                .font(.system(size: 11))
+                .font(Airi.footnoteFont)
                 .foregroundStyle(exists ? Airi.primary : Airi.warning)
             Text(pathDisplay(path))
                 .font(Airi.captionFont)
@@ -310,9 +310,12 @@ struct LargeFilesView: View {
                 removeCustomRoot(path)
             } label: {
                 Image(systemName: "xmark.circle.fill")
-                    .font(.system(size: 12))
+                    .font(Airi.captionFont)
                     .foregroundStyle(Airi.neutral400)
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
             }
+            .accessibilityLabel(Text(L("Remove")))
             .buttonStyle(.plain)
             .help(L("Remove folder"))
         }
@@ -456,13 +459,13 @@ struct LargeFilesView: View {
                         .labelsHidden()
                 } else {
                     Image(systemName: "lock.fill")
-                        .font(.system(size: 11))
+                        .font(Airi.footnoteFont)
                         .foregroundStyle(Airi.neutral400)
                         .help(Self.lockReason(file.url))
                 }
                 VStack(alignment: .leading, spacing: 1) {
                     Text(file.url.lastPathComponent)
-                        .font(.system(size: 13, weight: .medium))
+                        .font(Airi.bodyFont.weight(.medium))
                         .foregroundStyle(Airi.neutral900)
                         .lineLimit(1)
                         .truncationMode(.middle)

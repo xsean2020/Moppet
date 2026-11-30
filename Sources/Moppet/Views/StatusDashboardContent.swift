@@ -101,7 +101,7 @@ struct StatusDashboardContent: View {
         } icon: {
             Image(systemName: hasSample ? "waveform.path" : "clock")
         }
-        .font(.system(size: 12))
+        .font(Airi.captionFont)
         .foregroundStyle(Airi.neutral500)
         .fixedSize(horizontal: false, vertical: true)
     }
@@ -126,7 +126,7 @@ struct StatusDashboardContent: View {
         }
         .buttonStyle(.bordered)
         .controlSize(.small)
-        .font(.system(size: 12))
+        .font(Airi.captionFont)
     }
 
     private func available(_ metric: StatusQuadrant) -> Bool {
@@ -218,18 +218,18 @@ struct StatusDashboardContent: View {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 4) {
                     Label(metric.title, systemImage: metric.icon)
-                        .font(.system(size: 12, weight: .medium))
+                        .font(Airi.captionFont.weight(.medium))
                         .foregroundStyle(metricLabelColor(metric))
                     Text(value(metric))
                         .font(.system(size: 27, weight: .semibold))
                         .monospacedDigit()
                         .contentTransition(.numericText())
-                        .animation(Airi.controlAnimation, value: value(metric))
+                        .airiAnimation(Airi.controlAnimation, value: value(metric))
                         .foregroundStyle(Airi.neutral950)
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)
                     Text(hint(metric))
-                        .font(.system(size: 12))
+                        .font(Airi.captionFont)
                         .foregroundStyle(Airi.neutral500)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -241,12 +241,12 @@ struct StatusDashboardContent: View {
                     Text(metric == .disk
                          ? StatusDashboardCopy.text("Read / write", "读 / 写") + " · 0–\(StatusDashboardFormat.rate(ceiling))/s"
                          : StatusDashboardCopy.text("0–100% · up to 2 min", "0–100% · 最多 2 分钟"))
-                        .font(.system(size: 10))
+                        .font(Airi.caption2Font)
                         .foregroundStyle(Airi.neutral500)
                         .fixedSize(horizontal: false, vertical: true)
                     if series.isEmpty {
                         Text(StatusDashboardCopy.text("No trend samples", "暂无趋势样本"))
-                            .font(.system(size: 10))
+                            .font(Airi.caption2Font)
                             .foregroundStyle(Airi.neutral500)
                     }
                 }
@@ -293,7 +293,7 @@ struct StatusDashboardContent: View {
                     ProgressView(value: activity).frame(maxWidth: 140)
                     Text(StatusDashboardFormat.percent(activity))
                 }
-                .font(.system(size: 10))
+                .font(Airi.caption2Font)
                 .foregroundStyle(Airi.neutral500)
             }
         }
@@ -323,7 +323,7 @@ struct StatusDashboardContent: View {
                     .accessibilityHidden(true)
             }
         }
-        .font(.system(size: 12, weight: .medium))
+        .font(Airi.captionFont.weight(.medium))
         .foregroundStyle(Airi.neutral950)
         .fixedSize(horizontal: true, vertical: false)
     }
@@ -339,7 +339,7 @@ struct StatusDashboardContent: View {
                         : StatusDashboardCopy.text("No network samples", "暂无网络样本"))
                  + " · " + StatusDashboardCopy.text("up to 60 s", "最多 60 秒")
                  + " · 0–\(StatusDashboardFormat.rate(ceiling))/s")
-                .font(.system(size: 10))
+                .font(Airi.caption2Font)
                 .foregroundStyle(Airi.neutral500)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -366,12 +366,12 @@ struct StatusDashboardContent: View {
                 detailRows(metric).padding(.vertical, 7)
             } else if metric == .battery && snapshot.availability.battery && !snapshot.battery.present {
                 Text(L("This Mac has no battery"))
-                    .font(.system(size: 12))
+                    .font(Airi.captionFont)
                     .foregroundStyle(Airi.neutral500)
                     .padding(12)
             } else {
                 Text(hint(metric) + " · " + StatusDashboardCopy.text("Unavailable does not mean 0%.", "不可用不表示使用率为 0%。"))
-                    .font(.system(size: 12))
+                    .font(Airi.captionFont)
                     .foregroundStyle(Airi.neutral500)
                     .padding(12)
             }
@@ -429,12 +429,12 @@ struct StatusDashboardContent: View {
             Text(value).foregroundStyle(Airi.neutral950)
                 .monospacedDigit().multilineTextAlignment(.trailing).textSelection(.enabled)
         }
-        .font(.system(size: 12))
+        .font(Airi.captionFont)
         .padding(.horizontal, 12).padding(.vertical, 4)
     }
 
     private func detailNote(_ text: String) -> some View {
-        Text(text).font(.system(size: 11)).foregroundStyle(Airi.neutral500)
+        Text(text).font(Airi.footnoteFont).foregroundStyle(Airi.neutral500)
             .fixedSize(horizontal: false, vertical: true)
             .padding(.horizontal, 12).padding(.vertical, 6)
     }
@@ -450,7 +450,7 @@ struct StatusDashboardContent: View {
                 Label(L("Top processes"), systemImage: "list.bullet.rectangle")
                     .font(.system(size: 14, weight: .semibold))
                 Spacer(minLength: 0)
-                Text("\(engine.processes.count)").font(.system(size: 12)).monospacedDigit()
+                Text("\(engine.processes.count)").font(Airi.captionFont).monospacedDigit()
             }
             .padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 4)
             detailNote(isProbe ? StatusDashboardCopy.text("Probe rows · process actions disabled", "探针进程行 · 已禁用进程操作")
@@ -469,7 +469,7 @@ struct StatusDashboardContent: View {
                             Text(L("Memory")).frame(width: 66, alignment: .trailing)
                             Color.clear.frame(width: 54, height: 1)
                         }
-                        .font(.system(size: 11)).foregroundStyle(Airi.neutral500)
+                        .font(Airi.footnoteFont).foregroundStyle(Airi.neutral500)
                         .padding(.horizontal, 12).padding(.vertical, 6)
                         .background(Airi.neutral100.opacity(0.5))
                         ForEach(Array(engine.processes.enumerated()), id: \.element.pid) { index, entry in
@@ -524,7 +524,7 @@ struct StatusDashboardContent: View {
             .buttonStyle(.borderless)
             .frame(width: 54)
         }
-        .font(.system(size: 12)).monospacedDigit()
+        .font(Airi.captionFont).monospacedDigit()
         .padding(.horizontal, 12).padding(.vertical, 5)
     }
 
@@ -555,7 +555,7 @@ struct StatusDashboardContent: View {
                 Button(L("Close")) { showingExplanation = false }.keyboardShortcut(.cancelAction)
             }
         }
-        .font(.system(size: 12)).foregroundStyle(Airi.neutral950)
+        .font(Airi.captionFont).foregroundStyle(Airi.neutral950)
         .padding(20).frame(width: 480)
     }
 }

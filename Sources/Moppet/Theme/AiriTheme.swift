@@ -68,6 +68,10 @@ enum Airi {
     /// Opaque action fills paired with white button labels. Kept separate from
     /// the semantic accent and danger colors used for indicators and charts.
     static let actionBlue = dynamicColor(light: "#2469CA", dark: "#2D6BC5")
+    /// Secondary button fill. `neutral200` sat on top of the dark card with
+    /// almost no edge, so secondary buttons read as floating labels; this
+    /// step keeps a visible boundary in both appearances.
+    static let secondaryControlFill = dynamicColor(light: "#E7E8EA", dark: "#3C424B")
     static let actionRed = dynamicColor(light: "#C62828", dark: "#C83A3A")
 
     // MARK: - Accent (single dynamic hue, default 220.44 → Tailwind blue approximation)
@@ -173,11 +177,18 @@ enum Airi {
 
     // MARK: - Motion
     /// Spring everywhere: controls feel physical instead of linear-fading.
-    static let controlAnimation = Animation.spring(response: 0.3, dampingFraction: 0.85)
+    /// Interaction feedback stays under 200ms so presses never feel laggy.
+    static let controlAnimation = Animation.spring(response: 0.2, dampingFraction: 0.88)
     /// Slightly snappier spring for hover/press states.
-    static let hoverAnimation = Animation.spring(response: 0.22, dampingFraction: 0.8)
+    static let hoverAnimation = Animation.spring(response: 0.16, dampingFraction: 0.85)
     static let cardAnimation = Animation.easeInOut(duration: 0.4)
     static let entranceCurve = Animation.timingCurve(0.16, 1, 0.3, 1, duration: 0.25)
+
+    /// One gate for Reduce Motion: every shared animation asks this instead of
+    /// re-implementing the check (and forgetting it).
+    static func motion(_ animation: Animation, reduceMotion: Bool) -> Animation? {
+        reduceMotion ? nil : animation
+    }
 
     // MARK: - Typography
     //

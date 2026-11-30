@@ -18,13 +18,22 @@ struct ChipPicker: View {
     let onSelect: (String) -> Void
 
     @State private var open = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hovering = false
+    @Environment(\.isEnabled) private var isEnabled
 
     var body: some View {
         Button {
             open = true
         } label: {
             label()
+                .background(hovering && isEnabled
+                                ? PrototypeShell.ink.opacity(0.05) : .clear,
+                            in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .contentShape(Rectangle())
+                .onHover { inside in
+                    guard isEnabled else { return }
+                    hovering = inside
+                }
         }
         .buttonStyle(.plain)
         .fixedSize(horizontal: fixed, vertical: false)
@@ -42,7 +51,7 @@ struct ChipPicker: View {
                         } label: {
                             HStack(spacing: 6) {
                                 Image(systemName: item.selected ? "checkmark" : "circle")
-                                    .font(.system(size: 9, weight: .semibold))
+                                    .font(Airi.caption2Font.weight(.semibold))
                                     .foregroundStyle(item.selected ? Airi.primary : .clear)
                                     .frame(width: 12)
                                 Text(item.title)

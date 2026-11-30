@@ -62,7 +62,7 @@ struct OptimizeView: View {
         let adminCount = OptimizeEngine.catalog.filter(\.requiresAdmin).count
         return HStack(spacing: 6) {
             Image(systemName: "wrench.and.screwdriver")
-                .font(.system(size: 10, weight: .medium))
+                .font(Airi.caption2Font.weight(.medium))
             Text(String(format: L("%1$lld tasks · %2$lld need an admin password"),
                         OptimizeEngine.catalog.count, adminCount))
                 .font(Airi.captionFont)
@@ -79,7 +79,7 @@ struct OptimizeView: View {
         let tint = task.requiresAdmin ? Airi.warning : Airi.primary
         return HStack(spacing: 10) {
             Image(systemName: task.requiresAdmin ? "lock.shield" : "wand.and.rays")
-                .font(.system(size: 13, weight: .medium))
+                .font(Airi.bodyFont.weight(.medium))
                 .foregroundStyle(tint)
                 .frame(width: 28, height: 28)
                 .background(
@@ -94,7 +94,7 @@ struct OptimizeView: View {
                         .lineLimit(1)
                     if task.requiresAdmin {
                         Image(systemName: "lock.fill")
-                            .font(.system(size: 8, weight: .semibold))
+                            .font(Airi.caption2Font.weight(.semibold))
                             .foregroundStyle(Airi.warning)
                             .help(L("Asks for your administrator password"))
                     }
@@ -412,7 +412,7 @@ struct StatusView: View {
         // The ring's top gap sits at the frame edge — without this the arcs
         // start right under the header divider.
         .padding(.top, Airi.space2)
-        .animation(Airi.controlAnimation, value: boardScale)
+        .airiAnimation(Airi.controlAnimation, value: boardScale)
     }
 
     /// Quadrants are separated by gaps at the four cardinal points, so the
@@ -475,6 +475,10 @@ struct StatusView: View {
                 }
                 .accessibilityLabel(Text(quadrant.title))
                 .accessibilityAddTraits(.isButton)
+                .accessibilityHint(Text(L("Toggle details")))
+                .accessibilityAction {
+                    selectedQuadrant = selectedQuadrant == quadrant ? nil : quadrant
+                }
         }
     }
 
@@ -535,7 +539,7 @@ struct StatusView: View {
             // inset keeps the full "磁盘 I/O" inside the ring: at this depth
             // (y ≈ 293–301) the r 208 clip's inner edge is at x ≈ 28.
             Text(L("Disk I/O"))
-                .font(.system(size: 8, weight: .medium))
+                .font(Airi.caption2Font.weight(.medium))
                 .foregroundStyle(Airi.neutral500)
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
@@ -573,8 +577,8 @@ struct StatusView: View {
             .scaleEffect(y: -1)
             if batteryHistory.count < 2 {
                 Text(L("Waiting for samples…"))
-                    .font(.system(size: 8))
-                    .foregroundStyle(Airi.neutral400)
+                    .font(Airi.caption2Font)
+                    .foregroundStyle(Airi.neutral500)
                     .lineLimit(1)
                     .minimumScaleFactor(0.6)
                     .frame(width: 100)
@@ -763,7 +767,7 @@ struct StatusView: View {
                 // board — the washed-out 0.14 wash read as a disabled icon
                 // next to its saturated counterpart.
                 Image(systemName: icon)
-                    .font(.system(size: 9, weight: .semibold))
+                    .font(Airi.caption2Font.weight(.semibold))
                     .foregroundStyle(Airi.onTintGlyph)
                     .frame(width: 18, height: 18)
                     .background(RoundedRectangle(cornerRadius: 5, style: .continuous)
@@ -782,15 +786,15 @@ struct StatusView: View {
                 // Numbers roll instead of snapping on each 1 s tick
                 // (requirement 8.1: 数值变化平滑过渡).
                 .contentTransition(.numericText())
-                .animation(Airi.controlAnimation, value: value)
+                .airiAnimation(Airi.controlAnimation, value: value)
             Text(sub)
-                .font(.system(size: 11))
+                .font(Airi.footnoteFont)
                 .foregroundStyle(Airi.neutral500)
                 .monospacedDigit()
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
                 .contentTransition(.numericText())
-                .animation(Airi.controlAnimation, value: sub)
+                .airiAnimation(Airi.controlAnimation, value: sub)
         }
         .frame(width: 112, alignment: .leading)
     }
@@ -806,7 +810,7 @@ struct StatusView: View {
                  value: disk.usedFraction.percentFormatted,
                  sub: "\(disk.usedBytes.bytesFormatted) / \(disk.totalBytes.bytesFormatted)")
         .position(x: 152, y: 339)
-        .animation(Airi.controlAnimation, value: disk.usedFraction)
+        .airiAnimation(Airi.controlAnimation, value: disk.usedFraction)
     }
 
     /// Network IS the centre dial (round 3: disk went back to the bottom-left
@@ -852,10 +856,7 @@ struct StatusView: View {
                 .stroke(Airi.chartGreen.opacity(0.82 + 0.18 * activityHint),
                         lineWidth: 6)
                 .frame(width: 112, height: 112)
-                .shadow(color: Airi.chartGreen
-                    .opacity((0.25 + 0.30 * activityHint) * glow),
-                        radius: 4 + 3 * activityHint)
-                .animation(Airi.controlAnimation, value: activityHint)
+                .airiAnimation(Airi.controlAnimation, value: activityHint)
             if let activity = StatusEngine.referenceBandwidthActivity(engine.sample) {
                 Circle()
                     .trim(from: 0, to: max(0.004, activity))
@@ -863,7 +864,7 @@ struct StatusView: View {
                             style: StrokeStyle(lineWidth: 6, lineCap: .round))
                     .frame(width: 112, height: 112)
                     .rotationEffect(.degrees(-90))
-                    .animation(Airi.controlAnimation, value: activity)
+                    .airiAnimation(Airi.controlAnimation, value: activity)
             }
             VStack(spacing: 2) {
                 HStack(spacing: 3) {
@@ -881,7 +882,7 @@ struct StatusView: View {
                     // Gray, matching the rate it annotates — the amber arrow
                     // read as a warning rather than as part of the label.
                     Image(systemName: "arrow.up")
-                        .font(.system(size: 9, weight: .bold))
+                        .font(Airi.caption2Font.weight(.bold))
                     Text("\(rateText(net.rateOut))/s")
                         .font(.system(size: 11, weight: .medium, design: .rounded))
                         .monospacedDigit()
@@ -951,7 +952,7 @@ struct StatusView: View {
             GroupedCard {
                 HStack(spacing: 10) {
                     Image(systemName: selected.icon)
-                        .font(.system(size: 13, weight: .medium))
+                        .font(Airi.bodyFont.weight(.medium))
                         .foregroundStyle(selected.tint)
                         .frame(width: 28, height: 28)
                         .background(RoundedRectangle(cornerRadius: 7, style: .continuous)
@@ -962,19 +963,20 @@ struct StatusView: View {
                             .foregroundStyle(Airi.neutral950)
                         Text(L("Click the quadrant again to collapse"))
                             .font(Airi.caption2Font)
-                            .foregroundStyle(Airi.neutral400)
+                            .foregroundStyle(Airi.neutral500)
                     }
                     Spacer(minLength: Airi.space2)
                     Button {
                         selectedQuadrant = nil
                     } label: {
                         Image(systemName: "xmark")
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(Airi.caption2Font.weight(.semibold))
                             .foregroundStyle(Airi.neutral500)
-                            .frame(width: 22, height: 22)
+                            .frame(width: 24, height: 24)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(Text(L("Collapse")))
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 11)
@@ -1066,7 +1068,7 @@ struct StatusView: View {
                 // shows an explicit hint instead of "unfinished".
                 Text(L("Process data unavailable"))
                     .font(Airi.captionFont)
-                    .foregroundStyle(Airi.neutral400)
+                    .foregroundStyle(Airi.neutral500)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 12)
@@ -1089,7 +1091,7 @@ struct StatusView: View {
     private var processHeader: some View {
         HStack(spacing: 10) {
             Image(systemName: "list.bullet.rectangle")
-                .font(.system(size: 13, weight: .medium))
+                .font(Airi.bodyFont.weight(.medium))
                 .foregroundStyle(Airi.neutral500)
                 .frame(width: 28, height: 28)
                 .background(RoundedRectangle(cornerRadius: 7, style: .continuous)
@@ -1130,7 +1132,7 @@ struct StatusView: View {
             Color.clear.frame(width: 18, height: 1)
         }
         .font(Airi.caption2Font)
-        .foregroundStyle(Airi.neutral400)
+        .foregroundStyle(Airi.neutral500)
         .padding(.horizontal, 14)
         .padding(.top, 8)
         .padding(.bottom, 2)
@@ -1182,7 +1184,7 @@ private struct ProcessRow: View {
         HStack(spacing: Airi.space2) {
             Text(String(entry.pid))
                 .font(Airi.monoCaption2Font)
-                .foregroundStyle(Airi.neutral400)
+                .foregroundStyle(Airi.neutral500)
                 .frame(width: 44, alignment: .leading)
             Text(entry.command)
                 .font(Airi.footnoteFont)
@@ -1200,21 +1202,19 @@ private struct ProcessRow: View {
                 .foregroundStyle(Airi.neutral500)
                 .monospacedDigit()
                 .frame(width: 52, alignment: .trailing)
-            Group {
-                if hovering {
-                    Button { onKill(entry) } label: {
-                        Image(systemName: "xmark.octagon")
-                            .font(.system(size: 11))
-                            .foregroundStyle(Airi.danger)
-                            .frame(width: 18, height: 18)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .help(L("Kill process (SIGTERM)"))
-                } else {
-                    Color.clear.frame(width: 18, height: 18)
-                }
+            // Always visible: a destructive table action must not be
+            // discoverable only by hovering. It stays quiet until the row is
+            // hovered, then turns red.
+            Button { onKill(entry) } label: {
+                Image(systemName: "xmark.octagon")
+                    .font(Airi.footnoteFont)
+                    .foregroundStyle(hovering ? Airi.danger : Airi.neutral500)
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .help(L("Kill process (SIGTERM)"))
+            .accessibilityLabel(Text(L("Kill process (SIGTERM)")))
         }
         .padding(.vertical, 1)
         .contentShape(Rectangle())
@@ -1330,7 +1330,7 @@ struct PurgeView: View {
         .overlay {
             if let purgeProgress { BatchProgressOverlay(progress: purgeProgress) }
         }
-        .animation(Airi.controlAnimation, value: purgeProgress == nil)
+        .airiAnimation(Airi.controlAnimation, value: purgeProgress == nil)
         .confirmationDialog(
             Text(String(format: L("Purge %lld directories (%@)?"), selected.count, selectedBytes.bytesFormatted)),
             isPresented: $confirmingPurge,
@@ -1372,7 +1372,7 @@ struct PurgeView: View {
                 Text(L("Search roots")).font(Airi.cardTitleFont)
                 ForEach(roots, id: \.path) { root in
                     HStack(spacing: Airi.space2) {
-                        Image(systemName: "folder.fill").font(.system(size: 11)).foregroundStyle(Airi.primary)
+                        Image(systemName: "folder.fill").font(Airi.footnoteFont).foregroundStyle(Airi.primary)
                         Text(displayPath(root)).font(Airi.footnoteFont).foregroundStyle(Airi.neutral700)
                             .lineLimit(1).truncationMode(.middle).help(root.path)
                         Spacer()
@@ -1473,7 +1473,7 @@ struct PurgeView: View {
             ))
             .toggleStyle(.checkbox).controlSize(.small).labelsHidden()
             VStack(alignment: .leading, spacing: 1) {
-                Text(artifact.kind).font(.system(size: 12, weight: .medium)).foregroundStyle(Airi.neutral900)
+                Text(artifact.kind).font(Airi.captionFont.weight(.medium)).foregroundStyle(Airi.neutral900)
                 Text(artifact.projectPath).font(Airi.caption2Font).foregroundStyle(Airi.neutral500)
                     .lineLimit(1).truncationMode(.middle)
             }
@@ -1616,14 +1616,9 @@ private struct RingBandClip: Shape {
 /// at the cardinal points fall out of the numbers instead of being fudged
 /// with rotations.
 ///
-/// The quadrant is **backlit**, not just outlined. In the reference board the
-/// arc's hue spills a short way into the quarter and dies out, so the panel
-/// reads as a lit pane with a tube of light along its edge; a bare stroke on
-/// black reads as a wire lying on top. Sampled off the reference: the stroke
-/// is ~2 % of the board diameter, the glow reaches roughly half a stroke
-/// width on each face plus a faint long tail, the *empty* track barely glows
-/// at all, and the panel interior stays neutral (≈#131313 a third of the way
-/// in). Those four numbers are the whole recipe — see the shadows below.
+/// The quadrant is drawn as two strokes: a dim full-span track and a solid
+/// tinted arc for the lit span. No halo, no gradient — the hue and the stroke
+/// weight carry the reading, and the panel stays neutral.
 /// (Internal, not private: the smoke test drives `GaugeArc.span` — the
 /// percentage rule — through the doc's 0/1/25/50/75/99/100% ladder.)
 struct GaugeArc: View {
@@ -1643,13 +1638,6 @@ struct GaugeArc: View {
     /// Hover state (requirement 十: 悬停边框略微变亮): the dim track lifts
     /// and the lit tube throws a touch more light. No layout change.
     var emphasized: Bool = false
-
-    /// A glow on white is a smudge: the same shadow alphas that read as neon
-    /// on the dark board turn into a brown stain around the light-mode ring,
-    /// so the halo is halved there. The arcs keep their colour and weight; only
-    /// the light they throw changes.
-    @Environment(\.colorScheme) private var colorScheme
-    private var glow: Double { colorScheme == .dark ? 1 : 0.5 }
 
     /// The gauge's lit span as `Circle().trim` fractions — the whole
     /// percentage rule in one testable pure function: `progress` (clamped to
@@ -1677,34 +1665,20 @@ struct GaugeArc: View {
                 .trim(from: start, to: end)
                 .stroke(tint.opacity(emphasized ? 0.32 : 0.20),
                         style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
-                .animation(Airi.controlAnimation, value: emphasized)
+                .airiAnimation(Airi.controlAnimation, value: emphasized)
             // A round cap on a 0-length stroke still paints a dot — at 0% the
             // quadrant must read as empty, not as "a little bit on".
             if clamped > 0.004 {
                 Circle()
                     .trim(from: litSpan.lower, to: litSpan.upper)
-                    .stroke(
-                        LinearGradient(colors: [tint.opacity(0.72), tint],
-                                       startPoint: .topLeading, endPoint: .bottomTrailing),
-                        style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
-                    // The interior light: three stacked Gaussian shadows, tight
-                    // and bright to wide and faint. Two other shapes were tried
-                    // against the reference and both lost: one wide shadow (the
-                    // old radius-10 one) washed the quarter grey, and a tinted
-                    // sector wedge — even blurred — showed its two straight
-                    // edges at the quadrant gaps, reading as a panel pasted
-                    // behind the arc. Shadows have no core and no edges, so the
-                    // light falls off smoothly on both faces of the tube.
-                    .shadow(color: tint.opacity((0.50 + (emphasized ? 0.10 : 0)) * glow),
-                            radius: lineWidth * 0.22)
-                    .shadow(color: tint.opacity(0.30 * glow), radius: lineWidth * 0.80)
-                    .shadow(color: tint.opacity(0.14 * glow), radius: lineWidth * 1.80)
+                    .stroke(tint,
+                            style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
             }
         }
         // Keep the stroke inside the frame so the ring's outer edge is exactly
-        // the board inset (otherwise the glow clips against the ZStack bounds).
+        // the board inset.
         .padding(lineWidth / 2)
-        .animation(Airi.controlAnimation, value: clamped)
+        .airiAnimation(Airi.controlAnimation, value: clamped)
     }
 }
 

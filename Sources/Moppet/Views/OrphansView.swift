@@ -89,7 +89,7 @@ struct OrphansView: View {
         .overlay {
             if let batch { BatchProgressOverlay(progress: batch) }
         }
-        .animation(Airi.controlAnimation, value: batch == nil)
+        .airiAnimation(Airi.controlAnimation, value: batch == nil)
         .confirmationDialog(
             Text(String(format: L("Move %lld orphan items to the Trash?"),
                         selectedItems.count)),
@@ -208,7 +208,7 @@ struct OrphansView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(String(format: L("%1$@ of orphan residue in %2$lld items"),
                                 totalBytes.bytesFormatted, Int64(candidates.count)))
-                        .font(.system(size: 17, weight: .medium))
+                        .font(Airi.titleFont)
                         .foregroundStyle(Airi.neutral950)
                     Text(L("Dirs untouched for 30+ days whose owning app is gone. Vendor helpers of installed apps are never listed."))
                         .font(Airi.captionFont)
@@ -246,7 +246,7 @@ struct OrphansView: View {
                             .lineLimit(1)
                             .truncationMode(.middle)
                         Text(candidate.kind)
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(Airi.caption2Font.weight(.semibold))
                             .foregroundStyle(Airi.neutral500)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)

@@ -130,7 +130,7 @@ struct HistoryView: View {
                                 // Which menu produced this run — the question
                                 // an audit log has to answer first.
                                 Text(source.title)
-                                    .font(.system(size: 10, weight: .semibold))
+                                    .font(Airi.caption2Font.weight(.semibold))
                                     .foregroundStyle(Airi.primary)
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 2)
@@ -147,7 +147,7 @@ struct HistoryView: View {
                                     .lineLimit(1)
                                 if failedCount > 0 {
                                     Text(String(format: L("%lld failed"), failedCount))
-                                        .font(.system(size: 10, weight: .medium))
+                                        .font(Airi.caption2Font.weight(.medium))
                                         .foregroundStyle(Airi.danger)
                                 }
                             }
@@ -164,7 +164,7 @@ struct HistoryView: View {
                                 .monospacedDigit()
                         }
                         Image(systemName: "chevron.right")
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(Airi.caption2Font.weight(.semibold))
                             .foregroundStyle(Airi.neutral400)
                             .rotationEffect(.degrees(isExpanded ? 90 : 0))
                     }
@@ -179,8 +179,8 @@ struct HistoryView: View {
                         .padding(.vertical, Airi.space2)
                     VStack(alignment: .leading, spacing: Airi.space2) {
                         Text(L("Deleted items"))
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(Airi.neutral400)
+                            .font(Airi.caption2Font.weight(.semibold))
+                            .foregroundStyle(Airi.neutral500)
                             .textCase(.uppercase)
                         ForEach(Array(record.items.enumerated()), id: \.offset) { _, item in
                             itemRow(item)
@@ -223,7 +223,7 @@ struct HistoryView: View {
 
     private func modeChip(_ mode: DeletionMode) -> some View {
         Text(mode == .trash ? L("Trash") : L("Permanent"))
-            .font(.system(size: 10, weight: .medium))
+            .font(Airi.caption2Font.weight(.medium))
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
             .background(Capsule().fill(mode == .trash ? Airi.neutral100 : Airi.warning.opacity(0.15)))

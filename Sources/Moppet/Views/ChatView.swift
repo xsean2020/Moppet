@@ -389,7 +389,7 @@ struct ChatView: View {
     private var batchActionBar: some View {
         HStack(spacing: 10) {
             Text("\(selectedSessions.count)/\(store.sessions.count)")
-                .font(.system(size: 10, weight: .medium))
+                .font(Airi.caption2Font.weight(.medium))
                 .foregroundStyle(Airi.neutral500)
                 .monospacedDigit()
             Spacer()
@@ -402,12 +402,12 @@ struct ChatView: View {
                 }
             }
             .buttonStyle(.plain)
-            .font(.system(size: 10, weight: .medium))
+            .font(Airi.caption2Font.weight(.medium))
             .foregroundStyle(Airi.primary)
             if !selectedSessions.isEmpty {
                 Button(L("Delete")) { confirmingBatchDelete = true }
                     .buttonStyle(.plain)
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(Airi.caption2Font.weight(.semibold))
                     .foregroundStyle(Airi.danger)
             }
         }
@@ -442,7 +442,7 @@ struct ChatView: View {
             let attention = TaskLedger.shared.attentionCount(for: info.id)
             if attention > 0, !selectMode {
                 Text("\(attention)")
-                    .font(.system(size: 9, weight: .semibold))
+                    .font(Airi.caption2Font.weight(.semibold))
                     .monospacedDigit()
                     .foregroundStyle(.white)
                     .padding(.horizontal, 4)
@@ -457,9 +457,12 @@ struct ChatView: View {
                     Image(systemName: "trash")
                         .font(Airi.caption2Font)
                         .foregroundStyle(Airi.neutral400)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .help(L("Delete session"))
+                .accessibilityLabel(Text(L("Delete session")))
             }
         }
         .padding(.horizontal, 10)
@@ -477,12 +480,26 @@ struct ChatView: View {
                 confirmSessionSwitch(.resume(info))
             }
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(Text(info.title))
+        .accessibilityValue(Text(L10n.relativeDate(info.date)))
+        .accessibilityHint(Text(selectMode
+                                ? (isSelected ? L("Deselect") : L("Select"))
+                                : L("Open session")))
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction {
+            if selectMode {
+                if isSelected { selectedSessions.remove(info.id) } else { selectedSessions.insert(info.id) }
+            } else {
+                confirmSessionSwitch(.resume(info))
+            }
+        }
     }
 
     private func deletionConfirm(_ info: ChatSessionStore.SessionInfo) -> some View {
         VStack(alignment: .leading, spacing: Airi.space3) {
             Label(L("Delete chat?"), systemImage: "trash")
-                .font(.system(size: 14, weight: .medium))
+                .font(Airi.cardTitleFont)
             Text(String(format: L("\"%@\" and its rollout history will be removed. This cannot be undone."),
                         info.title))
                 .font(Airi.captionFont)
@@ -530,7 +547,7 @@ struct ChatView: View {
     private func sessionSwitchConfirm() -> some View {
         VStack(alignment: .leading, spacing: Airi.space3) {
             Label(L("Switch chat?"), systemImage: "arrow.triangle.swap")
-                .font(.system(size: 14, weight: .medium))
+                .font(Airi.cardTitleFont)
             Text(assistantText(
                 "Switching stops the current conversation turn and clears its unsent draft and images. Parallel tasks continue in their original chats. Queued follow-ups are dropped and recorded in the task inbox.",
                 "切换会停止当前对话回合，并清空未发送的草稿和图片。并行任务继续运行，结果回到原会话；排队追问会丢弃并记录在任务收件箱中。"))
@@ -553,7 +570,7 @@ struct ChatView: View {
     private func batchDeletionConfirm() -> some View {
         VStack(alignment: .leading, spacing: Airi.space3) {
             Label(L("Delete chats?"), systemImage: "trash")
-                .font(.system(size: 14, weight: .medium))
+                .font(Airi.cardTitleFont)
             Text(String(format: L("%lld chats and their rollout history will be removed. This cannot be undone."),
                         selectedSessions.count))
                 .font(Airi.captionFont)
@@ -973,10 +990,11 @@ struct ChatView: View {
                     .padding(.trailing, Airi.space3)
                     .padding(.bottom, Airi.space2)
                     .help(L("Back to bottom"))
+                    .accessibilityLabel(Text(L("Back to bottom")))
                     .transition(.opacity.combined(with: .scale(scale: 0.8)))
                 }
             }
-            .animation(Airi.controlAnimation, value: autoFollow)
+            .airiAnimation(Airi.controlAnimation, value: autoFollow)
             .onAppear { scrollProxy = proxy }
             .onChange(of: brain.items.count) { _, _ in
                 scrollToLatest(proxy)
@@ -1104,6 +1122,7 @@ struct ChatView: View {
                 }
                 .buttonStyle(.plain)
                 .help(taskStripExpanded ? L("Collapse") : L("Expand"))
+                .accessibilityLabel(Text(taskStripExpanded ? L("Collapse") : L("Expand")))
             }
         }
         .padding(.horizontal, 4)
@@ -1167,6 +1186,7 @@ struct ChatView: View {
                 }
                 .buttonStyle(.plain)
                 .help(inboxExpanded ? L("Collapse") : L("Expand"))
+                .accessibilityLabel(Text(inboxExpanded ? L("Collapse") : L("Expand")))
                 Button(L("Got it")) {
                     TaskLedger.shared.acknowledge(ids: attention.map(\.id))
                 }
@@ -1188,7 +1208,7 @@ struct ChatView: View {
                         Spacer(minLength: 0)
                         Text(L10n.relativeDate(record.endedAt ?? record.submittedAt))
                             .font(Airi.caption2Font)
-                            .foregroundStyle(Airi.neutral400)
+                            .foregroundStyle(Airi.neutral500)
                         Button(L("Retry")) {
                             if store.scheduler.retry(taskID: record.id) != nil {
                                 TaskLedger.shared.acknowledge(ids: [record.id])
@@ -1202,7 +1222,7 @@ struct ChatView: View {
                 if attention.count > 12 {
                     Text("… +\(attention.count - 12)")
                         .font(Airi.caption2Font)
-                        .foregroundStyle(Airi.neutral400)
+                        .foregroundStyle(Airi.neutral500)
                 }
             }
         }
@@ -1439,8 +1459,11 @@ struct ChatView: View {
                         Image(systemName: "xmark.circle.fill")
                             .font(Airi.footnoteFont)
                             .foregroundStyle(Airi.neutral400)
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(Text(L("Remove")))
                 }
                 .help(L("attached image"))
             }
@@ -1661,7 +1684,7 @@ struct ChatView: View {
                 if let usageTokens {
                     Text("\(usageTokens) tk")
                         .font(Airi.caption2Font)
-                        .foregroundStyle(Airi.neutral400)
+                        .foregroundStyle(Airi.neutral500)
                         .monospacedDigit()
                 }
             }
@@ -1730,7 +1753,7 @@ struct ChatView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Label(callID == "user" ? L("attached image") : "view_image",
                       systemImage: callID == "user" ? "photo" : "eye")
-                    .font(.system(size: 10, weight: .medium))
+                    .font(Airi.caption2Font.weight(.medium))
                     .foregroundStyle(Airi.neutral500)
                 if let image = NSImage(contentsOfDataURL: dataURL) {
                     Image(nsImage: image)
@@ -1738,7 +1761,11 @@ struct ChatView: View {
                         .aspectRatio(contentMode: .fit)
                         .frame(maxWidth: 240, maxHeight: 180)
                         .clipShape(RoundedRectangle(cornerRadius: Airi.radiusCard, style: .continuous))
+                        .contentShape(Rectangle())
                         .onTapGesture { openImageDataURL(dataURL) }
+                        .accessibilityLabel(Text(L("Attached image")))
+                        .accessibilityAddTraits(.isButton)
+                        .accessibilityAction { openImageDataURL(dataURL) }
                 } else {
                     Text(L("(unreadable image)"))
                         .font(Airi.captionFont)
@@ -1766,7 +1793,7 @@ struct ChatView: View {
                 .font(Airi.footnoteFont.weight(.medium))
                 .foregroundStyle(Airi.primary)
             Image(systemName: "checkmark")
-                .font(.system(size: 8, weight: .bold))
+                .font(Airi.caption2Font.weight(.bold))
                 .foregroundStyle(Airi.success)
         }
         .padding(.horizontal, 10)
@@ -1842,7 +1869,7 @@ struct ChatView: View {
                     }
                     Text(L("writing"))
                         .font(Airi.caption2Font)
-                        .foregroundStyle(Airi.neutral400)
+                        .foregroundStyle(Airi.neutral500)
                 }
             }
             .padding(.horizontal, 12)
@@ -2061,7 +2088,7 @@ struct ApprovalSheet: View {
                     .foregroundStyle(Airi.primary)
             }
             Label(request.title, systemImage: "shield.lefthalf.filled")
-                .font(.system(size: 15, weight: .medium))
+                .font(Airi.emphasisFont)
                 .foregroundStyle(Airi.neutral950)
             Text(request.detail)
                 .font(.system(size: 12, design: .monospaced))
@@ -2101,20 +2128,20 @@ struct UserInputSheet: View {
                     .foregroundStyle(Airi.primary)
             }
             Label(L("A quick question"), systemImage: "questionmark.bubble.fill")
-                .font(.system(size: 15, weight: .medium))
+                .font(Airi.emphasisFont)
                 .foregroundStyle(Airi.neutral950)
 
             ForEach(request.questions) { question in
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 6) {
                         Text(question.header)
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(Airi.caption2Font.weight(.semibold))
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
                             .background(Capsule().fill(Airi.primary.opacity(0.12)))
                             .foregroundStyle(Airi.primary)
                         Text(question.question)
-                            .font(.system(size: 12, weight: .medium))
+                            .font(Airi.captionFont.weight(.medium))
                             .foregroundStyle(Airi.neutral900)
                     }
                     HStack(spacing: 6) {
@@ -2125,7 +2152,7 @@ struct UserInputSheet: View {
                             } label: {
                                 VStack(alignment: .leading, spacing: 1) {
                                     Text(option.label)
-                                        .font(.system(size: 11, weight: .medium))
+                                        .font(Airi.footnoteFont.weight(.medium))
                                     if !option.description.isEmpty {
                                         Text(option.description)
                                             .font(Airi.caption2Font)
@@ -2181,7 +2208,7 @@ struct UserInputSheet: View {
             }
             Text(L("Auto-dismisses after 5 minutes"))
                 .font(Airi.caption2Font)
-                .foregroundStyle(Airi.neutral400)
+                .foregroundStyle(Airi.neutral500)
         }
         .padding(Airi.space4)
         .frame(width: 480)

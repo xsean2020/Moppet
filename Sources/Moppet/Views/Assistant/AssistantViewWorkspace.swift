@@ -325,7 +325,7 @@ extension AssistantView {
     private func navSectionHead(_ label: String, action: @escaping () -> Void) -> some View {
         HStack {
             Text(label)
-                .font(.system(size: 11, weight: .semibold))
+                .font(Airi.footnoteFont.weight(.semibold))
                 .foregroundStyle(PrototypeShell.muted)
             Spacer(minLength: 0)
             navPlusButton(label, action: action)
@@ -736,7 +736,7 @@ extension AssistantView {
                     .background(Circle().fill(Airi.success))
             } else {
                 Text("\(index + 1)")
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(Airi.caption2Font.weight(.semibold))
                     .foregroundStyle(status == .running ? .white : PrototypeShell.muted)
                     .frame(width: 18, height: 18)
                     .background(Circle().fill(status == .running
@@ -828,7 +828,7 @@ extension AssistantView {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 8) {
                     Text("Moppet")
-                        .font(.system(size: 11, weight: .medium))
+                        .font(Airi.footnoteFont.weight(.medium))
                         .foregroundStyle(PrototypeShell.muted)
                     Text(task.status.label)
                         .font(Airi.caption2Font)
@@ -862,7 +862,7 @@ extension AssistantView {
         } else {
             VStack(alignment: .leading, spacing: 3) {
                 Text(message.role == "user" ? "你" : "Moppet")
-                    .font(.system(size: 11, weight: .medium))
+                    .font(Airi.footnoteFont.weight(.medium))
                     .foregroundStyle(PrototypeShell.muted)
                 Text(message.text)
                     .font(Airi.bodyFont)
@@ -981,50 +981,41 @@ extension AssistantView {
 
     private var workspaceComposer: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if !slashMatches.isEmpty { slashPalette(workspaceMode: true) }
-            if let attachments = wsStore.activeConversation?.attachments, !attachments.isEmpty {
-                workAttachmentChips(attachments)
+            if !workspaceComposerHint.isEmpty {
+                assistantComposerHint(
+                    workspaceComposerHint,
+                    warning: wsStore.activeProject?.authorizedRoots.isEmpty ?? false)
             }
-            TextField(PrototypeShell.text("Describe a coding task…", "描述编码任务…"),
-                      text: Binding(
-                        get: { wsStore.activeConversation?.draft ?? "" },
-                        set: { setWorkDraft($0) }), axis: .vertical)
-                .textFieldStyle(.plain)
-                .font(Airi.bodyFont)
-                .lineLimit(2...4)
-                .padding(.horizontal, 2)
-                .focused($inputFocused)
-                .accessibilityLabel(Text(PrototypeShell.text("Task description", "任务描述")))
-                .onSubmit { sendWork() }
-            agentControlsRow(workspaceMode: true)
-            capabilitiesRow(workspaceMode: true)
-            HStack(spacing: 10) {
-                Spacer(minLength: 8)
-                Button { pickWorkImageAttachment() } label: {
-                    Image(systemName: "paperclip")
-                        .font(Airi.footnoteFont)
-                        .foregroundStyle(PrototypeShell.muted)
-                        .frame(width: 30, height: 30)
-                        .contentShape(Rectangle())
+            workspaceComposerOptions
+            VStack(alignment: .leading, spacing: 0) {
+                if !slashMatches.isEmpty {
+                    slashPalette(workspaceMode: true)
+                        .padding(.horizontal, 6)
+                        .padding(.top, 6)
                 }
-                .buttonStyle(.plain)
-                .disabled((wsStore.activeConversation?.attachments.count ?? 0) >= 4)
-                .help(L("Attach image (or drag & drop / paste)"))
-                .accessibilityLabel(Text(PrototypeShell.text("Attach image", "添加图片")))
-                workspaceSendButton
+                if let attachments = wsStore.activeConversation?.attachments, !attachments.isEmpty {
+                    workAttachmentChips(attachments)
+                        .padding(.horizontal, 12)
+                        .padding(.top, 8)
+                }
+                assistantComposerField(
+                    PrototypeShell.text("Describe a coding task…", "描述编码任务…"),
+                    text: Binding(
+                        get: { wsStore.activeConversation?.draft ?? "" },
+                        set: { setWorkDraft($0) }),
+                    lines: 2...6,
+                    accessibility: PrototypeShell.text("Task description", "任务描述"),
+                    onSend: sendWork)
+                workspaceComposerActions
             }
-            Text(workspaceComposerHint)
-                .font(Airi.captionFont)
-                .foregroundStyle(PrototypeShell.muted)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(14)
-        .background(assistantComposerFill,
-                    in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(assistantComposerBorder, lineWidth: 1)
-                .allowsHitTesting(false)
+            .background(assistantComposerFill,
+                        in: RoundedRectangle(cornerRadius: assistantComposerRadius, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: assistantComposerRadius, style: .continuous)
+                    .strokeBorder(assistantComposerBorder, lineWidth: inputFocused ? 1.5 : 1)
+                    .allowsHitTesting(false)
+            }
+            .shadow(color: Color.black.opacity(0.05), radius: 10, y: 3)
         }
         .frame(maxWidth: assistantColumnWidth)
         .frame(maxWidth: .infinity)
@@ -1032,18 +1023,52 @@ extension AssistantView {
         .padding(.bottom, 14)
     }
 
+    /// Project pickers sit above the card; the field keeps the full card so it
+    /// reads as the writing surface.
+    private var workspaceComposerOptions: some View {
+        HStack(spacing: 2) {
+            workModelMenu
+            workAddFolderButton
+            composerToolbarDivider
+            skillMenu(workspaceMode: true)
+            manageCapabilitiesButton
+        }
+        .padding(.horizontal, 4)
+        .padding(.vertical, 3)
+        .background(assistantControlFill,
+                    in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    private var workspaceComposerActions: some View {
+        HStack(spacing: 2) {
+            Spacer(minLength: 8)
+            AssistantComposerIconButton(
+                systemName: "paperclip",
+                help: L("Attach image (or drag & drop / paste)"),
+                accessibilityLabel: PrototypeShell.text("Attach image", "添加图片")) {
+                pickWorkImageAttachment()
+            }
+            .disabled((wsStore.activeConversation?.attachments.count ?? 0) >= 4)
+            workspaceSendButton
+        }
+        .padding(.horizontal, 8)
+        .padding(.top, 2)
+        .padding(.bottom, 8)
+    }
+
     private var workspaceSendButton: some View {
         assistantAction("assistant.workspace.send", action: sendWork) {
-            PrototypeIcon(name: .send, size: 16)
-                .foregroundStyle(.white)
-                .frame(width: 34, height: 34)
-                .background(canSendWork ? Airi.actionBlue : Airi.neutral500, in: Circle())
-                .contentShape(Circle())
+            AssistantComposerSendGlyph(enabled: canSendWork)
         }
         .buttonStyle(.plain)
         .disabled(!canSendWork)
-        .help(PrototypeShell.text("Send project task", "发送项目任务"))
+        .help(canSendWork
+              ? PrototypeShell.text("Send project task", "发送项目任务")
+              : PrototypeShell.text("Choose a project folder and write a task first.",
+                                    "先选择项目目录并输入任务。"))
         .accessibilityLabel(Text(PrototypeShell.text("Send project task", "发送项目任务")))
+        .accessibilityHint(canSendWork ? "" : PrototypeShell.text("Disabled until a folder and task exist",
+                                                                  "选择目录并输入任务后才可发送"))
     }
 
     private var workspaceComposerHint: String {

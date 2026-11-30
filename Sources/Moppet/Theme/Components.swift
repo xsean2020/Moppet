@@ -85,7 +85,7 @@ struct AiriTitleBar: View {
                 MoppetLogo(size: 14)
                     .foregroundStyle(Airi.neutral700)
                 Text("Moppet")
-                    .font(.system(size: 12, weight: .medium))
+                    .font(Airi.captionFont.weight(.medium))
                     .foregroundStyle(Airi.neutral700)
             }
             .padding(.horizontal, 10)
@@ -119,7 +119,7 @@ struct PageHeader: View {
     var body: some View {
         HStack(alignment: .top, spacing: Airi.space3) {
             if let onBack {
-                CircleIconButton(icon: "arrow.left", action: onBack)
+                CircleIconButton(icon: "arrow.left", label: L("Back"), action: onBack)
             }
             VStack(alignment: .leading, spacing: 2) {
                 Text(subtitle)
@@ -144,19 +144,24 @@ struct PageHeader: View {
 private struct AiriPressFeedbackStyle: ButtonStyle {
     var pressedOpacity: Double = 0.82
     @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .opacity(configuration.isPressed && isEnabled ? pressedOpacity : 1)
-            .animation(Airi.hoverAnimation, value: configuration.isPressed)
+            .animation(Airi.motion(Airi.hoverAnimation, reduceMotion: reduceMotion),
+                       value: configuration.isPressed)
     }
 }
 
 struct CircleIconButton: View {
     let icon: String
+    /// VoiceOver name. Icon-only controls must state what they do.
+    let label: String
     var action: () -> Void
     @State private var hovering = false
     @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var foreground: Color {
         guard isEnabled else { return Airi.neutral400 }
@@ -166,7 +171,7 @@ struct CircleIconButton: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: icon)
-                .font(.system(size: 13, weight: .medium))
+                .font(Airi.bodyFont.weight(.medium))
                 .foregroundStyle(foreground)
                 .frame(width: 32, height: 32)
                 .background(
@@ -176,7 +181,9 @@ struct CircleIconButton: View {
         }
         .buttonStyle(AiriPressFeedbackStyle(pressedOpacity: 0.72))
         .onHover { hovering = $0 }
-        .animation(Airi.controlAnimation, value: hovering)
+        .animation(Airi.motion(Airi.controlAnimation, reduceMotion: reduceMotion), value: hovering)
+        .help(label)
+        .accessibilityLabel(Text(label))
     }
 }
 
@@ -210,7 +217,7 @@ struct AiriButton: View {
         }
         switch variant {
         case .primary: return Airi.actionBlue
-        case .secondary: return Airi.neutral200.opacity(0.75)
+        case .secondary: return Airi.secondaryControlFill
         case .destructive: return Airi.actionRed
         }
     }
@@ -232,9 +239,9 @@ struct AiriButton: View {
                         .tint(foreground)
                 } else if let icon {
                     Image(systemName: icon)
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(Airi.captionFont.weight(.semibold))
                 }
-                Text(title).font(.system(size: 13, weight: .medium))
+                Text(title).font(Airi.bodyFont.weight(.medium))
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
@@ -248,10 +255,8 @@ struct AiriButton: View {
         }
         .buttonStyle(AiriPressFeedbackStyle(pressedOpacity: 0.86))
         .disabled(!isEffectivelyEnabled)
-        .shadow(color: Airi.actionBlue.opacity(variant == .primary && hovering && isEffectivelyEnabled ? 0.12 : 0),
-                radius: 4, y: 1)
         .onHover { hovering = $0 && isEffectivelyEnabled }
-        .animation(reduceMotion ? nil : Airi.hoverAnimation, value: hovering)
+        .animation(Airi.motion(Airi.hoverAnimation, reduceMotion: reduceMotion), value: hovering)
         .onChange(of: isEffectivelyEnabled) { _, enabled in
             if !enabled { hovering = false }
         }
@@ -297,9 +302,6 @@ struct SettingsCard<Content: View>: View {
                 // dead / "insensitive" (Intel/older macOS was fine).
                 .allowsHitTesting(false)
         )
-        // One-pixel sheen along the top edge — glass cards read lit from
-        // above; opacity is low enough to stay subtle in dark mode.
-        .cardSheen()
     }
 }
 
@@ -348,32 +350,6 @@ struct GroupedCard<Content: View>: View {
                     .strokeBorder(cardBorder, lineWidth: 1)
                     .allowsHitTesting(false)
             )
-            .overlay(alignment: .top) {
-                LinearGradient(colors: [.white.opacity(0.10), .clear],
-                               startPoint: .top, endPoint: .bottom)
-                    .frame(height: 1)
-                    .clipShape(RoundedRectangle(cornerRadius: Airi.radiusCard, style: .continuous))
-                    .allowsHitTesting(false)
-            }
-    }
-}
-
-/// The one-pixel top-edge sheen shared by `SettingsCard` and `GroupedCard`.
-private struct CardSheen: ViewModifier {
-    func body(content: Content) -> some View {
-        content.overlay(alignment: .top) {
-            LinearGradient(colors: [.white.opacity(0.10), .clear],
-                           startPoint: .top, endPoint: .bottom)
-                .frame(height: 1)
-                .clipShape(RoundedRectangle(cornerRadius: Airi.radiusCard, style: .continuous))
-                .allowsHitTesting(false)
-        }
-    }
-}
-
-private extension View {
-    func cardSheen() -> some View {
-        modifier(CardSheen())
     }
 }
 
@@ -442,14 +418,9 @@ struct ProgressRing: View {
             Circle().stroke(track, lineWidth: lineWidth)
             Circle()
                 .trim(from: 0, to: max(0.001, min(1, progress)))
-                .stroke(
-                    AngularGradient(colors: [tint.opacity(0.75), tint],
-                                    center: .center),
-                    style: StrokeStyle(lineWidth: lineWidth, lineCap: .round)
-                )
+                .stroke(tint,
+                        style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
                 .rotationEffect(.degrees(-90))
-                // Soft glow makes the ring feel emissive instead of flat.
-                .shadow(color: tint.opacity(0.35), radius: 3)
             if showValue {
                 Text(valueText)
                     .font(.system(size: valueFontSize, weight: .semibold, design: .rounded))
@@ -457,7 +428,7 @@ struct ProgressRing: View {
                     .monospacedDigit()
             }
         }
-        .animation(.spring(response: 0.5, dampingFraction: 0.9), value: progress)
+        .airiAnimation(.spring(response: 0.2, dampingFraction: 0.9), value: progress)
     }
 }
 
@@ -574,7 +545,7 @@ struct IconItemCard: View {
                     .foregroundStyle(tint)
             } else {
                 Image(systemName: icon)
-                    .font(.system(size: 14, weight: .medium))
+                    .font(Airi.cardTitleFont)
                     .symbolRenderingMode(.monochrome)
                     .foregroundStyle(tint)
             }
@@ -674,7 +645,7 @@ struct ToggleRow: View {
                 .fill(hovering ? Airi.neutral100.opacity(0.55) : Color.clear)
         )
         .onHover { hovering = $0 }
-        .animation(Airi.hoverAnimation, value: hovering)
+        .airiAnimation(Airi.hoverAnimation, value: hovering)
     }
 }
 
@@ -774,5 +745,26 @@ enum UXFeedback {
     static func success() {
         smokeSuccessTicks += 1
         NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+    }
+}
+
+// MARK: - Reduce Motion gate
+
+/// Applies an animation only when the user has not asked the system to reduce
+/// motion. Every view-level `.animation(_:value:)` in the app routes through
+/// this so Reduce Motion is honoured once, not per call site.
+private struct AiriAnimationModifier<Value: Equatable>: ViewModifier {
+    let animation: Animation
+    let value: Value
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func body(content: Content) -> some View {
+        content.animation(reduceMotion ? nil : animation, value: value)
+    }
+}
+
+extension View {
+    func airiAnimation<Value: Equatable>(_ animation: Animation, value: Value) -> some View {
+        modifier(AiriAnimationModifier(animation: animation, value: value))
     }
 }

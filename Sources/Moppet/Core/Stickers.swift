@@ -48,6 +48,6 @@ struct PetStickerAvatar: View {
             }
         }
         .frame(width: size, height: size)
-        .animation(.spring(response: 0.3, dampingFraction: 0.8), value: bus.state)
+        .airiAnimation(.spring(response: 0.3, dampingFraction: 0.8), value: bus.state)
     }
 }

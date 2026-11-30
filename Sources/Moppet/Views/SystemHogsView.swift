@@ -166,7 +166,7 @@ struct SystemHogsView: View {
         SettingsCard(padding: 14) {
             HStack(spacing: Airi.space2) {
                 Image(systemName: "lock.shield")
-                    .font(.system(size: 13, weight: .medium))
+                    .font(Airi.bodyFont.weight(.medium))
                     .foregroundStyle(Airi.warning)
                     .frame(width: 28, height: 28)
                     .background(RoundedRectangle(cornerRadius: 7, style: .continuous)
@@ -196,7 +196,7 @@ struct SystemHogsView: View {
         return HStack(spacing: 6) {
             Image(systemName: lastMessageIsError
                   ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
-                .font(.system(size: 11, weight: .semibold))
+                .font(Airi.footnoteFont.weight(.semibold))
             Text(text)
                 .font(Airi.captionFont)
                 .fixedSize(horizontal: false, vertical: true)
@@ -332,7 +332,7 @@ struct SystemHogsView: View {
                 Text(L("Size")).frame(width: 76, alignment: .trailing)
             }
             .font(Airi.caption2Font.weight(.medium))
-            .foregroundStyle(Airi.neutral400)
+            .foregroundStyle(Airi.neutral500)
             .padding(.bottom, 4)
             ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
                 if index > 0 {
@@ -395,7 +395,7 @@ struct SystemHogsView: View {
             if preview.lines.count > 5 {
                 Text(String(format: L("…and %lld more"), preview.lines.count - 5))
                     .font(Airi.caption2Font)
-                    .foregroundStyle(Airi.neutral400)
+                    .foregroundStyle(Airi.neutral500)
                     .padding(.top, 4)
             }
             Text(L("Removes old Cellar versions and expired downloads — rollback means reinstalling."))
@@ -439,7 +439,7 @@ struct SystemHogsView: View {
             HStack(alignment: .top, spacing: Airi.space2) {
                 Text(L("Snapshots share data blocks, so macOS can't size them individually — the figure above is the whole group's purgeable space."))
                     .font(Airi.caption2Font)
-                    .foregroundStyle(Airi.neutral400)
+                    .foregroundStyle(Airi.neutral500)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: Airi.space2)
                 // 7 checkboxes to reach "reclaim it all" was pure friction.
@@ -474,7 +474,7 @@ struct SystemHogsView: View {
             if snapshots.count > newest.count {
                 Text(String(format: L("…and %lld older"), snapshots.count - newest.count))
                     .font(Airi.caption2Font)
-                    .foregroundStyle(Airi.neutral400)
+                    .foregroundStyle(Airi.neutral500)
                     .padding(.top, 4)
             }
             HStack(spacing: Airi.space2) {
@@ -520,7 +520,7 @@ struct SystemHogsView: View {
     private func reportRow(_ report: SystemHogs.HogReport) -> some View {
         HStack(spacing: Airi.space2) {
             Image(systemName: Self.reportIcon(report.kind))
-                .font(.system(size: 12))
+                .font(Airi.captionFont)
                 .foregroundStyle(Airi.neutral400)
                 .frame(width: 18)
             VStack(alignment: .leading, spacing: 1) {
@@ -611,7 +611,7 @@ struct SystemHogsView: View {
     private func noteRow(_ text: String) -> some View {
         Text(text)
             .font(Airi.captionFont)
-            .foregroundStyle(Airi.neutral400)
+            .foregroundStyle(Airi.neutral500)
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.leading, 52)
@@ -621,7 +621,7 @@ struct SystemHogsView: View {
 
     private func hogIcon(_ symbol: String, tint: Color) -> some View {
         Image(systemName: symbol)
-            .font(.system(size: 13, weight: .medium))
+            .font(Airi.bodyFont.weight(.medium))
             .symbolRenderingMode(.hierarchical)
             .foregroundStyle(tint)
             .frame(width: 28, height: 28)

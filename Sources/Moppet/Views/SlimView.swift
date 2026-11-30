@@ -104,13 +104,26 @@ struct SlimView: View {
 
     private func candidateRow(_ candidate: SlimEngine.Candidate) -> some View {
         let isSelected = selected.contains(candidate.id)
-        return HStack(spacing: 10) {
+        return Button {
+            if isSelected { selected.remove(candidate.id) } else { selected.insert(candidate.id) }
+        } label: {
+            candidateRowLabel(candidate, isSelected: isSelected)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(Text(candidate.name))
+        .accessibilityValue(Text(candidate.intelBytes.bytesFormatted))
+        .accessibilityHint(Text(isSelected ? L("Deselect") : L("Select")))
+    }
+
+    private func candidateRowLabel(_ candidate: SlimEngine.Candidate,
+                                   isSelected: Bool) -> some View {
+        HStack(spacing: 10) {
             Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
                 .font(.system(size: 14))
-                .foregroundStyle(isSelected ? Airi.primary : Airi.neutral400)
+                .foregroundStyle(isSelected ? Airi.primary : Airi.neutral500)
             VStack(alignment: .leading, spacing: 2) {
                 Text(candidate.name)
-                    .font(.system(size: 12, weight: .medium))
+                    .font(Airi.captionFont.weight(.medium))
                     .foregroundStyle(Airi.neutral900)
                 Text(String(format: L("%1$@ · %2$lld universal binaries"), candidate.path, candidate.binaries.count))
                     .font(Airi.caption2Font)
@@ -126,7 +139,7 @@ struct SlimView: View {
                     .foregroundStyle(Airi.neutral900)
                 Text(L("Intel code"))
                     .font(Airi.caption2Font)
-                    .foregroundStyle(Airi.neutral400)
+                    .foregroundStyle(Airi.neutral500)
             }
         }
         .padding(.horizontal, 12)
@@ -136,9 +149,6 @@ struct SlimView: View {
                 .fill(isSelected ? Airi.primary.opacity(0.06) : Airi.cardBackground)
         )
         .contentShape(Rectangle())
-        .onTapGesture {
-            if isSelected { selected.remove(candidate.id) } else { selected.insert(candidate.id) }
-        }
     }
 
     private func outcomeRow(_ outcome: SlimEngine.Outcome) -> some View {
@@ -146,7 +156,7 @@ struct SlimView: View {
             Image(systemName: outcome.success ? "checkmark.circle.fill" : "xmark.octagon.fill")
                 .foregroundStyle(outcome.success ? Airi.success : Airi.danger)
             VStack(alignment: .leading, spacing: 2) {
-                Text(outcome.name).font(.system(size: 12, weight: .medium))
+                Text(outcome.name).font(Airi.captionFont.weight(.medium))
                     .foregroundStyle(Airi.neutral900)
                 Text(outcome.message)
                     .font(Airi.monoCaption2Font)
@@ -170,7 +180,7 @@ struct SlimView: View {
     private var slimConfirm: some View {
         VStack(alignment: .leading, spacing: Airi.space3) {
             Label(String(format: L("Slim %lld apps?"), selected.count), systemImage: "scissors")
-                .font(.system(size: 14, weight: .medium))
+                .font(Airi.cardTitleFont)
             Text(String(format: L("Intel slices (%@) will be removed from verified copies; originals move to the Trash as the rollback. Apps re-signed ad-hoc may ask for confirmation on first launch."),
                         selectedBytes.bytesFormatted))
                 .font(Airi.captionFont)

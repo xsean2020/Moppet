@@ -75,7 +75,7 @@ struct BatchProgressOverlay: View {
                     if let detail = progress.detail, !detail.isEmpty {
                         Text(detail)
                             .font(Airi.caption2Font)
-                            .foregroundStyle(Airi.neutral400)
+                            .foregroundStyle(Airi.neutral500)
                             .lineLimit(1)
                             .truncationMode(.middle)
                             .padding(.top, 1)
@@ -104,19 +104,19 @@ struct BatchProgressOverlay: View {
 private struct SpinningRing: View {
     var lineWidth: CGFloat = 10
     @State private var spin = 0.0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         ZStack {
             Circle().stroke(Airi.neutral200, lineWidth: lineWidth)
             Circle()
                 .trim(from: 0, to: 0.24)
-                .stroke(
-                    AngularGradient(colors: [Airi.primary.opacity(0.35), Airi.primary],
-                                    center: .center),
-                    style: StrokeStyle(lineWidth: lineWidth, lineCap: .round)
-                )
+                .stroke(Airi.primary,
+                        style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
                 .rotationEffect(.degrees(spin))
                 .onAppear {
+                    // Reduce Motion: hold a static arc instead of an endless spin.
+                    guard !reduceMotion else { return }
                     withAnimation(.linear(duration: 1.1).repeatForever(autoreverses: false)) {
                         spin = 360
                     }

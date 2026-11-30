@@ -165,10 +165,80 @@ struct AssistantView: View {
     var assistantComposerBorder: Color {
         inputFocused && assistantContrast != .increased ? Color.accentColor : assistantHairline
     }
+    var assistantComposerRadius: CGFloat { 16 }
+
+    /// Quiet rule that groups related composer controls without another container.
+    var composerToolbarDivider: some View {
+        Rectangle()
+            .fill(assistantHairline)
+            .frame(width: 1, height: 14)
+            .padding(.horizontal, 4)
+            .accessibilityHidden(true)
+    }
+
     @ViewBuilder
     var assistantChrome: some View {
         if assistantUsesOpaqueSurfaces { PrototypeShell.chrome }
         else { Rectangle().fill(.ultraThinMaterial) }
+    }
+
+    // MARK: - Composer field
+
+    /// One text field for both composer surfaces: roomy padding, a placeholder
+    /// that follows the body type ramp (the system prompt ignores the design
+    /// tokens), Enter to send and Shift+Enter to wrap.
+    @ViewBuilder
+    func assistantComposerField(_ placeholder: String,
+                                text: Binding<String>,
+                                lines: ClosedRange<Int>,
+                                accessibility: String,
+                                onSend: @escaping () -> Void) -> some View {
+        ZStack(alignment: .topLeading) {
+            if text.wrappedValue.isEmpty {
+                Text(placeholder)
+                    .font(Airi.bodyFont)
+                    .foregroundStyle(PrototypeShell.muted.opacity(0.9))
+                    .allowsHitTesting(false)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 14)
+            }
+            TextField("", text: text, axis: .vertical)
+                .textFieldStyle(.plain)
+                .font(Airi.bodyFont)
+                .foregroundStyle(PrototypeShell.ink)
+                .lineLimit(lines)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 16)
+                .padding(.top, 13)
+                .padding(.bottom, 5)
+                .frame(minHeight: 44, alignment: .topLeading)
+                .focused($inputFocused)
+                .onKeyPress(.return, phases: .down) { press in
+                    if press.modifiers.contains(.shift) { return .ignored }
+                    onSend()
+                    return .handled
+                }
+                .onSubmit(onSend)
+                .accessibilityLabel(Text(accessibility))
+        }
+    }
+
+    /// Footer line under the input. Short, quiet, and only shown when it has
+    /// something actionable to say.
+    func assistantComposerHint(_ text: String, warning: Bool = false) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 5) {
+            if warning {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(Airi.caption2Font)
+                    .foregroundStyle(Airi.warning)
+            }
+            Text(text)
+                .font(Airi.caption2Font)
+                .foregroundStyle(PrototypeShell.muted)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 8)
     }
 
     init(preview: AssistantPreviewSnapshot? = nil,
@@ -590,8 +660,13 @@ struct AssistantView: View {
                         managingHistory = true
                     }) {
                         Text(PrototypeShell.text("Manage", "管理"))
-                            .font(Airi.captionFont)
-                            .foregroundStyle(Color.accentColor)
+                            .font(Airi.captionFont.weight(.medium))
+                            // Secondary action: stays quiet so the only accent
+                            // in the sidebar is the selected Chat/Workspace tab.
+                            .foregroundStyle(PrototypeShell.muted)
+                            .padding(.horizontal, 6)
+                            .frame(minHeight: 24)
+                            .contentShape(Rectangle())
                     }
                     .disabled(store.sessions.isEmpty)
                     .accessibilityLabel(PrototypeShell.text("Manage chat history", "管理聊天记录"))

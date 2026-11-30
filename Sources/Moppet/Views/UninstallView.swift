@@ -109,7 +109,7 @@ struct UninstallView: View {
                             .frame(width: 56, height: 56)
                             // Indeterminate phase: pulse instead of fake progress.
                             .opacity(loadingPulse ? 0.45 : 1.0)
-                            .animation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true),
+                            .airiAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true),
                                        value: loadingPulse)
                         Spacer()
                     } else if filteredApps.isEmpty {
@@ -144,7 +144,7 @@ struct UninstallView: View {
         .overlay {
             if let batch { BatchProgressOverlay(progress: batch) }
         }
-        .animation(Airi.controlAnimation, value: batch == nil)
+        .airiAnimation(Airi.controlAnimation, value: batch == nil)
         .confirmationDialog(
             Text(String(format: L("Uninstall %lld apps + data (%@)?"), pickedApps.count, pickedBytes.bytesFormatted)),
             isPresented: $confirmingBatch,
@@ -349,7 +349,7 @@ struct UninstallView: View {
                     }
                     .font(Airi.caption2Font)
                     .foregroundStyle(Airi.neutral500)
-                    .animation(.spring(response: 0.4, dampingFraction: 0.9), value: progress.done)
+                    .airiAnimation(.spring(response: 0.4, dampingFraction: 0.9), value: progress.done)
                 }
                 if batchRunning, let progress = batch, let count = progress.countText {
                     HStack(spacing: 4) {
@@ -560,7 +560,7 @@ struct UninstallView: View {
                         .resizable()
                         .frame(width: 28, height: 28)
                     VStack(alignment: .leading, spacing: 1) {
-                        Text(app.name).font(.system(size: 12, weight: .medium))
+                        Text(app.name).font(Airi.captionFont.weight(.medium))
                             .foregroundStyle(Airi.neutral900)
                             .lineLimit(1)
                         Text(sizeLabel(app) + " · \(app.bundleID ?? "no bundle id")")

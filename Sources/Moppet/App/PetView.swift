@@ -183,7 +183,7 @@ struct SlimScrollView<Content: View>: View {
                 .padding(.vertical, 6)
                 .padding(.trailing, 3)
                 .offset(y: fraction * max(0, track - length))
-                .animation(.easeOut(duration: 0.12), value: fraction)
+                .airiAnimation(.easeOut(duration: 0.12), value: fraction)
                 .allowsHitTesting(false)
         }
     }
@@ -833,7 +833,7 @@ struct PetView: View {
     private var taskAnswerNav: some View {
         HStack(spacing: 8) {
             Image(systemName: taskAnswerStatusIcon)
-                .font(.system(size: 9, weight: .semibold))
+                .font(Airi.caption2Font.weight(.semibold))
                 .foregroundStyle(taskAnswerStatusColor)
 
             Button { bus.previousTaskAnswer() } label: {
@@ -846,18 +846,19 @@ struct PetView: View {
             .help(L("Previous task result"))
 
             Text("\(bus.taskAnswerIndex + 1) / \(bus.taskAnswerCount)")
-                .font(.system(size: 10, weight: .medium))
+                .font(Airi.caption2Font.weight(.medium))
                 .monospacedDigit()
                 .contentTransition(.numericText())
 
             Button { bus.nextTaskAnswer() } label: {
                 Image(systemName: "chevron.right")
-                    .frame(width: 20, height: 20)
+                    .frame(width: 24, height: 24)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .disabled(!bus.canGoNextTaskAnswer)
             .help(L("Next task result"))
+            .accessibilityLabel(Text(L("Next task result")))
         }
         .foregroundStyle(Airi.neutral700)
         .padding(.horizontal, 10)
@@ -907,7 +908,7 @@ struct PetView: View {
         // anchor the collapse reads as the bubble being sucked sideways by
         // the window resize.
         .transition(.opacity.combined(with: .scale(scale: 0.92, anchor: .bottom)))
-        .animation(Airi.controlAnimation, value: bubbleVisible)
+        .airiAnimation(Airi.controlAnimation, value: bubbleVisible)
     }
 
     // MARK: Inline model questions (pet-side mirror of the chat sheet)
@@ -923,12 +924,12 @@ struct PetView: View {
             if let request = UserInputCenter.shared.pending {
                 VStack(alignment: .leading, spacing: 4) {
                     Label(L("Quick question"), systemImage: "questionmark.bubble.fill")
-                        .font(.system(size: 10, weight: .medium))
+                        .font(Airi.caption2Font.weight(.medium))
                         .foregroundStyle(Airi.neutral900)
                     ForEach(request.questions) { question in
                         VStack(alignment: .leading, spacing: 2) {
                             Text(question.question)
-                                .font(.system(size: 10, weight: .medium))
+                                .font(Airi.caption2Font.weight(.medium))
                                 .foregroundStyle(Airi.neutral800)
                                 .lineLimit(2)
                             HStack(spacing: 4) {
@@ -937,7 +938,7 @@ struct PetView: View {
                                         answerPet(question: question, answer: option.label, request: request)
                                     } label: {
                                         Text(option.label)
-                                            .font(.system(size: 10, weight: .medium))
+                                            .font(Airi.caption2Font.weight(.medium))
                                             .lineLimit(1)
                                             .padding(.horizontal, 6)
                                             .padding(.vertical, 3)
@@ -961,7 +962,7 @@ struct PetView: View {
                     .buttonStyle(.plain)
                     Text(L("Auto-dismisses after 5 minutes"))
                         .font(Airi.caption2Font)
-                        .foregroundStyle(Airi.neutral400)
+                        .foregroundStyle(Airi.neutral500)
                 }
                 .padding(8)
                 .frame(width: 236, alignment: .leading)
@@ -975,7 +976,7 @@ struct PetView: View {
                 }
             }
         }
-        .animation(.spring(response: 0.25, dampingFraction: 0.8),
+        .airiAnimation(.spring(response: 0.25, dampingFraction: 0.8),
                    value: UserInputCenter.shared.pending == nil)
         // 队列换卡不经卸载：presentNext 在同一主线程事务里 pending=nil→下一个
         // present（BrainUserInput.swift:265-273），SwiftUI 合并为一次渲染，卡片
@@ -1009,7 +1010,7 @@ struct PetView: View {
             if let request = ApprovalCenter.shared.pending {
                 VStack(alignment: .leading, spacing: 4) {
                     Label(request.title, systemImage: "shield.lefthalf.filled")
-                        .font(.system(size: 11, weight: .medium))
+                        .font(Airi.footnoteFont.weight(.medium))
                         .foregroundStyle(Airi.neutral900)
                         .lineLimit(2)
                     Text(request.detail)
@@ -1032,7 +1033,7 @@ struct PetView: View {
                 .transition(.scale(scale: 0.9, anchor: .top).combined(with: .opacity))
             }
         }
-        .animation(.spring(response: 0.25, dampingFraction: 0.8),
+        .airiAnimation(.spring(response: 0.25, dampingFraction: 0.8),
                    value: ApprovalCenter.shared.pending == nil)
     }
 }

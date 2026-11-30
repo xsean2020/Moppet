@@ -135,7 +135,7 @@ struct SettingsView: View {
                     Text(String(format: L("Written to %@. Prepend-style: it becomes the first section of the agent's system prompt on every turn. Markdown supported."),
                                 PetIdentity.personaFile.path.replacingOccurrences(of: NSHomeDirectory(), with: "~")))
                         .font(Airi.caption2Font)
-                        .foregroundStyle(Airi.neutral400)
+                        .foregroundStyle(Airi.neutral500)
                         .textSelection(.enabled)
                 }
 
@@ -312,7 +312,7 @@ struct SettingsView: View {
                     if models.isEmpty {
                         Text(L("Model list is empty — add an id or refresh from the API"))
                             .font(Airi.captionFont)
-                            .foregroundStyle(Airi.neutral400)
+                            .foregroundStyle(Airi.neutral500)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 10)
@@ -414,6 +414,7 @@ struct SettingsView: View {
                 .buttonStyle(.plain)
                 .disabled(deletingModel != nil)
                 .help(L("Remove from list"))
+                .accessibilityLabel(Text(L("Remove from list")))
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
@@ -493,11 +494,12 @@ struct SettingsView: View {
                         addDraftProvider()
                     } label: {
                         Image(systemName: "plus")
-                            .font(.system(size: 12, weight: .medium))
+                            .font(Airi.captionFont.weight(.medium))
                             .foregroundStyle(Airi.neutral500)
                             .frame(width: 24, height: 24)
                             .background(Circle().fill(Airi.neutral100))
                     }
+                    .accessibilityLabel(Text(L("Add provider")))
                     .buttonStyle(.plain)
                     .help(L("Add provider"))
 
@@ -518,6 +520,7 @@ struct SettingsView: View {
                         .menuStyle(.borderlessButton)
                         .fixedSize()
                         .help(L("Custom Providers"))
+                        .accessibilityLabel(Text(L("Custom Providers")))
                     }
                 }
                 .sheet(isPresented: Binding(
@@ -915,7 +918,7 @@ struct SettingsView: View {
                     Spacer()
                     Text(L("or stdio: Moppet --mcp"))
                         .font(Airi.monoCaption2Font)
-                        .foregroundStyle(Airi.neutral400)
+                        .foregroundStyle(Airi.neutral500)
                 }
                 Text("Client config: {\"mcpServers\": {\"moppet\": {\"url\": \"http://127.0.0.1:\(mcpService.port)/mcp\"}}}")
                     .font(Airi.monoCaption2Font)
@@ -990,7 +993,7 @@ struct SettingsView: View {
                     .foregroundStyle(Airi.neutral500)
                 Text(SafetyGuard.whitelistURL.path)
                     .font(Airi.monoCaption2Font)
-                    .foregroundStyle(Airi.neutral400)
+                    .foregroundStyle(Airi.neutral500)
                     .textSelection(.enabled)
                 TextEditor(text: $whitelistText)
                     .font(.system(size: 12, design: .monospaced))
@@ -1027,7 +1030,7 @@ struct SettingsView: View {
                         save()
                     }
                 }
-                .animation(Airi.controlAnimation, value: saved)
+                .airiAnimation(Airi.controlAnimation, value: saved)
             }
         }
     }
@@ -1171,8 +1174,8 @@ private struct PetSizeSlider: View {
             }
             .frame(height: 24)
         }
-        .animation(.easeOut(duration: 0.12), value: hovering)
-        .animation(.easeOut(duration: 0.12), value: dragValue != nil)
+        .airiAnimation(.easeOut(duration: 0.12), value: hovering)
+        .airiAnimation(.easeOut(duration: 0.12), value: dragValue != nil)
     }
 }
 
@@ -1267,12 +1270,12 @@ struct ProfileCard: View {
                 // Model list — per-row entries + add button (ZCode style).
                 VStack(alignment: .leading, spacing: Airi.space1) {
                     Text(L("Model list"))
-                        .font(.system(size: 11, weight: .medium))
+                        .font(Airi.footnoteFont.weight(.medium))
                         .foregroundStyle(Airi.neutral700)
                     if modelRows.isEmpty {
                         Text(L("No models configured — add one to use this provider in chat"))
                             .font(Airi.captionFont)
-                            .foregroundStyle(Airi.neutral400)
+                            .foregroundStyle(Airi.neutral500)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 14)
                             .overlay(
@@ -1292,8 +1295,11 @@ struct ProfileCard: View {
                                 Image(systemName: "trash")
                                     .font(Airi.footnoteFont)
                                     .foregroundStyle(Airi.neutral400)
+                                    .frame(width: 24, height: 24)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .accessibilityLabel(Text(L("Remove")))
                         }
                     }
                     AiriButton(title: L("Add model"), icon: "plus", variant: .secondary) {
@@ -1362,19 +1368,22 @@ struct ProfileCard: View {
     private var header: some View {
         HStack(spacing: 8) {
             Image(systemName: "server.rack")
-                .font(.system(size: 13, weight: .medium))
+                .font(Airi.bodyFont.weight(.medium))
                 .foregroundStyle(Airi.primary)
             if renaming {
                 TextField(L("Rename"), text: $renameDraft)
                     .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(Airi.bodyFont.weight(.semibold))
                 Button {
                     commitRename()
                 } label: {
                     Image(systemName: "checkmark.circle.fill")
                         .foregroundStyle(Airi.success)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(Text(L("Save")))
                 Button {
                     renaming = false
                     nameError = nil
@@ -1413,6 +1422,8 @@ struct ProfileCard: View {
                     }
                     .menuStyle(.borderlessButton)
                     .fixedSize()
+                    .help(L("Provider actions"))
+                    .accessibilityLabel(Text(L("Provider actions")))
                 }
             }
         }

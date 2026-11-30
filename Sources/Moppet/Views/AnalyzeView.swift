@@ -267,7 +267,7 @@ struct AnalyzeView: View {
                 BatchProgressOverlay(progress: deleteProgress)
             }
         }
-        .animation(Airi.controlAnimation, value: deleteProgress == nil)
+        .airiAnimation(Airi.controlAnimation, value: deleteProgress == nil)
         .disabled(isFixture)
         .task {
             guard !isFixture else { return }
@@ -386,7 +386,8 @@ struct AnalyzeView: View {
 
     private var breadcrumbBar: some View {
         HStack(spacing: 6) {
-            CircleIconButton(icon: "chevron.left") { goUp() }
+            CircleIconButton(icon: "chevron.left",
+                             label: analyzeText("Go to parent", chinese: "返回上一级")) { goUp() }
                 .disabled(path.isEmpty)
                 .opacity(path.isEmpty ? 0.35 : 1)
                 .help(analyzeText("Go to parent", chinese: "返回上一级"))
@@ -401,7 +402,7 @@ struct AnalyzeView: View {
             .help(analyzeText("Return to the source list", chinese: "返回扫描位置列表"))
             ForEach(Array(path.enumerated()), id: \.element.id) { index, node in
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 8, weight: .semibold))
+                    .font(Airi.caption2Font.weight(.semibold))
                     .foregroundStyle(Airi.neutral400)
                 Button {
                     withAnimation(Airi.controlAnimation) { path = Array(path[...index]) }
@@ -551,7 +552,7 @@ struct AnalyzeView: View {
                     .font(Airi.bodyFont)
             }
             .foregroundStyle(Airi.neutral500)
-            .animation(.spring(response: 0.4, dampingFraction: 0.9), value: done)
+            .airiAnimation(.spring(response: 0.4, dampingFraction: 0.9), value: done)
             Text(L("Measuring big-file locations…"))
                 .font(Airi.captionFont)
                 .foregroundStyle(Airi.neutral500)
@@ -575,7 +576,7 @@ struct AnalyzeView: View {
                         .font(Airi.captionFont)
                         .foregroundStyle(Airi.neutral500)
                         .monospacedDigit()
-                        .animation(.spring(response: 0.4, dampingFraction: 0.9), value: progress.done)
+                        .airiAnimation(.spring(response: 0.4, dampingFraction: 0.9), value: progress.done)
                 }
             } else if scanning {
                 HStack(spacing: 6) {
@@ -588,7 +589,7 @@ struct AnalyzeView: View {
                 .font(Airi.captionFont)
                 .foregroundStyle(Airi.neutral500)
                 .monospacedDigit()
-                .animation(.spring(response: 0.4, dampingFraction: 0.9), value: selected.count)
+                .airiAnimation(.spring(response: 0.4, dampingFraction: 0.9), value: selected.count)
             Spacer()
             if !selected.isEmpty, deleteProgress == nil {
                 AiriButton(title: String(format: L("Delete %lld"), selected.count), icon: "trash.fill",
@@ -1134,48 +1135,68 @@ private struct EntryRow: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            // Select circle (the reference design's radio-style tick).
+            // Select circle (the reference design's radio-style tick). The
+            // 24pt frame keeps the glyph's hit target pointer-sized.
             Button(action: onToggle) {
                 Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
                     .font(.system(size: 15))
-                    .foregroundStyle(isSelected ? Airi.primary : Airi.neutral400)
+                    .foregroundStyle(isSelected ? Airi.primary : Airi.neutral500)
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            Image(nsImage: Self.cachedIcon(for: node.url.path))
-                .resizable()
-                .frame(width: 30, height: 30)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(node.label)
-                    .font(Airi.footnoteFont.weight(.medium))
-                    .foregroundStyle(Airi.neutral900)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                if node.sizePending {
-                    // Instant-listing placeholder — the real size streams in
-                    // from the background pass and this flips to "N items".
-                    Text(L("Measuring…"))
-                        .font(Airi.caption2Font)
-                        .foregroundStyle(Airi.neutral400)
-                } else if node.fileCount > 0 {
-                    Text(String(format: L("%lld items"), node.fileCount))
-                        .font(Airi.caption2Font)
-                        .foregroundStyle(Airi.neutral500)
+            .accessibilityLabel(Text(isSelected ? L("Deselect") : L("Select")))
+            .accessibilityValue(Text(node.label))
+
+            // Row body opens a folder; files are toggle-only (via the circle).
+            // A Button (not a tap gesture) so the row is reachable by keyboard
+            // and VoiceOver.
+            Button {
+                if node.isDirectory { onOpen() } else { onToggle() }
+            } label: {
+                HStack(spacing: 10) {
+                    Image(nsImage: Self.cachedIcon(for: node.url.path))
+                        .resizable()
+                        .frame(width: 30, height: 30)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(node.label)
+                            .font(Airi.footnoteFont.weight(.medium))
+                            .foregroundStyle(Airi.neutral900)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        if node.sizePending {
+                            // Instant-listing placeholder — the real size streams in
+                            // from the background pass and this flips to "N items".
+                            Text(L("Measuring…"))
+                                .font(Airi.caption2Font)
+                                .foregroundStyle(Airi.neutral500)
+                        } else if node.fileCount > 0 {
+                            Text(String(format: L("%lld items"), node.fileCount))
+                                .font(Airi.caption2Font)
+                                .foregroundStyle(Airi.neutral500)
+                                .monospacedDigit()
+                        }
+                    }
+                    Spacer(minLength: 8)
+                    Text(node.sizePending ? "…" : node.bytes.bytesFormatted)
+                        .font(Airi.footnoteFont.weight(.medium))
+                        .foregroundStyle(Airi.neutral700)
                         .monospacedDigit()
+                        .frame(minWidth: 72, alignment: .trailing)
+                    if node.isDirectory {
+                        Image(systemName: "chevron.right")
+                            .font(Airi.caption2Font.weight(.semibold))
+                            .foregroundStyle(hovering ? Airi.primary : Airi.neutral400)
+                    } else {
+                        Color.clear.frame(width: 10)
+                    }
                 }
+                .contentShape(Rectangle())
             }
-            Spacer(minLength: 8)
-            Text(node.sizePending ? "…" : node.bytes.bytesFormatted)
-                .font(Airi.footnoteFont.weight(.medium))
-                .foregroundStyle(Airi.neutral700)
-                .monospacedDigit()
-                .frame(minWidth: 72, alignment: .trailing)
-            if node.isDirectory {
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(hovering ? Airi.primary : Airi.neutral400)
-            } else {
-                Color.clear.frame(width: 10)
-            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(Text(node.label))
+            .accessibilityValue(Text(node.sizePending ? L("Measuring…") : node.bytes.bytesFormatted))
+            .accessibilityHint(Text(node.isDirectory ? L("Click to enter") : L("Toggle selection")))
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
@@ -1186,10 +1207,6 @@ private struct EntryRow: View {
         )
         .contentShape(Rectangle())
         .onHover { hovering = $0 }
-        .onTapGesture {
-            // Row body opens a folder; files are toggle-only (via the circle).
-            if node.isDirectory { onOpen() } else { onToggle() }
-        }
         .help(node.isDirectory ? L("Click to enter") : node.url.path)
     }
 }
@@ -1252,7 +1269,7 @@ private struct BubbleChart: View {
                         .foregroundStyle(Airi.neutral400)
                     Text(L("Nothing measurable in this folder"))
                         .font(Airi.captionFont)
-                        .foregroundStyle(Airi.neutral400)
+                        .foregroundStyle(Airi.neutral500)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -1272,7 +1289,7 @@ private struct BubbleChart: View {
                             y: offset.y + (bubble.y - bbox.minY) * scale)
                     }
                 }
-                .animation(Airi.cardAnimation, value: bubbles.map(\.id))
+                .airiAnimation(Airi.cardAnimation, value: bubbles.map(\.id))
             }
         }
         .clipped()
@@ -1287,6 +1304,7 @@ private struct BubbleChart: View {
         var onToggleSelection: () -> Void = {}
 
         @State private var hovering = false
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
         /// Selected nodes carry a solid white ring — same vocabulary as the
         /// list's filled check circle, so the two panes read as one state.
@@ -1298,52 +1316,53 @@ private struct BubbleChart: View {
 
         var body: some View {
             let d = max(8, bubble.r * 2 * scale)
-            VStack(spacing: 1) {
-                Image(systemName: bubble.node.isDirectory ? "folder.fill" : "doc.fill")
-                    .font(.system(size: max(11, min(d * 0.30, 24))))
-                    .foregroundStyle(.white.opacity(hovering ? 1 : 0.85))
-                if d > 52 {
-                    Text(bubble.node.label)
-                        .font(.system(size: max(8, min(11, d * 0.13))))
-                        .foregroundStyle(.white.opacity(0.9))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .padding(.horizontal, 5)
-                    // Size on the bubble — the whole point of the map is
-                    // comparing "what's big"; without the number you'd have
-                    // to cross-read the list.
-                    Text(bubble.node.bytes.bytesFormatted)
-                        .font(.system(size: max(8, min(10, d * 0.11))))
-                        .fontWeight(.medium)
-                        .foregroundStyle(.white.opacity(0.75))
-                        .monospacedDigit()
-                        .lineLimit(1)
-                        .padding(.horizontal, 5)
-                }
-            }
-            .frame(width: d, height: d)
-            .background(
-                Circle().fill(
-                    LinearGradient(colors: [Airi.primary.opacity(hovering ? 0.85 : 0.62),
-                                            Airi.primary600.opacity(hovering ? 0.95 : 0.8)],
-                                   startPoint: .topLeading, endPoint: .bottomTrailing)
-                )
-                .overlay(Circle().strokeBorder(
-                    isSelected ? Color.white.opacity(0.95)
-                        : carriesSelection ? Color.white.opacity(0.55)
-                        : Color.white.opacity(0.15),
-                    lineWidth: isSelected ? 2.5 : carriesSelection ? 1.5 : 1))
-                .shadow(color: Airi.primary.opacity(hovering ? 0.3 : 0.12),
-                        radius: hovering ? 10 : 5, y: 3)
-            )
-            .scaleEffect(hovering ? 1.04 : 1)
-            .contentShape(Circle())
-            .onHover { hovering = $0 }
-            .animation(Airi.controlAnimation, value: hovering)
-            .onTapGesture {
+            Button {
                 if bubble.node.isDirectory { onOpen() } else { onToggleSelection() }
+            } label: {
+                VStack(spacing: 1) {
+                    Image(systemName: bubble.node.isDirectory ? "folder.fill" : "doc.fill")
+                        .font(.system(size: max(11, min(d * 0.30, 24))))
+                        .foregroundStyle(.white)
+                    if d > 52 {
+                        Text(bubble.node.label)
+                            .font(.system(size: max(10, min(11, d * 0.13))))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .padding(.horizontal, 5)
+                        // Size on the bubble — the whole point of the map is
+                        // comparing "what's big"; without the number you'd have
+                        // to cross-read the list.
+                        Text(bubble.node.bytes.bytesFormatted)
+                            .font(Airi.caption2Font.weight(.medium))
+                            .foregroundStyle(.white.opacity(0.95))
+                            .monospacedDigit()
+                            .lineLimit(1)
+                            .padding(.horizontal, 5)
+                    }
+                }
+                .frame(width: d, height: d)
+                .background(
+                    // One solid accent fill. The deeper action blue keeps
+                    // white labels above 4.5:1; the pale tint failed contrast.
+                    Circle().fill(Airi.actionBlue)
+                        .brightness(hovering ? 0.06 : 0)
+                        .overlay(Circle().strokeBorder(
+                            isSelected ? Color.white.opacity(0.95)
+                                : carriesSelection ? Color.white.opacity(0.55)
+                                : Color.white.opacity(0.15),
+                            lineWidth: isSelected ? 2.5 : carriesSelection ? 1.5 : 1))
+                )
+                .contentShape(Circle())
             }
+            .buttonStyle(.plain)
+            .onHover { hovering = $0 }
+            .animation(Airi.motion(Airi.hoverAnimation, reduceMotion: reduceMotion), value: hovering)
             .help("\(bubble.node.url.lastPathComponent) · \(bubble.node.bytes.bytesFormatted)\(bubble.node.isDirectory ? " — \(L("Click to enter"))" : "")")
+            .accessibilityLabel(Text("\(bubble.node.label) · \(bubble.node.bytes.bytesFormatted)"))
+            .accessibilityHint(Text(bubble.node.isDirectory
+                                    ? L("Click to enter")
+                                    : (isSelected ? L("Deselect") : L("Select"))))
         }
     }
 

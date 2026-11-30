@@ -36,7 +36,7 @@ struct BrainTaskCard: View {
             if stage == .queued || stage == .running {
                 Text(task.createdAt, style: .timer)
                     .font(Airi.caption2Font)
-                    .foregroundStyle(Airi.neutral400)
+                    .foregroundStyle(Airi.neutral500)
                     .monospacedDigit()
                     .help(L("Elapsed time"))
             }
@@ -47,9 +47,12 @@ struct BrainTaskCard: View {
                     Image(systemName: "xmark.circle.fill")
                         .font(Airi.footnoteFont)
                         .foregroundStyle(Airi.neutral400)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .help(L("Cancel task"))
+                .accessibilityLabel(Text(L("Cancel task")))
             }
         }
         .padding(.horizontal, 12)

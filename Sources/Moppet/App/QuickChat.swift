@@ -315,7 +315,9 @@ struct QuickChatInputView: View {
                 .onSubmit { send() }
             CircleIconButton(icon: quick.active && draft.trimmingCharacters(
                 in: .whitespacesAndNewlines).isEmpty
-                ? "stop.fill" : "arrow.up.circle.fill") {
+                ? "stop.fill" : "arrow.up.circle.fill",
+                label: quick.active && draft.trimmingCharacters(
+                    in: .whitespacesAndNewlines).isEmpty ? L("Stop") : L("Send")) {
                 if quick.active && draft.trimmingCharacters(
                     in: .whitespacesAndNewlines).isEmpty {
                     quick.stop()

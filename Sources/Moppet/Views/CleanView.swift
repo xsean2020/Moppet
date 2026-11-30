@@ -51,6 +51,11 @@ private enum CleanViewCopy {
         "Actual space freed: %@": "实际释放空间：%@",
         "One or more outcomes are incomplete.": "仍有部分项目未完成。",
         "This item was selected, but no scanned paths currently match.": "已选中此类别，但当前扫描未发现匹配路径。",
+        "Search names or paths": "搜索名称或路径",
+        "Permanently remove · %@": "永久删除 · %@",
+        "Remove %lld items (%@)?": "移除 %1$lld 项（%2$@）？",
+        "%lld of %lld categories selected": "已选 %1$lld/%2$lld 个类别",
+        "%lld of %lld rules selected": "已选 %1$lld/%2$lld 条规则",
         "System & User": "系统与用户", "User Caches": "用户缓存",
         "User Logs": "用户日志", "Developer": "开发",
         "Xcode DerivedData": "Xcode 构建缓存", "iOS Device Support": "iOS 设备支持",
@@ -211,7 +216,7 @@ struct CleanView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 // Phase swaps cross-fade instead of hard-cutting. Cheap:
                 // the heavy review tree is only built in its own phase.
-                .animation(Airi.entranceCurve, value: viewModel.phase)
+                .airiAnimation(Airi.entranceCurve, value: viewModel.phase)
         }
         .background(Airi.pageBackground.opacity(0.001))
         .confirmationDialog(
@@ -308,7 +313,7 @@ struct CleanView: View {
                         .foregroundStyle(Airi.neutral500)
                 }
                 Spacer(minLength: 0)
-                CircleIconButton(icon: "xmark") { showConfirmationReview = false }
+                CircleIconButton(icon: "xmark", label: L("Close")) { showConfirmationReview = false }
             }
             .padding(Airi.space4)
             Divider().overlay(Airi.neutral200.opacity(0.5))
@@ -388,7 +393,7 @@ struct CleanView: View {
             ForEach(Array(workflowLabels.enumerated()), id: \.offset) { index, label in
                 HStack(spacing: 6) {
                     Image(systemName: index < step ? "checkmark.circle.fill" : "\(index + 1).circle")
-                        .font(.system(size: 13, weight: .medium))
+                        .font(Airi.bodyFont.weight(.medium))
                     Text(label)
                         .font(Airi.caption2Font.weight(index == step ? .semibold : .regular))
                         .lineLimit(1)
@@ -551,7 +556,7 @@ struct CleanView: View {
                     // page's contract where the eye lands after scanning rows.
                     Text(L("Read-only scan — files are removed only after you confirm"))
                         .font(Airi.caption2Font)
-                        .foregroundStyle(Airi.neutral400)
+                        .foregroundStyle(Airi.neutral500)
                         .multilineTextAlignment(.center)
                         .frame(maxWidth: .infinity)
                         .padding(.top, 2)
@@ -675,7 +680,7 @@ struct CleanView: View {
                 } label: {
                     HStack(spacing: 10) {
                         Image(systemName: section.section.icon)
-                            .font(.system(size: 13, weight: .medium))
+                            .font(Airi.bodyFont.weight(.medium))
                             .foregroundStyle(Airi.primary)
                             .frame(width: 28, height: 28)
                             .background(
@@ -693,7 +698,9 @@ struct CleanView: View {
                                 .lineLimit(2)
                                 .truncationMode(.tail)
                         }
-                        Spacer(minLength: Airi.space2)
+                        // Take the row's leftover width here so the count pill,
+                        // tri-state check and disclosure keep their space.
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .contentShape(Rectangle())
                 }
@@ -714,15 +721,16 @@ struct CleanView: View {
                     withAnimation(Airi.controlAnimation) { section.expanded.toggle() }
                 } label: {
                     Image(systemName: "chevron.down")
-                        .font(.system(size: 9, weight: .semibold))
+                        .font(Airi.caption2Font.weight(.semibold))
                         .foregroundStyle(Airi.neutral400)
                         // Rotate instead of swapping up/down — the glyph swap
                         // was abrupt; rotation animates with the same spring.
                         .rotationEffect(.degrees(section.expanded ? 180 : 0))
-                        .frame(width: 22, height: 22)
+                        .frame(width: 24, height: 24)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(Text(section.expanded ? L("Collapse") : L("Expand")))
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 11)
@@ -788,7 +796,7 @@ struct CleanView: View {
         // Out-of-scope rules recede instead of looking equally armed — but
         // stay legible: below ~0.7 the 10pt detail line disappears entirely.
         .opacity(itemState.selected ? 1 : 0.7)
-        .animation(Airi.hoverAnimation, value: itemState.selected)
+        .airiAnimation(Airi.hoverAnimation, value: itemState.selected)
     }
 
     // MARK: Configure — action bar
@@ -797,7 +805,7 @@ struct CleanView: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: Airi.space2) {
                 Image(systemName: "scope")
-                    .font(.system(size: 13, weight: .medium))
+                    .font(Airi.bodyFont.weight(.medium))
                     .foregroundStyle(Airi.neutral500)
                 Text(String(format: CleanViewCopy.text("%lld categories · %lld rules"),
                             viewModel.sections.filter { $0.items.contains(where: \.selected) }.count,
@@ -822,7 +830,7 @@ struct CleanView: View {
                         ForEach(viewModel.sections.filter { $0.items.contains(where: \.selected) }) { section in
                             HStack(spacing: 4) {
                                 Image(systemName: section.section.icon)
-                                    .font(.system(size: 9, weight: .medium))
+                                    .font(Airi.caption2Font.weight(.medium))
                                 Text(String(format: CleanViewCopy.text("%1$@ (%2$lld/%3$lld)"),
                                             CleanViewCopy.text(section.section.title),
                                             section.items.filter(\.selected).count,
@@ -905,8 +913,8 @@ struct CleanView: View {
             } label: {
                 Image(systemName: symbol)
                     .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(state == 0 ? Airi.neutral400 : Airi.primary)
-                    .frame(width: 22, height: 22)
+                    .foregroundStyle(state == 0 ? Airi.neutral500 : Airi.primary)
+                    .frame(width: 24, height: 24)
                     .background(
                         RoundedRectangle(cornerRadius: 6, style: .continuous)
                             .fill(state == 0 ? Color.clear
@@ -915,15 +923,12 @@ struct CleanView: View {
                     )
                     .overlay(
                         RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .strokeBorder(state == 0 ? Airi.neutral200 : Color.clear,
+                            .strokeBorder(state == 0 ? Airi.neutral400 : Color.clear,
                                           lineWidth: 1.5)
                     )
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .scaleEffect(hovering ? 1.08 : 1)
-            .animation(Airi.hoverAnimation, value: hovering)
-            .animation(Airi.hoverAnimation, value: state)
             .onHover { hovering = $0 }
             .help(sectionHint)
             .accessibilityLabel(Text(sectionHint))
@@ -969,7 +974,7 @@ struct CleanView: View {
             }
             .font(Airi.captionFont)
             .foregroundStyle(Airi.neutral500)
-            .animation(.spring(response: 0.4, dampingFraction: 0.9), value: viewModel.completedItems)
+            .airiAnimation(.spring(response: 0.4, dampingFraction: 0.9), value: viewModel.completedItems)
             AiriButton(title: L("Cancel"), icon: "xmark", variant: .secondary) {
                 viewModel.cancelScan()
             }
@@ -1057,6 +1062,9 @@ struct CleanView: View {
                     setVisibleFindingsSelected(true)
                 } label: {
                     Label(L("Select all"), systemImage: "checkmark.circle")
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 4)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.borderless)
                 .disabled(visibleReviewFindingIDs.isEmpty)
@@ -1064,6 +1072,9 @@ struct CleanView: View {
                     setVisibleFindingsSelected(false)
                 } label: {
                     Label(L("Deselect all"), systemImage: "circle")
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 4)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.borderless)
                 .disabled(visibleReviewFindingIDs.isEmpty)
@@ -1161,7 +1172,7 @@ struct CleanView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(String(format: L("%lld paths · %@"),
                                 viewModel.reviewCount, viewModel.reviewBytes.bytesFormatted))
-                        .font(.system(size: 17, weight: .medium))
+                        .font(Airi.titleFont)
                         .foregroundStyle(Airi.neutral950)
                     Text(trashNotice)
                         .font(Airi.captionFont)
@@ -1231,7 +1242,7 @@ struct CleanView: View {
             } label: {
                 HStack(spacing: Airi.space2) {
                     Image(systemName: isOpen ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 9, weight: .semibold))
+                        .font(Airi.caption2Font.weight(.semibold))
                         .foregroundStyle(Airi.neutral500)
                         .frame(width: 14)
                     Image(systemName: itemState.item.mode == .trash ? "trash" : "folder")
@@ -1239,7 +1250,7 @@ struct CleanView: View {
                         .foregroundStyle(Airi.primary.opacity(0.7))
                     VStack(alignment: .leading, spacing: 1) {
                         Text(itemState.item.name)
-                            .font(.system(size: 13))
+                            .font(Airi.bodyFont)
                             .foregroundStyle(Airi.neutral900)
                             .lineLimit(1)
                         Text(String(format: L("%1$@ · %2$lld of %3$lld paths"),
@@ -1343,7 +1354,7 @@ struct CleanView: View {
                 .foregroundStyle(Airi.neutral400)
             VStack(alignment: .leading, spacing: 1) {
                 Text(finding.lastPathComponent)
-                    .font(.system(size: 12))
+                    .font(Airi.captionFont)
                     .foregroundStyle(Airi.neutral900)
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -1378,7 +1389,7 @@ struct CleanView: View {
             }
             .font(.system(size: 14))
             .foregroundStyle(Airi.neutral700)
-            .animation(.spring(response: 0.4, dampingFraction: 0.9), value: viewModel.cleanProgressDone)
+            .airiAnimation(.spring(response: 0.4, dampingFraction: 0.9), value: viewModel.cleanProgressDone)
             Text(L("Trash-routed items are recoverable from the Trash"))
                 .font(Airi.captionFont)
                 .foregroundStyle(Airi.neutral500)
@@ -1399,7 +1410,7 @@ struct CleanView: View {
                                 Image(systemName: "checkmark.circle.fill")
                                     .foregroundStyle(Airi.success)
                                 Text(String(format: L("Freed %@"), viewModel.freedBytes.bytesFormatted))
-                                    .font(.system(size: 17, weight: .medium))
+                                    .font(Airi.titleFont)
                                     .foregroundStyle(Airi.neutral950)
                             }
                             Text(String(format: L("%lld items processed · %lld failed"),

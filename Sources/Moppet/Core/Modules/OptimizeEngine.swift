@@ -100,63 +100,63 @@ enum OptimizeEngine {
     static let catalog: [OptimizeTask] = [
         OptimizeTask(
             id: "finder-restart",
-            title: "Restart Finder",
-            detail: "Clears Finder cache & fixes UI glitches",
-            category: "Finder", requiresAdmin: false
+            title: L("Restart Finder"),
+            detail: L("Clears Finder cache & fixes UI glitches"),
+            category: L("Finder"), requiresAdmin: false
         ) {
             try await shell("killall Finder")
             return "Finder restarted"
         },
         OptimizeTask(
             id: "dock-restart",
-            title: "Restart Dock",
-            detail: "Refreshes Dock cache",
-            category: "Finder", requiresAdmin: false
+            title: L("Restart Dock"),
+            detail: L("Refreshes Dock cache"),
+            category: L("Finder"), requiresAdmin: false
         ) {
             try await shell("killall Dock")
             return "Dock restarted"
         },
         OptimizeTask(
             id: "dns-flush",
-            title: "Flush DNS Cache",
-            detail: "dscacheutil + killall -HUP mDNSResponder",
-            category: "Network", requiresAdmin: true
+            title: L("Flush DNS Cache"),
+            detail: L("dscacheutil + killall -HUP mDNSResponder"),
+            category: L("Network"), requiresAdmin: true
         ) {
             _ = try await shellWithAdmin("dscacheutil -flushcache; killall -HUP mDNSResponder")
             return "DNS cache flushed"
         },
         OptimizeTask(
             id: "spotlight-reindex",
-            title: "Rebuild Spotlight Index",
-            detail: "Reindexes the boot volume",
-            category: "Spotlight", requiresAdmin: true
+            title: L("Rebuild Spotlight Index"),
+            detail: L("Reindexes the boot volume"),
+            category: L("Spotlight"), requiresAdmin: true
         ) {
             _ = try await shellWithAdmin("mdutil -E /")
             return "Spotlight reindex requested"
         },
         OptimizeTask(
             id: "purge-memory",
-            title: "Purge Disk Cache",
-            detail: "Asks the kernel to drop clean pages (sudo purge)",
-            category: "Memory", requiresAdmin: true
+            title: L("Purge Disk Cache"),
+            detail: L("Asks the kernel to drop clean pages (sudo purge)"),
+            category: L("Memory"), requiresAdmin: true
         ) {
             _ = try await shellWithAdmin("purge")
             return "Purge completed"
         },
         OptimizeTask(
             id: "ds-store-network",
-            title: "Disable .DS_Store on Network Volumes",
-            detail: "defaults write DesktopServices",
-            category: "Finder", requiresAdmin: false
+            title: L("Disable .DS_Store on Network Volumes"),
+            detail: L("defaults write DesktopServices"),
+            category: L("Finder"), requiresAdmin: false
         ) {
             try await shell("defaults write com.apple.desktopservices DSDontWriteNetworkStores -bool true")
             return "Setting enabled"
         },
         OptimizeTask(
             id: "saved-state-cleanup",
-            title: "Remove Stale Saved State (30d+)",
-            detail: "Deletes app resume state older than 30 days",
-            category: "Maintenance", requiresAdmin: false
+            title: L("Remove Stale Saved State (30d+)"),
+            detail: L("Deletes app resume state older than 30 days"),
+            category: L("Maintenance"), requiresAdmin: false
         ) {
             let home = FileManager.default.homeDirectoryForCurrentUser
             let root = home.appendingPathComponent("Library/Saved Application State")
@@ -178,9 +178,9 @@ enum OptimizeEngine {
         },
         OptimizeTask(
             id: "health-diagnostics",
-            title: "Health Report",
-            detail: "Disk + memory + uptime summary",
-            category: "Diagnostics", requiresAdmin: false
+            title: L("Health Report"),
+            detail: L("Disk + memory + uptime summary"),
+            category: L("Diagnostics"), requiresAdmin: false
         ) {
             let disk = DiskInfo.snapshot()
             let mem = SystemStatus.memory

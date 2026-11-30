@@ -69,7 +69,7 @@ struct LaunchItemsView: View {
         SettingsCard(padding: 14) {
             HStack(spacing: Airi.space2) {
                 Image(systemName: "power")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(Airi.bodyFont.weight(.semibold))
                     .foregroundStyle(Airi.primary)
                     .frame(width: 28, height: 28)
                     .background(RoundedRectangle(cornerRadius: 7, style: .continuous)
@@ -82,12 +82,14 @@ struct LaunchItemsView: View {
                             .monospacedDigit()
                         Button { showHowItWorks.toggle() } label: {
                             Image(systemName: "info.circle")
-                                .font(.system(size: 11))
-                                .foregroundStyle(Airi.neutral400)
+                                .font(Airi.footnoteFont)
+                                .foregroundStyle(Airi.neutral500)
+                                .frame(width: 24, height: 24)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .help(L("How this works"))
+                        .accessibilityLabel(Text(L("How this works")))
                         .popover(isPresented: $showHowItWorks, arrowEdge: .bottom) {
                             howItWorksPopover
                         }
@@ -179,12 +181,12 @@ struct LaunchItemsView: View {
     private var footerNote: some View {
         HStack(spacing: 5) {
             Image(systemName: "info.circle")
-                .font(.system(size: 9))
+                .font(Airi.caption2Font)
             Text(L("newer apps may register via System Settings → Login Items"))
                 .font(Airi.caption2Font)
             Spacer(minLength: 0)
         }
-        .foregroundStyle(Airi.neutral400)
+        .foregroundStyle(Airi.neutral500)
         .padding(.leading, 2)
     }
 
@@ -222,7 +224,7 @@ struct LaunchItemsView: View {
     private func outcomeRow(_ outcome: LaunchItemsEngine.Outcome) -> some View {
         HStack(alignment: .top, spacing: 8) {
             Image(systemName: outcome.success ? "checkmark.circle.fill" : "xmark.octagon.fill")
-                .font(.system(size: 11))
+                .font(Airi.footnoteFont)
                 .foregroundStyle(outcome.success ? Airi.success : Airi.danger)
                 .padding(.top, 1)
             VStack(alignment: .leading, spacing: 1) {
@@ -329,7 +331,7 @@ private struct LaunchItemRow: View {
                         .lineLimit(1)
                     if item.scope.needsAdmin {
                         Image(systemName: "lock.fill")
-                            .font(.system(size: 8, weight: .semibold))
+                            .font(Airi.caption2Font.weight(.semibold))
                             .foregroundStyle(Airi.warning)
                             .help(L("Needs an administrator password to change"))
                     }

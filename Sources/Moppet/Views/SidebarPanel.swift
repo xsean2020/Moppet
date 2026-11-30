@@ -64,7 +64,7 @@ struct SidebarPanel: View {
             MoppetLogo(size: 20)
                 .foregroundStyle(PrototypeShell.ink)
             Text("Moppet")
-                .font(.system(size: 13, weight: .semibold))
+                .font(Airi.bodyFont.weight(.semibold))
                 .foregroundStyle(PrototypeShell.ink)
             Spacer(minLength: 0)
         }
@@ -82,7 +82,7 @@ struct SidebarPanel: View {
             VStack(alignment: .leading, spacing: 0) {
                 if !row.label.isEmpty {
                     Text(row.label)
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(Airi.footnoteFont.weight(.semibold))
                         .foregroundStyle(contrast == .increased ? PrototypeShell.ink : PrototypeShell.muted)
                         .padding(.leading, Airi.sidebarRowPadding)
                         .padding(.bottom, Airi.space1)
@@ -146,7 +146,7 @@ struct SidebarPanel: View {
             .accessibilityLabel(Text(toggleTitle))
             .help(toggleTitle)
         }
-        .font(.system(size: 11))
+        .font(Airi.footnoteFont)
         .foregroundStyle(contrast == .increased ? PrototypeShell.ink : PrototypeShell.muted)
         .padding(.horizontal, Airi.sidebarEdgeInset)
         .padding(.vertical, 5)
@@ -217,7 +217,7 @@ private struct SidebarRowButton: View {
                             .foregroundStyle(isActive ? Color.accentColor : PrototypeShell.muted)
                     } else {
                         Image(systemName: icon)
-                            .font(.system(size: 13, weight: .medium))
+                            .font(Airi.bodyFont.weight(.medium))
                             .symbolRenderingMode(.monochrome)
                             .foregroundStyle(isActive ? Color.accentColor : PrototypeShell.muted)
                     }

@@ -133,13 +133,13 @@ struct BrainGrowthCard: View {
                 }
                 if !skillNames.isEmpty {
                     Text(L("Skills") + ": " + skillNames.joined(separator: " · "))
-                        .font(.system(size: 10))
+                        .font(Airi.caption2Font)
                         .foregroundStyle(Airi.neutral500)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 if !memoryCues.isEmpty {
                     Text(L("Memories") + ": " + memoryCues.joined(separator: " · "))
-                        .font(.system(size: 10))
+                        .font(Airi.caption2Font)
                         .foregroundStyle(Airi.neutral500)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -205,7 +205,7 @@ struct BrainGrowthCard: View {
                                     .foregroundStyle(Airi.neutral900)
                                     .fixedSize(horizontal: false, vertical: true)
                                 Text("[\(lesson.intent.rawValue)] " + lesson.cue)
-                                    .font(.system(size: 10))
+                                    .font(Airi.caption2Font)
                                     .foregroundStyle(Airi.neutral500)
                                     .fixedSize(horizontal: false, vertical: true)
                             }
@@ -228,6 +228,7 @@ struct BrainGrowthCard: View {
                             .buttonStyle(.borderless)
                             .disabled(isProcessing)
                             .help(L("Forget this lesson"))
+                            .accessibilityLabel(Text(L("Forget this lesson")))
                         }
                     }
                 }
@@ -347,7 +348,7 @@ private struct NumberSettingRow: View {
                     .font(Airi.captionFont)
                     .foregroundStyle(Airi.neutral700)
                 Text(subtitle)
-                    .font(.system(size: 10))
+                    .font(Airi.caption2Font)
                     .foregroundStyle(Airi.neutral500)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -368,7 +369,7 @@ private struct NumberSettingRow: View {
                 if let unit {
                     Text(unit)
                         .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(Airi.neutral400)
+                        .foregroundStyle(Airi.neutral500)
                 }
                 Stepper("", value: $value, in: range, step: step)
                     .labelsHidden()
@@ -425,7 +426,7 @@ struct GrowthStatsTable: View {
                 Divider().overlay(Airi.neutral200.opacity(0.6))
                 Text(footer)
                     .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(Airi.neutral400)
+                    .foregroundStyle(Airi.neutral500)
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .textSelection(.enabled)
@@ -454,8 +455,8 @@ struct GrowthStatsTable: View {
             Text(L("Usage"))
                 .frame(width: barColumn, alignment: .leading)
         }
-        .font(.system(size: 10, weight: .semibold))
-        .foregroundStyle(Airi.neutral400)
+        .font(Airi.caption2Font.weight(.semibold))
+        .foregroundStyle(Airi.neutral500)
         .textCase(.uppercase)
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
@@ -465,7 +466,7 @@ struct GrowthStatsTable: View {
         HStack(spacing: 8) {
             HStack(spacing: 6) {
                 Image(systemName: item.icon)
-                    .font(.system(size: 10, weight: .medium))
+                    .font(Airi.caption2Font.weight(.medium))
                     .foregroundStyle(Airi.neutral400)
                     .frame(width: 14)
                 Text(item.title)
@@ -484,7 +485,7 @@ struct GrowthStatsTable: View {
                     Text(suffix)
                         .font(.system(size: 10, design: .rounded))
                         .monospacedDigit()
-                        .foregroundStyle(Airi.neutral400)
+                        .foregroundStyle(Airi.neutral500)
                         .lineLimit(1)
                         .minimumScaleFactor(0.85)
                 }
@@ -510,7 +511,7 @@ struct GrowthStatsTable: View {
                     Capsule()
                         .fill(clamped > 0.9 ? Airi.danger : Airi.primary)
                         .frame(width: max(3, geo.size.width * clamped))
-                        .animation(.easeOut(duration: 0.35), value: clamped)
+                        .airiAnimation(.easeOut(duration: 0.35), value: clamped)
                 }
             }
         }

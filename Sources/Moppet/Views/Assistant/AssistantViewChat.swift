@@ -52,10 +52,11 @@ extension AssistantView {
                     .padding(.trailing, Airi.space3)
                     .padding(.bottom, Airi.space2)
                     .help(L("Back to bottom"))
+                    .accessibilityLabel(Text(L("Back to bottom")))
                     .transition(.opacity.combined(with: .scale(scale: 0.8)))
                 }
             }
-            .animation(Airi.controlAnimation, value: autoFollow)
+            .airiAnimation(Airi.controlAnimation, value: autoFollow)
             .onAppear { scrollProxy = proxy }
             .onChange(of: displayItems.count) { _, _ in scrollToLatest(proxy) }
             .onChange(of: displayStreamingText) { _, newValue in
@@ -206,7 +207,7 @@ extension AssistantView {
         return VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Text(preview == nil ? PetIdentity.name : "Moppet")
-                    .font(.system(size: 11, weight: .medium))
+                    .font(Airi.footnoteFont.weight(.medium))
                     .foregroundStyle(PrototypeShell.muted)
                 Spacer()
                 Button {
@@ -253,7 +254,7 @@ extension AssistantView {
                 }
                 Text(L("writing"))
                     .font(Airi.caption2Font)
-                    .foregroundStyle(Airi.neutral400)
+                    .foregroundStyle(Airi.neutral500)
             }
         }
         .padding(.horizontal, 12)
@@ -381,7 +382,7 @@ extension AssistantView {
             VStack(alignment: .leading, spacing: 4) {
                 Label(callID == "user" ? L("attached image") : "view_image",
                       systemImage: callID == "user" ? "photo" : "eye")
-                    .font(.system(size: 10, weight: .medium))
+                    .font(Airi.caption2Font.weight(.medium))
                     .foregroundStyle(Airi.neutral500)
                 if let image = NSImage(contentsOfDataURL: dataURL) {
                     Image(nsImage: image)
@@ -389,7 +390,11 @@ extension AssistantView {
                         .aspectRatio(contentMode: .fit)
                         .frame(maxWidth: 240, maxHeight: 180)
                         .clipShape(RoundedRectangle(cornerRadius: Airi.radiusCard, style: .continuous))
+                        .contentShape(Rectangle())
                         .onTapGesture { openImageDataURL(dataURL) }
+                        .accessibilityLabel(Text(L("Attached image")))
+                        .accessibilityAddTraits(.isButton)
+                        .accessibilityAction { openImageDataURL(dataURL) }
                 } else {
                     Text(L("(unreadable image)"))
                         .font(Airi.captionFont)
@@ -429,7 +434,7 @@ extension AssistantView {
                 if let usageTokens {
                     Text("\(usageTokens) tk")
                         .font(Airi.caption2Font)
-                        .foregroundStyle(Airi.neutral400)
+                        .foregroundStyle(Airi.neutral500)
                         .monospacedDigit()
                 }
             }
@@ -550,6 +555,7 @@ extension AssistantView {
                 }
                 .buttonStyle(.plain)
                 .help(inboxExpanded ? L("Collapse") : L("Expand"))
+                .accessibilityLabel(Text(inboxExpanded ? L("Collapse") : L("Expand")))
                 Button(L("Got it")) {
                     TaskLedger.shared.acknowledge(ids: attention.map(\.id))
                 }
@@ -571,7 +577,7 @@ extension AssistantView {
                         Spacer(minLength: 0)
                         Text(L10n.relativeDate(record.endedAt ?? record.submittedAt))
                             .font(Airi.caption2Font)
-                            .foregroundStyle(Airi.neutral400)
+                            .foregroundStyle(Airi.neutral500)
                         Button(L("Retry")) {
                             if store.scheduler.retry(taskID: record.id) != nil {
                                 TaskLedger.shared.acknowledge(ids: [record.id])
@@ -585,7 +591,7 @@ extension AssistantView {
                 if attention.count > 12 {
                     Text("… +\(attention.count - 12)")
                         .font(Airi.caption2Font)
-                        .foregroundStyle(Airi.neutral400)
+                        .foregroundStyle(Airi.neutral500)
                 }
             }
         }
@@ -712,73 +718,37 @@ extension AssistantView {
 
     var chatComposer: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if !chatSlashMatches.isEmpty { slashPalette(workspaceMode: false) }
-            if !attachments.isEmpty { attachmentChips }
-            TextField(PrototypeShell.text("Message the assistant…", "向助手发送消息…"),
-                      text: $draft, axis: .vertical)
-                .textFieldStyle(.plain)
-                .font(Airi.bodyFont)
-                .lineLimit(1...3)
-                .padding(.horizontal, 2)
-                .focused($inputFocused)
-                .accessibilityLabel(Text(PrototypeShell.text("Message", "消息")))
-                .onKeyPress(.return, phases: .down) { press in
-                    if press.modifiers.contains(.shift) { return .ignored }
-                    sendChat()
-                    return .handled
-                }
-                .onSubmit { sendChat() }
-            chatAgentControlsRow
-            capabilitiesRow(workspaceMode: false)
-            HStack(spacing: 10) {
-                if displayIsWorking || (!displayIsWorking && preview == nil
-                    && !store.scheduler.pendingPerson.isEmpty) {
-                    Button {
-                        guard preview == nil else { return }
-                        store.scheduler.resumeTasksAcrossSessions()
-                        if brain.isRunning { brain.cancel() }
-                    } label: {
-                        Label(PrototypeShell.text("Stop", "停止"), systemImage: "stop.fill")
-                            .font(Airi.footnoteFont.weight(.medium))
-                            .foregroundStyle(PrototypeShell.danger)
-                            .padding(.horizontal, 8)
-                            .frame(minHeight: 30)
-                            .background(assistantControlFill, in: RoundedRectangle(cornerRadius: 7))
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .help(PrototypeShell.text(
-                        "Stop this conversation and its queued follow-ups; parallel tasks continue",
-                        "停止当前对话及其排队追问；并行任务继续运行"))
-                }
-                Spacer(minLength: 8)
-                Button { pickImageAttachment() } label: {
-                    Image(systemName: "paperclip")
-                        .font(Airi.footnoteFont)
-                        .foregroundStyle(PrototypeShell.muted)
-                        .frame(width: 30, height: 30)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .disabled(attachments.count >= 4)
-                .help(L("Attach image (or drag & drop / paste)"))
-                .accessibilityLabel(Text(PrototypeShell.text("Attach image", "添加图片")))
-                chatSendButton
-            }
             if !chatSettings.isConfigured {
-                Text(chatComposerHint)
-                    .font(Airi.caption2Font)
-                    .foregroundStyle(PrototypeShell.muted)
-                    .fixedSize(horizontal: false, vertical: true)
+                assistantComposerHint(chatComposerHint, warning: true)
             }
-        }
-        .padding(14)
-        .background(assistantComposerFill,
-                    in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(assistantComposerBorder, lineWidth: 1)
-                .allowsHitTesting(false)
+            chatComposerOptions
+            VStack(alignment: .leading, spacing: 0) {
+                if !chatSlashMatches.isEmpty {
+                    slashPalette(workspaceMode: false)
+                        .padding(.horizontal, 6)
+                        .padding(.top, 6)
+                }
+                if !attachments.isEmpty {
+                    attachmentChips
+                        .padding(.horizontal, 12)
+                        .padding(.top, 8)
+                }
+                assistantComposerField(
+                    PrototypeShell.text("Message the assistant…", "向助手发送消息…"),
+                    text: $draft,
+                    lines: 1...6,
+                    accessibility: PrototypeShell.text("Message", "消息"),
+                    onSend: sendChat)
+                chatComposerActions
+            }
+            .background(assistantComposerFill,
+                        in: RoundedRectangle(cornerRadius: assistantComposerRadius, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: assistantComposerRadius, style: .continuous)
+                    .strokeBorder(assistantComposerBorder, lineWidth: inputFocused ? 1.5 : 1)
+                    .allowsHitTesting(false)
+            }
+            .shadow(color: Color.black.opacity(0.05), radius: 10, y: 3)
         }
         .frame(maxWidth: assistantColumnWidth)
         .frame(maxWidth: .infinity)
@@ -798,17 +768,91 @@ extension AssistantView {
         }
     }
 
+    /// Pickers live in a quiet strip above the card, so the field below owns the
+    /// whole card and reads as the writing surface.
+    private var chatComposerOptions: some View {
+        HStack(spacing: 2) {
+            chatModelMenu
+            chatSettingsButton
+            composerToolbarDivider
+            skillMenu(workspaceMode: false)
+            manageCapabilitiesButton
+        }
+        .padding(.horizontal, 4)
+        .padding(.vertical, 3)
+        .background(assistantControlFill,
+                    in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    /// Only the actions that finish a message stay in the card, bottom-right.
+    private var chatComposerActions: some View {
+        HStack(spacing: 2) {
+            Spacer(minLength: 8)
+            if showsStopButton {
+                chatStopButton
+            }
+            AssistantComposerIconButton(
+                systemName: "paperclip",
+                help: L("Attach image (or drag & drop / paste)"),
+                accessibilityLabel: PrototypeShell.text("Attach image", "添加图片")) {
+                pickImageAttachment()
+            }
+            .disabled(attachments.count >= 4)
+            chatSendButton
+        }
+        .padding(.horizontal, 8)
+        .padding(.top, 2)
+        .padding(.bottom, 8)
+    }
+
+    private var chatSettingsButton: some View {
+        AssistantComposerIconButton(
+            systemName: "slider.horizontal.3",
+            help: PrototypeShell.text("Chat model and sandbox settings", "Chat 模型与沙盒设置")) {
+            showingAgentSettings.toggle()
+        }
+        .popover(isPresented: $showingAgentSettings, arrowEdge: .top) { agentSettings }
+    }
+
+    var manageCapabilitiesButton: some View {
+        AssistantComposerIconButton(
+            systemName: "puzzlepiece.extension",
+            help: PrototypeShell.text("Skills and MCP servers", "技能与 MCP 服务器"),
+            accessibilityLabel: PrototypeShell.text("Manage capabilities", "管理能力")) {
+            page = .capabilities
+        }
+    }
+
+    private var showsStopButton: Bool {
+        displayIsWorking || (!displayIsWorking && preview == nil
+            && !store.scheduler.pendingPerson.isEmpty)
+    }
+
+    private var chatStopButton: some View {
+        AssistantComposerIconButton(
+            systemName: "stop.fill",
+            help: PrototypeShell.text(
+                "Stop this conversation and its queued follow-ups; parallel tasks continue",
+                "停止当前对话及其排队追问；并行任务继续运行"),
+            tint: PrototypeShell.danger) {
+            guard preview == nil else { return }
+            store.scheduler.resumeTasksAcrossSessions()
+            if brain.isRunning { brain.cancel() }
+        }
+    }
+
     private var chatSendButton: some View {
         assistantAction("assistant.chat.send", action: sendChat) {
-            PrototypeIcon(name: .send, size: 16)
-                .foregroundStyle(.white)
-                .frame(width: 34, height: 34)
-                .background(canSendChat ? Airi.actionBlue : Airi.neutral500, in: Circle())
-                .contentShape(Circle())
+            AssistantComposerSendGlyph(enabled: canSendChat)
         }
         .disabled(!canSendChat)
-        .help(L("Send"))
+        .help(canSendChat
+              ? L("Send")
+              : PrototypeShell.text("Write a message first. Commands starting with / work without a model.",
+                                    "先输入消息；以 / 开头的命令无需模型也可使用。"))
         .accessibilityLabel(L("Send"))
+        .accessibilityHint(canSendChat ? "" : PrototypeShell.text("Disabled until there is a message",
+                                                                  "输入消息后才可发送"))
     }
 
     var canSendChat: Bool {
@@ -880,59 +924,20 @@ extension AssistantView {
                 "请在设置 → AI 服务商中配置模型；本地 /命令仍可使用。")
         }
         return PrototypeShell.text(
-            "Normal chat uses tools within the sandbox and approvals · ⌘ / Ctrl + Enter to send",
-            "普通聊天使用沙盒与审批约束下的工具 · ⌘ / Ctrl + Enter 发送")
+            "Normal chat uses tools within the sandbox and approvals · Enter to send, Shift + Enter for a new line",
+            "普通聊天使用沙盒与审批约束下的工具 · Enter 发送，Shift + Enter 换行")
     }
 
-    // MARK: - Composer control rows (prototype agent + capability rows)
+    // MARK: - Composer control chips (prototype agent + capability rows)
 
-    @ViewBuilder
-    var chatAgentControlsRow: some View {
-        HStack(spacing: 6) {
-            chatModelMenu
-            Spacer(minLength: 0)
-            Button {
-                showingAgentSettings.toggle()
-            } label: {
-                PrototypeIcon(name: .settings, size: 13)
-                    .foregroundStyle(PrototypeShell.muted)
-                    .frame(width: 28, height: 28)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help(PrototypeShell.text("Chat model and sandbox settings", "Chat 模型与沙盒设置"))
-            .accessibilityLabel(PrototypeShell.text("Chat model and sandbox settings", "Chat 模型与沙盒设置"))
-            .popover(isPresented: $showingAgentSettings, arrowEdge: .top) { agentSettings }
+    var workAddFolderButton: some View {
+        AssistantComposerIconButton(
+            systemName: "folder.badge.plus",
+            help: PrototypeShell.text("Grant another real project directory", "授权另一个真实项目目录"),
+            accessibilityLabel: PrototypeShell.text("Add folder", "添加目录")) {
+            openWorkRootPanel()
         }
-        .padding(4)
-        .background(assistantControlFill,
-                    in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-    }
-
-    @ViewBuilder
-    func agentControlsRow(workspaceMode: Bool) -> some View {
-        ScrollView(.horizontal, showsIndicators: true) {
-            HStack(spacing: 10) {
-                if workspaceMode {
-                    workModelMenu
-                    workReasoningControl
-                    Button(action: openWorkRootPanel) {
-                        Label(PrototypeShell.text("Add folder", "添加目录"), systemImage: "folder.badge.plus")
-                            .font(Airi.captionFont)
-                            .foregroundStyle(PrototypeShell.muted)
-                            .padding(.horizontal, 6)
-                            .frame(minHeight: 28)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(wsStore.activeProject == nil)
-                    .help(PrototypeShell.text("Grant another real project directory", "授权另一个真实项目目录"))
-                }
-            }
-        }
-        .padding(4)
-        .background(assistantControlFill,
-                    in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .disabled(wsStore.activeProject == nil)
     }
 
     private var chatModelMenu: some View {
@@ -965,7 +970,7 @@ extension AssistantView {
                                       "服务商与模型仅保存于当前 Chat 会话。"))
     }
 
-    private var workModelMenu: some View {
+    var workModelMenu: some View {
         let config = currentWorkConfiguration
         let options = workModelOptions(for: config)
         return ChipPicker(label: {
@@ -1026,73 +1031,7 @@ extension AssistantView {
         return options
     }
 
-    private var workReasoningControl: some View {
-        Button {} label: {
-            HStack(spacing: 4) {
-                Text(PrototypeShell.text("Reasoning", "推理"))
-                Text(PrototypeShell.text("Provider default", "服务商默认"))
-                PrototypeIcon(name: .chevrondown, size: 10)
-            }
-            .font(Airi.captionFont).foregroundStyle(PrototypeShell.muted)
-            .padding(.horizontal, 6)
-            .frame(minHeight: 28)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .disabled(true)
-        .help("当前模型接口未提供推理档位")
-        .accessibilityHint("当前模型接口未提供推理档位")
-    }
-
-    private var modelMenu: some View { chatModelMenu }
-
-    @ViewBuilder
-    private func reasoningMenu(workspaceMode: Bool) -> some View {
-        if workspaceMode { workReasoningControl }
-        else {
-            Button {} label: {
-                HStack(spacing: 4) {
-                    Text(PrototypeShell.text("Reasoning", "推理"))
-                    Text(PrototypeShell.text("Provider default", "服务商默认"))
-                }
-                .font(Airi.captionFont).foregroundStyle(PrototypeShell.muted)
-            }
-            .buttonStyle(.plain)
-            .disabled(true)
-            .help("当前模型接口未提供推理档位")
-            .accessibilityHint("当前模型接口未提供推理档位")
-        }
-    }
-
-    /// 原型 cap-composer 行：Skill 选择 / MCP 工具选择 / 连接计数 / 管理能力。
-    @ViewBuilder
-    func capabilitiesRow(workspaceMode: Bool) -> some View {
-        ScrollView(.horizontal, showsIndicators: true) {
-            HStack(spacing: 10) {
-                skillMenu(workspaceMode: workspaceMode)
-                mcpMenu(workspaceMode: workspaceMode)
-                HStack(spacing: 4) {
-                    Text("MCP \(mcp.connectedCount) 已连接")
-                        .font(Airi.captionFont)
-                        .foregroundStyle(PrototypeShell.muted)
-                }
-                .help(PrototypeShell.text("Connect servers in Skills & MCP", "在 Skills 与 MCP 页连接服务器"))
-                Button {
-                    page = .capabilities
-                } label: {
-                    Text(PrototypeShell.text("Manage capabilities", "管理能力"))
-                        .font(Airi.captionFont.weight(.medium))
-                        .foregroundStyle(Airi.primary)
-                        .padding(.horizontal, 6)
-                        .frame(minHeight: 28)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            }
-        }
-    }
-
-    private func skillMenu(workspaceMode: Bool) -> some View {
+    func skillMenu(workspaceMode: Bool) -> some View {
         ChipPicker(label: {
             AnyView(HStack(spacing: 4) {
                 PrototypeIcon(name: .code, size: 12)
@@ -1132,37 +1071,6 @@ extension AssistantView {
               : PrototypeShell.text("Pick a reusable skill", "选择可复用技能"))
     }
 
-    private func mcpMenu(workspaceMode: Bool) -> some View {
-        var items: [ChipPicker.Item] = [ChipPicker.Item(
-            id: "", title: PrototypeShell.text("MCP tools unavailable in Work", "Work 暂不支持 MCP 工具"),
-            selected: true, disabled: true)]
-        if !workspaceMode {
-            items = [ChipPicker.Item(
-                id: "", title: PrototypeShell.text("MCP · Workspace only", "MCP · 仅 Workspace"),
-                selected: true, disabled: true)]
-        }
-        return ChipPicker(label: {
-            AnyView(HStack(spacing: 4) {
-                PrototypeIcon(name: .box, size: 12)
-                    .foregroundStyle(PrototypeShell.muted)
-                Text(mcpMenuTitle(workspaceMode))
-                    .font(Airi.captionFont)
-                    .foregroundStyle(PrototypeShell.muted)
-                    .lineLimit(1)
-                PrototypeIcon(name: .chevrondown, size: 10)
-                    .foregroundStyle(PrototypeShell.muted)
-            }
-            .padding(.horizontal, 6)
-            .frame(minHeight: 28)
-            .contentShape(Rectangle()))
-        }, items: items, onSelect: { _ in })
-        .disabled(true)
-        .help(workspaceMode
-              ? PrototypeShell.text("Work tasks cannot execute MCP tools yet.", "Work 任务目前不能执行 MCP 工具。")
-              : PrototypeShell.text("MCP tools are unavailable in Chat.", "Chat 中不可使用 MCP 工具。"))
-    }
-
-
     // MARK: - Selection helpers
 
     private func setSelection(workspaceMode: Bool, _ mutate: (inout CapabilitySelection) -> Void) {
@@ -1192,12 +1100,6 @@ extension AssistantView {
             return PrototypeShell.text("Previous skill out of scope", "原 Skill 已停用或超出范围")
         }
         return skill.name
-    }
-
-    private func mcpMenuTitle(_ workspaceMode: Bool) -> String {
-        workspaceMode
-            ? PrototypeShell.text("MCP unavailable", "MCP 暂不可用")
-            : "MCP · \(PrototypeShell.text("Workspace only", "仅 Workspace"))"
     }
 
     var selectedWorkspaceTaskIsActive: Bool {
