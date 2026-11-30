@@ -134,7 +134,7 @@ enum PageRenderProbe {
             let workspace = AssistantPreviewFixtures.makeWorkspaceStore(in: root)
             AssistantView.debugForceWorkspace = page != "assistant-capabilities"
             AssistantView.debugForceCapabilities = page == "assistant-capabilities"
-            AssistantView.debugSeedWorkspaceTasks = false
+            AssistantView.debugSeedWorkspaceTasks = page == "assistant-inspector"
             AssistantView.debugOpenDirectoryManager = page == "assistant-directory"
             AssistantView.debugInspectorTabOverride = page == "assistant-inspector" ? "terminal" : nil
             if ["assistant-workspace", "assistant-directory", "assistant-inspector"].contains(page) {
