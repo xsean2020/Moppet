@@ -125,12 +125,6 @@ extension AssistantView {
             .padding(12)
             .id("brain-streaming")
         }
-        if preview == nil, let toolLine = brain.lastToolLine, displayIsWorking {
-            Text(toolLine)
-                .font(Airi.monoCaption2Font)
-                .foregroundStyle(Airi.neutral500)
-                .id("brain-tool")
-        }
         if let error = displayError {
             let cancelled = error == "cancelled"
             Label(cancelled ? L("Turn cancelled") : error,
@@ -153,12 +147,14 @@ extension AssistantView {
             } else {
                 markdownBubble(content)
             }
-        case .reasoning(let summary):
-            reasoningBlock(summary, index: index)
-        case .functionCall(let callID, let name, let arguments):
-            toolCallChip(callID: callID, name: name, arguments: arguments)
-        case .functionCallOutput(_, let output):
-            toolResultBlock(output, isError: output.hasPrefix("error:"), index: index)
+        case .reasoning:
+            // Chat stays on the answer: the reasoning chain and tool calls are
+            // deliberately not rendered here (Work shows them as a disclosure).
+            EmptyView()
+        case .functionCall:
+            EmptyView()
+        case .functionCallOutput:
+            EmptyView()
         case .plan(let steps):
             planCard(steps)
         case .imageItem(let callID, let dataURL):
@@ -265,93 +261,6 @@ extension AssistantView {
                 .fill(PrototypeShell.surface.opacity(0.8))
                 .strokeBorder(Airi.primary.opacity(0.3), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
         )
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func reasoningBlock(_ summary: String, index: Int) -> some View {
-        let isExpanded = expandedReasoning.contains(index)
-        return VStack(alignment: .leading, spacing: 2) {
-            Button {
-                if isExpanded { expandedReasoning.remove(index) }
-                else { expandedReasoning.insert(index) }
-            } label: {
-                Label(L("Reasoning"), systemImage: "lightbulb")
-                    .font(Airi.caption2Font)
-                    .foregroundStyle(Airi.neutral400)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            if isExpanded {
-                Text(summary)
-                    .font(Airi.footnoteFont)
-                    .foregroundStyle(Airi.neutral500)
-                    .textSelection(.enabled)
-            }
-        }
-        .padding(.horizontal, 12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func toolCallChip(callID: String, name: String, arguments: String) -> some View {
-        let tool = AssistantToolProjection.presentation(
-            callID: callID, items: displayItems,
-            isWorking: displayIsWorking, lastError: displayError)
-            ?? AssistantToolPresentation(callID: callID, name: name, arguments: arguments,
-                                         output: nil, isWorking: false, lastError: nil)
-        return HStack(spacing: 8) {
-            Image(systemName: tool.status.symbol)
-                .font(Airi.caption2Font)
-            Text(name)
-                .font(Airi.footnoteFont.weight(.medium))
-                .foregroundStyle(PrototypeShell.ink)
-            Text(tool.status.label)
-                .font(Airi.caption2Font)
-            Spacer(minLength: 0)
-        }
-        .foregroundStyle(tool.status.tint)
-        .padding(.vertical, 2)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .help(arguments)
-    }
-
-    private func toolResultBlock(_ output: String, isError: Bool, index: Int) -> some View {
-        let isExpanded = expandedOutputs.contains(index)
-        let interrupted = output.hasPrefix("error: task cancelled")
-        return VStack(alignment: .leading, spacing: 3) {
-            Label(interrupted ? PrototypeShell.text("Interrupted", "已中断")
-                  : isError ? L("failed") : L("output"),
-                  systemImage: interrupted ? "stop.circle" : isError ? "xmark.octagon" : "checkmark.circle")
-                .font(Airi.caption2Font.weight(.medium))
-                .foregroundStyle(interrupted ? PrototypeShell.muted : isError ? Airi.danger : Airi.success)
-            if output.count > 120 || output.components(separatedBy: .newlines).count > 3 {
-                Markdown(output)
-                    .markdownTheme(.basic)
-                    .markdownTextStyle {
-                        FontSize(11)
-                        ForegroundColor(interrupted ? PrototypeShell.muted : isError ? Airi.danger : Airi.neutral700)
-                    }
-                    .textSelection(.enabled)
-                    .lineLimit(isExpanded ? nil : 3)
-                Button {
-                    if isExpanded { expandedOutputs.remove(index) }
-                    else { expandedOutputs.insert(index) }
-                } label: {
-                    Text(isExpanded ? L("Show less") : L("Show more"))
-                        .font(Airi.caption2Font)
-                        .foregroundStyle(Airi.primary)
-                }
-                .buttonStyle(.plain)
-            } else {
-                Markdown(output)
-                    .markdownTheme(.basic)
-                    .markdownTextStyle {
-                        FontSize(11)
-                        ForegroundColor(interrupted ? PrototypeShell.muted : isError ? Airi.danger : Airi.neutral700)
-                    }
-                    .textSelection(.enabled)
-            }
-        }
-        .padding(.vertical, 4)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 

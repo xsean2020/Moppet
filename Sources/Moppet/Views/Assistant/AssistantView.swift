@@ -108,9 +108,12 @@ struct AssistantView: View {
     @State var workNotices: [String: [ChatNotice]] = [:]
     @State var autoFollow = true
     @State var scrollProxy: ScrollViewProxy?
-    @State var expandedOutputs: Set<Int> = []
     @State var expandedTaskResults: Set<String> = []
-    @State var expandedReasoning: Set<Int> = []
+    @State var expandedWorkProcess: Set<String> = []
+    /// Per-project disclosure in the Work sidebar: nil → active project opens.
+    @State var projectExpansion: [String: Bool] = [:]
+    /// Projects whose long task list is fully expanded in the sidebar.
+    @State var expandedProjectTaskLists: Set<String> = []
     @State var taskStripExpanded = true
     @State var inboxExpanded = false
     @State var showingAgentSettings = false
@@ -483,8 +486,6 @@ struct AssistantView: View {
         }
         .onChange(of: store.currentSessionID) { _, _ in
             notices = []
-            expandedOutputs = []
-            expandedReasoning = []
             expandedTaskResults = []
             autoFollow = true
             Task { @MainActor in
@@ -958,7 +959,11 @@ struct AssistantView: View {
         if preview == nil { wsStore.reopenWork() }
         if Self.debugForceCapabilities { page = .capabilities }
         if Self.debugForceWorkspace { surfaceMode = "workspace" }
-        if Self.debugSeedWorkspaceTasks { Self.seedWorkspaceDemoTasks() }
+        if Self.debugSeedWorkspaceTasks {
+            Self.seedWorkspaceDemoTasks(in: wsStore)
+            // Probe-only: show the expanded execution log once.
+            expandedWorkProcess.insert("task-probe-success")
+        }
         if Self.debugOpenDirectoryManager { directoryManagerPresented = true }
         if let tabOverride = Self.debugInspectorTabOverride { inspectorTab = tabOverride }
         if let navigationProbe {
