@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import MarkdownUI
 import UniformTypeIdentifiers
 
 // MARK: - Work surface
@@ -47,6 +48,61 @@ extension AssistantView {
             workspaceInspector
                 .frame(minWidth: 360, minHeight: 420)
         }
+        .sheet(item: $workSessionRename) { ref in
+            sessionRenameSheet(ref)
+        }
+        .confirmationDialog(
+            PrototypeShell.text("Delete this session?", "删除此会话？"),
+            isPresented: sessionDeletionPresented,
+            titleVisibility: .visible,
+            presenting: workSessionDelete) { ref in
+                Button(PrototypeShell.text("Delete session", "删除会话"), role: .destructive) {
+                    wsStore.deleteConversation(ref.sessionID, in: ref.projectID)
+                    workSessionDelete = nil
+                    // The fallback session carries its own model configuration.
+                    restoreWorkConfiguration(for: wsStore.activeConversation?.id)
+                    captureNavigation()
+                }
+                Button(L("Cancel"), role: .cancel) { workSessionDelete = nil }
+            } message: { ref in
+                Text(PrototypeShell.text(
+                    "“\(ref.title)” and its tasks will be removed. This cannot be undone.",
+                    "「\(ref.title)」及其任务将被删除，此操作不可撤销。"))
+            }
+    }
+
+    private var sessionDeletionPresented: Binding<Bool> {
+        Binding(get: { workSessionDelete != nil },
+                set: { if !$0 { workSessionDelete = nil } })
+    }
+
+    /// Session rename sheet — the counterpart of Chat's history rename.
+    private func sessionRenameSheet(_ ref: WorkSessionRef) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(PrototypeShell.text("Rename session", "重命名会话"))
+                .font(Airi.bodyFont.weight(.semibold))
+                .foregroundStyle(PrototypeShell.ink)
+            TextField(PrototypeShell.text("Session name", "会话名称"), text: $workSessionRenameDraft)
+                .textFieldStyle(.roundedBorder)
+                .font(Airi.bodyFont)
+                .accessibilityIdentifier("assistant.work.session.rename.field")
+            HStack {
+                Button(L("Cancel")) {
+                    workSessionRename = nil
+                }
+                Spacer()
+                Button(PrototypeShell.text("Save", "保存")) {
+                    wsStore.renameConversation(ref.sessionID, in: ref.projectID,
+                                               title: workSessionRenameDraft)
+                    workSessionRename = nil
+                    captureNavigation()
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(workSessionRenameDraft.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 380)
     }
 
     private var inspectorOpenFlag: Bool {
@@ -168,42 +224,36 @@ extension AssistantView {
         }
     }
 
+    /// `/new` and the toolbar: a fresh session in the active project.
     func startNewWorkConversation() {
         guard let project = wsStore.activeProject else {
             openWorkProjectPanel()
             return
         }
-        let conversation = wsStore.newConversation(
-            in: project, titled: PrototypeShell.text("New Work conversation", "新建 Work 对话"))
-        restoreWorkConfiguration(for: conversation.id)
-        addWorkNotice("plus.circle", PrototypeShell.text(
-            "New conversation in \(project.name). Other project conversations are unchanged.",
-            "已在 \(project.name) 中新建对话；其他项目对话未受影响。"))
-        captureNavigation()
+        startNewSession(in: project)
     }
 
-    /// Create a task inside a specific project: select it, open a fresh
-    /// conversation and put the caret in the composer so the user can type.
-    func startNewTask(in project: AssistantWorkspaceStore.Project) {
+    /// New session inside a specific project (sidebar plus). Session
+    /// management, not a new task: the session starts empty and the caret
+    /// lands in the composer.
+    func startNewSession(in project: AssistantWorkspaceStore.Project) {
         wsStore.selectProject(project.id, in: wsStore.activeWorkspaceID)
-        // Reuse an untouched draft instead of stacking empty conversations.
-        let sessionIDs = Set(wsStore.projectTasks(in: project.id).map(\.config.sessionID))
-        let reusable = project.conversations.first {
-            !sessionIDs.contains($0.id) && $0.messages.isEmpty
-        }
-        let conversation: AssistantWorkspaceStore.Conversation
-        if let reusable {
-            conversation = reusable
-            wsStore.selectConversation(reusable.id)
-        } else {
-            conversation = wsStore.newConversation(
-                in: project,
-                titled: PrototypeShell.text("New task", "新建任务"))
-        }
+        projectExpansion[project.id] = true
+        let conversation = wsStore.newConversation(
+            in: project, titled: PrototypeShell.text("New session", "新会话"))
         restoreWorkConfiguration(for: conversation.id)
         addWorkNotice("plus.circle", PrototypeShell.text(
-            "New task in \(project.name). Describe it below and press Enter.",
-            "已在 \(project.name) 中新建任务，在下方描述后按回车即可。"))
+            "New session in \(project.name). Describe the task below and press Enter.",
+            "已在 \(project.name) 中新建会话，在下方描述任务后按回车即可。"))
+        captureNavigation()
+        DispatchQueue.main.async { inputFocused = true }
+    }
+
+    /// Another turn in the current session: focus the composer instead of
+    /// opening a new session, so a follow-up stays in the same conversation.
+    func focusWorkComposer(in project: AssistantWorkspaceStore.Project) {
+        wsStore.selectProject(project.id, in: wsStore.activeWorkspaceID)
+        restoreWorkConfiguration(for: wsStore.activeConversation?.id)
         captureNavigation()
         DispatchQueue.main.async { inputFocused = true }
     }
@@ -231,12 +281,13 @@ extension AssistantView {
                 .padding(.top, 12)
 
                 // Workspace aggregate: how many projects it isolates and how
-                // many tasks they hold in total.
+                // many sessions they hold. Tasks live inside a session, so the
+                // count here is sessions — Work navigates by session.
                 let projects = wsStore.activeWorkspace?.projects ?? []
-                let taskCount = projects.reduce(0) { $0 + wsStore.projectTasks(in: $1.id).count }
+                let sessionCount = projects.reduce(0) { $0 + $1.conversations.count }
                 Text(PrototypeShell.text(
-                    "\(projects.count) projects · \(taskCount) tasks",
-                    "\(projects.count) 个项目 · \(taskCount) 个任务"))
+                    "\(projects.count) projects · \(sessionCount) sessions",
+                    "\(projects.count) 个项目 · \(sessionCount) 个会话"))
                     .font(Airi.caption2Font)
                     .foregroundStyle(PrototypeShell.muted)
                     .padding(.horizontal, 14)
@@ -265,8 +316,8 @@ extension AssistantView {
                             .foregroundStyle(PrototypeShell.muted)
                     }
                     .buttonStyle(.plain)
-                    Text(PrototypeShell.text("Workspace → projects → tasks",
-                                             "Workspace → 项目 → 任务"))
+                    Text(PrototypeShell.text("Workspace → projects → sessions",
+                                             "Workspace → 项目 → 会话"))
                         .font(Airi.caption2Font)
                         .foregroundStyle(PrototypeShell.muted)
                 }
@@ -278,19 +329,18 @@ extension AssistantView {
         .accessibilityIdentifier("assistant.workspace.navigation")
     }
 
-    /// One project in the sidebar tree: workspace → project → tasks.
+    /// One project in the sidebar tree: workspace → project → sessions.
     /// The chevron is the disclosure, the row selects the project, the plus
-    /// starts a task in that project.
+    /// starts a session in that project. Tasks are never sibling rows: they
+    /// belong to the session that produced them and render in its transcript.
     @ViewBuilder
     private func projectSidebarRow(_ project: AssistantWorkspaceStore.Project) -> some View {
         let isActive = project.id == wsStore.activeProject?.id
         let isExpanded = projectExpansion[project.id] ?? isActive
-        let tasks = Array(wsStore.projectTasks(in: project.id).reversed())
-        let sessionIDs = Set(tasks.map(\.config.sessionID))
-        let drafts = project.conversations.filter { !sessionIDs.contains($0.id) }
-        let running = tasks.filter { $0.status == .running }.count
-        let showAll = expandedProjectTaskLists.contains(project.id)
-        let visibleTasks = showAll ? tasks : Array(tasks.prefix(6))
+        let sessions = project.conversations
+        let running = wsStore.projectTasks(in: project.id).filter { $0.status == .running }.count
+        let showAll = expandedProjectSessionLists.contains(project.id)
+        let visibleSessions = showAll ? sessions : Array(sessions.prefix(6))
 
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 2) {
@@ -304,7 +354,7 @@ extension AssistantView {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help(PrototypeShell.text("Show tasks", "显示任务"))
+                .help(PrototypeShell.text("Show sessions", "显示会话"))
                 .accessibilityLabel(Text(PrototypeShell.text(
                     isExpanded ? "Collapse project" : "Expand project",
                     isExpanded ? "收起项目" : "展开项目")))
@@ -325,12 +375,12 @@ extension AssistantView {
                         if running > 0 {
                             Circle().fill(Airi.warning).frame(width: 7, height: 7)
                         }
-                        Text("\(tasks.count)")
+                        Text("\(sessions.count)")
                             .font(Airi.caption2Font)
                             .monospacedDigit()
                             .foregroundStyle(PrototypeShell.muted)
-                            .help(PrototypeShell.text("\(tasks.count) tasks in this project",
-                                                      "此项目有 \(tasks.count) 个任务"))
+                            .help(PrototypeShell.text("\(sessions.count) sessions in this project",
+                                                      "此项目有 \(sessions.count) 个会话"))
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.leading, 8)
@@ -343,7 +393,7 @@ extension AssistantView {
                 }
 
                 Button {
-                    startNewTask(in: project)
+                    startNewSession(in: project)
                 } label: {
                     PrototypeIcon(name: .plus, size: 11)
                         .frame(width: 24, height: 24)
@@ -351,30 +401,27 @@ extension AssistantView {
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(PrototypeShell.muted)
-                .help(PrototypeShell.text("New task in \(project.name)",
-                                          "在 \(project.name) 中新建任务"))
+                .help(PrototypeShell.text("New session in \(project.name)",
+                                          "在 \(project.name) 中新建会话"))
                 .accessibilityLabel(Text(PrototypeShell.text(
-                    "New task in \(project.name)", "在 \(project.name) 中新建任务")))
+                    "New session in \(project.name)", "在 \(project.name) 中新建会话")))
             }
             .padding(.horizontal, 10)
 
             if isExpanded {
                 VStack(alignment: .leading, spacing: 1) {
-                    ForEach(visibleTasks) { task in
-                        projectTaskRow(task, project: project, isActiveProject: isActive)
+                    ForEach(visibleSessions) { conversation in
+                        sessionSidebarRow(conversation, project: project, isActiveProject: isActive)
                     }
-                    ForEach(drafts) { conversation in
-                        draftTaskRow(conversation, project: project, isActiveProject: isActive)
-                    }
-                    if tasks.count > 6 {
+                    if sessions.count > 6 {
                         Button {
-                            if showAll { expandedProjectTaskLists.remove(project.id) }
-                            else { expandedProjectTaskLists.insert(project.id) }
+                            if showAll { expandedProjectSessionLists.remove(project.id) }
+                            else { expandedProjectSessionLists.insert(project.id) }
                         } label: {
                             Text(showAll
                                  ? PrototypeShell.text("Show fewer", "收起")
-                                 : PrototypeShell.text("+\(tasks.count - 6) more tasks",
-                                                       "还有 \(tasks.count - 6) 个任务"))
+                                 : PrototypeShell.text("+\(sessions.count - 6) more sessions",
+                                                       "还有 \(sessions.count - 6) 个会话"))
                                 .font(Airi.caption2Font)
                                 .foregroundStyle(PrototypeShell.muted)
                                 .padding(.leading, 8)
@@ -383,8 +430,8 @@ extension AssistantView {
                         }
                         .buttonStyle(.plain)
                     }
-                    if tasks.isEmpty && drafts.isEmpty {
-                        Text(PrototypeShell.text("No tasks yet", "暂无任务"))
+                    if sessions.isEmpty {
+                        Text(PrototypeShell.text("No sessions yet", "暂无会话"))
                             .font(Airi.caption2Font)
                             .foregroundStyle(PrototypeShell.muted)
                             .padding(.leading, 8)
@@ -398,61 +445,28 @@ extension AssistantView {
         }
     }
 
-    private func projectTaskRow(_ task: AssistantWorkspaceStore.WorkTask,
-                                project: AssistantWorkspaceStore.Project,
-                                isActiveProject: Bool) -> some View {
-        let selected = isActiveProject
-            && wsStore.activeConversation?.selectedTaskID == task.id
+    /// One session under a project. The row selects the session — its tasks
+    /// are the transcript's content, not siblings in the tree. Right-click
+    /// renames or deletes the session (session management, like Chat history).
+    private func sessionSidebarRow(_ conversation: AssistantWorkspaceStore.Conversation,
+                                   project: AssistantWorkspaceStore.Project,
+                                   isActiveProject: Bool) -> some View {
+        let selected = isActiveProject && wsStore.activeConversation?.id == conversation.id
+        let phase = wsStore.sessionPhase(for: conversation.id, in: project.id)
+        let tasks = wsStore.sessionTasks(for: conversation, in: project.id)
         return Button {
-            selectWorkTask(task, in: project)
+            openWorkSession(conversation, in: project)
         } label: {
             HStack(spacing: 6) {
                 Circle()
-                    .fill(taskStatusTint(task.status))
+                    .fill(sessionPhaseTint(phase))
                     .frame(width: 6, height: 6)
-                Text(task.title)
-                    .font(Airi.captionFont)
-                    .foregroundStyle(selected ? PrototypeShell.ink : PrototypeShell.muted)
-                    .lineLimit(1)
-                Spacer(minLength: 0)
-                Text(task.status.label)
-                    .font(Airi.caption2Font)
-                    .foregroundStyle(PrototypeShell.muted)
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background(selected ? Color.accentColor.opacity(0.10) : .clear,
-                        in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(Text(task.title))
-        .accessibilityValue(Text(task.status.label))
-    }
-
-    private func draftTaskRow(_ conversation: AssistantWorkspaceStore.Conversation,
-                              project: AssistantWorkspaceStore.Project,
-                              isActiveProject: Bool) -> some View {
-        let selected = isActiveProject && wsStore.activeConversation?.id == conversation.id
-        return Button {
-            if !isActiveProject {
-                wsStore.selectProject(project.id, in: wsStore.activeWorkspaceID)
-            }
-            wsStore.selectConversation(conversation.id)
-            restoreWorkConfiguration(for: conversation.id)
-            captureNavigation()
-        } label: {
-            HStack(spacing: 6) {
-                Image(systemName: "square.and.pencil")
-                    .font(Airi.caption2Font)
-                    .foregroundStyle(PrototypeShell.muted)
-                    .frame(width: 6)
                 Text(conversation.title)
                     .font(Airi.captionFont)
                     .foregroundStyle(selected ? PrototypeShell.ink : PrototypeShell.muted)
                     .lineLimit(1)
                 Spacer(minLength: 0)
-                Text(PrototypeShell.text("Draft", "待开始"))
+                Text(sessionPhaseLabel(phase))
                     .font(Airi.caption2Font)
                     .foregroundStyle(PrototypeShell.muted)
             }
@@ -463,17 +477,62 @@ extension AssistantView {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .contextMenu {
+            Button(PrototypeShell.text("Rename session…", "重命名会话…")) {
+                beginRenameSession(conversation, in: project)
+            }
+            Button(PrototypeShell.text("Delete session", "删除会话"), role: .destructive) {
+                workSessionDelete = WorkSessionRef(
+                    projectID: project.id, sessionID: conversation.id, title: conversation.title)
+            }
+        }
+        .help(PrototypeShell.text("\(tasks.count) tasks in this session",
+                                  "此会话有 \(tasks.count) 个任务"))
+        .accessibilityIdentifier("assistant.work.session.\(conversation.id)")
         .accessibilityLabel(Text(conversation.title))
-        .accessibilityValue(Text(PrototypeShell.text("No task yet", "尚未创建任务")))
+        .accessibilityValue(Text(sessionPhaseLabel(phase)))
     }
 
-    private func taskStatusTint(_ status: AssistantWorkspaceStore.TaskStatus) -> Color {
-        switch status {
-        case .success: Airi.success
-        case .partial: Airi.danger
-        case .running, .pending, .paused: Airi.warning
-        case .cancelled, .interrupted: PrototypeShell.muted
+    private func sessionPhaseTint(_ phase: AssistantWorkspaceStore.SessionPhase) -> Color {
+        switch phase {
+        case .draft: PrototypeShell.muted
+        case .running: Airi.warning
+        case .done: Airi.success
+        case .attention: Airi.danger
+        case .stopped: PrototypeShell.muted
         }
+    }
+
+    /// Bilingual label for the aggregate session state (the store enum is
+    /// language-neutral so the sidebar can follow the UI language).
+    private func sessionPhaseLabel(_ phase: AssistantWorkspaceStore.SessionPhase) -> String {
+        switch phase {
+        case .draft: PrototypeShell.text("Draft", "草稿")
+        case .running: PrototypeShell.text("Running", "进行中")
+        case .done: PrototypeShell.text("Done", "已完成")
+        case .attention: PrototypeShell.text("Partial", "部分完成")
+        case .stopped: PrototypeShell.text("Stopped", "已中断")
+        }
+    }
+
+    /// Select a session: its project first (a session never leaves its
+    /// project), then the conversation itself.
+    func openWorkSession(_ conversation: AssistantWorkspaceStore.Conversation,
+                         in project: AssistantWorkspaceStore.Project) {
+        if wsStore.activeProject?.id != project.id {
+            wsStore.selectProject(project.id, in: wsStore.activeWorkspaceID)
+            projectExpansion[project.id] = true
+        }
+        wsStore.selectConversation(conversation.id)
+        restoreWorkConfiguration(for: conversation.id)
+        captureNavigation()
+    }
+
+    func beginRenameSession(_ conversation: AssistantWorkspaceStore.Conversation,
+                            in project: AssistantWorkspaceStore.Project) {
+        workSessionRenameDraft = conversation.title
+        workSessionRename = WorkSessionRef(
+            projectID: project.id, sessionID: conversation.id, title: conversation.title)
     }
 
     /// Select a task that may live in a different project conversation.
@@ -609,16 +668,25 @@ extension AssistantView {
     private var workspaceCenter: some View {
         VStack(spacing: 0) {
             workspaceTitleRow
-            projectTasksStrip
+            sessionTasksStrip
+            // The task-step capsule is chrome, not transcript content: keep it
+            // above the ScrollView so growing responses never move it.
+            if let conversation = wsStore.activeConversation,
+               let project = wsStore.activeProject,
+               let task = wsStore.inspectedTask(for: conversation, in: project.id) {
+                planCapsule(task: task, conversation: conversation, project: project)
+                    .frame(maxWidth: assistantColumnWidth)
+                    .frame(maxWidth: .infinity)
+                    .padding(.horizontal, 20)
+                    .padding(.top, 12)
+            }
             ScrollView {
                 VStack(spacing: 18) {
                     if let conversation = wsStore.activeConversation, let project = wsStore.activeProject {
-                        if project.authorizedRoots.isEmpty
-                            && wsStore.inspectedTask(for: conversation, in: project.id) == nil {
+                        let inspected = wsStore.inspectedTask(for: conversation, in: project.id)
+                        if project.authorizedRoots.isEmpty && inspected == nil {
                             workspaceBlocked
-                        } else if let task = wsStore.inspectedTask(for: conversation, in: project.id) {
-                            planCapsule(task: task, conversation: conversation, project: project)
-                        } else {
+                        } else if inspected == nil {
                             workspaceIntro
                         }
                         ForEach(conversation.messages) { message in
@@ -668,22 +736,31 @@ extension AssistantView {
     private var workspaceTitleRow: some View {
         let conversation = wsStore.activeConversation
         let project = wsStore.activeProject
-        let task: AssistantWorkspaceStore.WorkTask? = {
-            guard let conversation, let project else { return nil }
-            return wsStore.inspectedTask(for: conversation, in: project.id)
-        }()
-        let taskCount = project.map { wsStore.projectTasks(in: $0.id).count } ?? 0
-        let title = task?.title
+        // The session is the title; its latest task only drives the capsule
+        // and inspector. Tasks are turns inside the session, not the header.
+        let phase = conversation.flatMap { conversation in
+            project.map { wsStore.sessionPhase(for: conversation.id, in: $0.id) }
+        }
+        let sessionTaskCount = conversation.flatMap { conversation in
+            project.map { wsStore.sessionTasks(for: conversation, in: $0.id).count }
+        } ?? 0
+        let title = conversation?.title
             ?? project?.name
-            ?? conversation?.title
-            ?? PrototypeShell.text("New project chat", "新项目对话")
-        // Workspace → project → task, so the container hierarchy is visible
-        // even when the sidebar is collapsed.
-        let crumb = [wsStore.activeWorkspace?.name, project?.name,
-                     task == nil ? nil : PrototypeShell.text("Task", "任务")]
+            ?? PrototypeShell.text("New project session", "新项目会话")
+        // Workspace → project, so the container hierarchy is visible even when
+        // the sidebar is collapsed.
+        let crumb = [wsStore.activeWorkspace?.name, project?.name]
             .compactMap { $0 }
             .filter { !$0.isEmpty }
             .joined(separator: " › ")
+        let statusText: String
+        if let phase {
+            let taskWord = PrototypeShell.text("\(sessionTaskCount) tasks",
+                                               "\(sessionTaskCount) 个任务")
+            statusText = "\(sessionPhaseLabel(phase)) · \(taskWord)"
+        } else {
+            statusText = PrototypeShell.text("No session", "无会话")
+        }
         return HStack(alignment: .top) {
             VStack(alignment: .leading, spacing: 3) {
                 Text(title)
@@ -696,8 +773,7 @@ extension AssistantView {
                     .lineLimit(1)
             }
             Spacer(minLength: 12)
-            Text(task?.status.label
-                 ?? PrototypeShell.text("\(taskCount) tasks", "\(taskCount) 个任务"))
+            Text(statusText)
                 .font(Airi.captionFont)
                 .foregroundStyle(PrototypeShell.muted)
         }
@@ -705,21 +781,21 @@ extension AssistantView {
         .padding(.vertical, 10)
     }
 
-    /// Project-level task strip: every task in the project (across its
-    /// conversations), so the project → many tasks hierarchy is visible even
-    /// when the sidebar list is folded.
+    /// Session-level task strip: the tasks of the *active session* (a task is
+    /// one turn inside it), so the session stays the unit of navigation.
     @ViewBuilder
-    private var projectTasksStrip: some View {
-        if let project = wsStore.activeProject {
-            let tasks = Array(wsStore.projectTasks(in: project.id).reversed())
+    private var sessionTasksStrip: some View {
+        if let project = wsStore.activeProject, let conversation = wsStore.activeConversation {
+            let sessionTasks = wsStore.sessionTasks(for: conversation, in: project.id)
+            let tasks = Array(sessionTasks.suffix(3).reversed())
             if !tasks.isEmpty {
                 let running = tasks.filter { $0.status == .running }.count
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 6) {
-                        Text(PrototypeShell.text("Project tasks", "项目任务"))
+                        Text(PrototypeShell.text("Session tasks", "会话任务"))
                             .font(Airi.captionFont.weight(.semibold))
                             .foregroundStyle(PrototypeShell.ink)
-                        Text("\(tasks.count)")
+                        Text("\(sessionTasks.count)")
                             .font(Airi.caption2Font)
                             .monospacedDigit()
                             .foregroundStyle(PrototypeShell.muted)
@@ -730,7 +806,7 @@ extension AssistantView {
                                 .foregroundStyle(Airi.warningStrong)
                         }
                         Button {
-                            startNewTask(in: project)
+                            focusWorkComposer(in: project)
                         } label: {
                             Label(PrototypeShell.text("New task", "新建任务"),
                                   systemImage: "plus")
@@ -743,8 +819,8 @@ extension AssistantView {
                         }
                         .buttonStyle(.plain)
                         .foregroundStyle(PrototypeShell.muted)
-                        .help(PrototypeShell.text("New task in \(project.name)",
-                                                  "在 \(project.name) 中新建任务"))
+                        .help(PrototypeShell.text("Another task in this session",
+                                                  "在此会话中再创建一个任务"))
                     }
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
@@ -811,17 +887,17 @@ extension AssistantView {
     /// 原型 assistant-workspace-intro。
     private var workspaceIntro: some View {
         VStack(spacing: 10) {
-            Text(PrototypeShell.text("Start a task in the project", "在项目中开始任务"))
+            Text(PrototypeShell.text("Start a session in the project", "在项目中开始会话"))
                 .font(.system(size: 22, weight: .semibold))
                 .foregroundStyle(PrototypeShell.ink)
-            Text(PrototypeShell.text("Independent tasks run in parallel; progress and artifacts follow the selected task.",
-                                     "独立任务可并行运行，进度和产物随所选任务切换。"))
+            Text(PrototypeShell.text("Every session keeps its own transcript; the tasks inside it run one after another.",
+                                     "每个会话都有自己的对话记录，其中的任务按顺序执行。"))
                 .font(Airi.bodyFont)
                 .foregroundStyle(PrototypeShell.muted)
                 .multilineTextAlignment(.center)
             Text(PrototypeShell.text(
-                "A workspace holds several projects, and each project can hold as many tasks as you need.",
-                "一个 Workspace 可以包含多个项目；每个项目都可以创建任意多个任务。"))
+                "A workspace holds several projects, and each project can hold as many sessions as you need.",
+                "一个 Workspace 可以包含多个项目；每个项目都可以创建任意多个会话。"))
                 .font(Airi.captionFont)
                 .foregroundStyle(PrototypeShell.muted)
                 .multilineTextAlignment(.center)
@@ -867,8 +943,8 @@ extension AssistantView {
             Text(PrototypeShell.text("Add a directory to this project", "为此项目加入目录"))
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(PrototypeShell.ink)
-            Text(PrototypeShell.text("After granting a directory you can create independent tasks in this project.",
-                                     "加入目录并授权后，可在此项目创建多个独立任务。"))
+            Text(PrototypeShell.text("After granting a directory you can start sessions in this project.",
+                                     "加入目录并授权后，可在此项目创建多个会话。"))
                 .font(Airi.bodyFont)
                 .foregroundStyle(PrototypeShell.muted)
             Button(action: openWorkRootPanel) {
@@ -887,6 +963,9 @@ extension AssistantView {
     }
 
     /// 原型 renderWorkspacePlan（任务进度胶囊）。
+    /// 展开正文的高度上限：超出部分在卡内滚动，胶囊不再把窗口顶走。
+    static let planBodyMaxHeight: CGFloat = 340
+
     private func planCapsule(task: AssistantWorkspaceStore.WorkTask,
                              conversation: AssistantWorkspaceStore.Conversation,
                              project: AssistantWorkspaceStore.Project) -> some View {
@@ -895,9 +974,7 @@ extension AssistantView {
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
                 Button {
-                    wsStore.mutateConversation(conversation.id, in: project.id) {
-                        $0.planExpanded.toggle()
-                    }
+                    wsStore.togglePlanExpanded(conversation.id)
                 } label: {
                     HStack(spacing: 6) {
                         PrototypeIcon(name: .chevrondown, size: 12)
@@ -928,23 +1005,34 @@ extension AssistantView {
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
             if conversation.planExpanded {
-                VStack(alignment: .leading, spacing: 8) {
-                    ForEach(Array(task.steps.enumerated()), id: \.element.id) { index, step in
-                        HStack(alignment: .top, spacing: 8) {
-                            stepStatusGlyph(step.status, index: index)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("\(step.label) · \(step.status.label)")
-                                    .font(Airi.captionFont.weight(.medium))
-                                    .foregroundStyle(PrototypeShell.ink)
-                                Text(step.detail)
-                                    .font(Airi.caption2Font)
-                                    .foregroundStyle(PrototypeShell.muted)
-                            }
+                // 正文可以有几千字（模型的完整回答）。胶囊是 chrome，不能把窗口
+                // 顶走：按内容自然高度铺开，超过上限就在卡内滚动。
+                ScrollView(.vertical, showsIndicators: planBodyHeight > Self.planBodyMaxHeight) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        // 分析在前、结果在后：先看「为什么这么做」，再看「得到了什么」。
+                        if !task.reasoning.isEmpty {
+                            analysisBlock(task.reasoning)
+                        }
+                        ForEach(Array(task.steps.enumerated()), id: \.element.id) { index, step in
+                            stepBlock(step, index: index)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .background {
+                        GeometryReader { proxy in
+                            Color.clear.preference(key: PlanBodyHeightKey.self,
+                                                   value: proxy.size.height)
                         }
                     }
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
+                // ScrollView 在竖直方向是弹性的：不夹住高度它会抢走整个剩余空间，
+                // 短结果也会撑成一片空白。这里用测量值夹出真实高度。
+                .frame(height: min(max(planBodyHeight, 1), Self.planBodyMaxHeight))
+                .onPreferenceChange(PlanBodyHeightKey.self) { height in
+                    if abs(height - planBodyHeight) > 0.5 { planBodyHeight = height }
+                }
             }
         }
         .background(PrototypeShell.surface,
@@ -952,6 +1040,57 @@ extension AssistantView {
         .overlay {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .strokeBorder(PrototypeShell.separator(increasedContrast: false), lineWidth: 1)
+        }
+    }
+
+    /// 分析（思维链）：模型动手前的判断。工具调用留在检查器里——这里只放
+    /// 思考，读者先看到「为什么」，再看结果。
+    private func analysisBlock(_ reasoning: [String]) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 5) {
+                Image(systemName: "lightbulb")
+                    .font(Airi.caption2Font)
+                    .foregroundStyle(PrototypeShell.muted)
+                Text(PrototypeShell.text("Analysis", "分析"))
+                    .font(Airi.caption2Font.weight(.semibold))
+                    .foregroundStyle(PrototypeShell.muted)
+                Spacer(minLength: 0)
+            }
+            Markdown(reasoning.joined(separator: "\n\n"))
+                .markdownTheme(.airiChat)
+                .markdownTextStyle {
+                    FontSize(12)
+                    ForegroundColor(PrototypeShell.muted)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(PrototypeShell.muted.opacity(0.07),
+                    in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+
+    /// 一步的结果。`detail` 是模型给的 markdown，必须按 markdown 渲染：直接
+    /// Text 会原样吐出 `**…**` 和反引号。
+    private func stepBlock(_ step: AssistantWorkspaceStore.Step, index: Int) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                stepStatusGlyph(step.status, index: index)
+                Text("\(step.label) · \(step.status.label)")
+                    .font(Airi.captionFont.weight(.medium))
+                    .foregroundStyle(PrototypeShell.ink)
+                Spacer(minLength: 0)
+            }
+            if !step.detail.isEmpty {
+                Markdown(step.detail)
+                    .markdownTheme(.airiChat)
+                    .markdownTextStyle {
+                        FontSize(12)
+                        ForegroundColor(PrototypeShell.ink.opacity(0.86))
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.leading, 26)
+            }
         }
     }
 
@@ -1146,10 +1285,15 @@ extension AssistantView {
                                         Text("\(offset + 1). \(step.label)")
                                             .font(Airi.captionFont.weight(.medium))
                                             .foregroundStyle(PrototypeShell.ink)
-                                        Text(step.detail)
-                                            .font(Airi.caption2Font)
-                                            .foregroundStyle(PrototypeShell.muted)
-                                            .fixedSize(horizontal: false, vertical: true)
+                                        // 步骤详情是模型给的 markdown：直接 Text 会
+                                        // 原样吐出 `**…**` 和反引号。
+                                        Markdown(step.detail)
+                                            .markdownTheme(.airiChat)
+                                            .markdownTextStyle {
+                                                FontSize(10)
+                                                ForegroundColor(PrototypeShell.muted)
+                                            }
+                                            .frame(maxWidth: .infinity, alignment: .leading)
                                     }
                                 }
                             }
@@ -1974,11 +2118,31 @@ private struct WorkTranscriptTaskView<Footer: View>: View {
 
     @State private var expanded: Set<String> = []
 
-    private var narrativeParagraphs: [String] {
-        task.response
-            .components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
+    /// 思维链：模型动手前的判断。这里是「分析」，不是工具清单——
+    /// 工具轨迹在结果下方（执行区）和 footer 的执行过程里。
+    private var reasoningBlock: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 5) {
+                Image(systemName: "lightbulb")
+                    .font(Airi.caption2Font)
+                    .foregroundStyle(PrototypeShell.muted)
+                Text(PrototypeShell.text("Analysis", "分析"))
+                    .font(Airi.caption2Font.weight(.semibold))
+                    .foregroundStyle(PrototypeShell.muted)
+                Spacer(minLength: 0)
+            }
+            Markdown(task.reasoning.joined(separator: "\n\n"))
+                .markdownTheme(.airiChat)
+                .markdownTextStyle {
+                    FontSize(12)
+                    ForegroundColor(PrototypeShell.muted)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(PrototypeShell.muted.opacity(0.07),
+                    in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 
     var body: some View {
@@ -1992,30 +2156,30 @@ private struct WorkTranscriptTaskView<Footer: View>: View {
                     .foregroundStyle(PrototypeShell.muted)
             }
 
-            ForEach(narrativeParagraphs, id: \.self) { paragraph in
-                Text(paragraph)
-                    .font(Airi.bodyFont)
-                    .foregroundStyle(PrototypeShell.ink)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-
-            if !task.toolRecords.isEmpty || !task.steps.isEmpty || !task.plan.steps.isEmpty {
-                Text(PrototypeShell.text("Thinking", "思考中"))
-                    .font(Airi.caption2Font)
-                    .foregroundStyle(PrototypeShell.muted)
-            }
-
-            ForEach(task.toolRecords) { record in
-                toolRow(record)
-            }
-
-            if !task.steps.isEmpty || !task.plan.steps.isEmpty {
-                taskListRow
+            // 顺序：分析（为什么）→ 变更 → 执行过程（怎么做的，收成一行）
+            // → 结果（最后给答案）。工具轨迹只保留一个入口：footer 的
+            // 执行过程折叠行，卡内不再重复列一遍工具和步骤。
+            if !task.reasoning.isEmpty {
+                reasoningBlock
             }
 
             ForEach(task.changedFiles, id: \.path) { diff in
                 diffRow(diff)
+            }
+
+            footer
+
+            if !task.response.isEmpty {
+                // 模型给的是 markdown。按行塞进 Text 会原样吐出 `**…**`、
+                // 反引号和列表符号——这里必须走 Markdown 渲染。
+                Markdown(task.response)
+                    .markdownTheme(.airiChat)
+                    .markdownTextStyle {
+                        FontSize(13)
+                        ForegroundColor(PrototypeShell.ink)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
             }
 
             if task.status == .partial || task.status == .interrupted || task.status == .cancelled {
@@ -2025,87 +2189,8 @@ private struct WorkTranscriptTaskView<Footer: View>: View {
                     .font(Airi.captionFont)
                     .foregroundStyle(PrototypeShell.warning)
             }
-
-            footer
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    @ViewBuilder
-    private func toolRow(_ record: AssistantWorkToolRecord) -> some View {
-        let key = "tool-\(record.id)"
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 8) {
-                Image(systemName: record.isError ? "xmark.circle" : "circle")
-                    .font(Airi.caption2Font)
-                    .foregroundStyle(record.isError ? PrototypeShell.danger : PrototypeShell.muted)
-                Text(Self.toolLabel(record.name))
-                    .font(Airi.captionFont)
-                    .foregroundStyle(PrototypeShell.ink)
-                if let target = Self.toolTarget(record) {
-                    Text(": " + target)
-                        .font(Airi.captionFont)
-                        .foregroundStyle(PrototypeShell.muted)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-                Spacer(minLength: 4)
-                if !record.output.isEmpty { disclosureButton(key: key) }
-            }
-            if isExpanded(key) && !record.output.isEmpty {
-                Text(record.output)
-                    .font(Airi.monoCaption2Font)
-                    .foregroundStyle(record.isError ? PrototypeShell.danger : PrototypeShell.muted)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(8)
-                    .background(PrototypeShell.canvas,
-                                in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            }
-        }
-    }
-
-    private var taskListRow: some View {
-        let key = "task-list"
-        return VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 8) {
-                Image(systemName: "doc.text")
-                    .font(Airi.caption2Font)
-                    .foregroundStyle(PrototypeShell.muted)
-                Text(PrototypeShell.text("Task list", "任务列表"))
-                    .font(Airi.captionFont)
-                    .foregroundStyle(PrototypeShell.ink)
-                Spacer(minLength: 4)
-                disclosureButton(key: key)
-            }
-            if isExpanded(key) {
-                VStack(alignment: .leading, spacing: 3) {
-                    ForEach(Array(task.steps.enumerated()), id: \.offset) { _, step in
-                        HStack(spacing: 6) {
-                            Image(systemName: step.status == .success ? "checkmark" : "circle")
-                                .font(Airi.caption2Font)
-                                .foregroundStyle(step.status == .success
-                                                 ? Airi.success : PrototypeShell.muted)
-                            Text(step.label)
-                                .font(Airi.caption2Font)
-                                .foregroundStyle(PrototypeShell.muted)
-                        }
-                    }
-                    ForEach(Array(task.plan.steps.enumerated()), id: \.offset) { _, step in
-                        HStack(spacing: 6) {
-                            Image(systemName: step.status == "completed" ? "checkmark" : "circle")
-                                .font(Airi.caption2Font)
-                                .foregroundStyle(step.status == "completed"
-                                                 ? Airi.success : PrototypeShell.muted)
-                            Text(step.step)
-                                .font(Airi.caption2Font)
-                                .foregroundStyle(PrototypeShell.muted)
-                        }
-                    }
-                }
-                .padding(.leading, 20)
-            }
-        }
     }
 
     @ViewBuilder
@@ -2169,42 +2254,6 @@ private struct WorkTranscriptTaskView<Footer: View>: View {
 
     private func isExpanded(_ key: String) -> Bool { expanded.contains(key) }
 
-    private static func toolLabel(_ name: String) -> String {
-        let n = name.lowercased()
-        if n.contains("plan") {
-            return PrototypeShell.text("Modify, Organize plan", "修改，整理计划")
-        }
-        if n.contains("read") || n.contains("view") || n.contains("cat") {
-            return PrototypeShell.text("Run checks, View files", "运行检查，查看文件")
-        }
-        if n.contains("search") || n.contains("grep") || n.contains("find") || n.contains("glob") {
-            return PrototypeShell.text("Run checks, Locate code", "运行检查，定位代码")
-        }
-        if n.contains("exec") || n.contains("run") || n.contains("shell") || n.contains("command") {
-            return PrototypeShell.text("Run checks, Run command", "运行检查，执行命令")
-        }
-        if n.contains("edit") || n.contains("write") || n.contains("patch") || n.contains("replace") {
-            return PrototypeShell.text("Modify, Edit file", "修改，编辑文件")
-        }
-        return PrototypeShell.text("Run checks", "运行检查") + ", " + name
-    }
-
-    private static func toolTarget(_ record: AssistantWorkToolRecord) -> String? {
-        if let command = record.command, !command.isEmpty { return shortened(command) }
-        guard let data = record.argumentsJSON.data(using: .utf8),
-              let json = try? JSONSerialization.jsonObject(with: data),
-              let object = json as? [String: Any] else { return nil }
-        for key in ["path", "file", "file_path", "query", "pattern", "command"] {
-            if let value = object[key] as? String, !value.isEmpty { return shortened(value) }
-        }
-        return nil
-    }
-
-    private static func shortened(_ value: String) -> String {
-        let flat = value.replacingOccurrences(of: "\n", with: " ")
-        return flat.count > 72 ? String(flat.prefix(69)) + "…" : flat
-    }
-
     private static func diffLines(before: String, after: String) -> (added: [String], removed: [String]) {
         let old = before.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
         let new = after.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
@@ -2239,7 +2288,14 @@ extension AssistantView {
             id: "task-probe-success", title: "实现项目搜索", prompt: "实现项目搜索",
             steps: makeSteps([.success, .success, .success, .success]),
             stepIndex: 4,
-            response: "项目任务已完成。可检查此任务的变更、测试输出与授权快照。所有文件与命令均为模拟结果。",
+            response: """
+            **项目任务已完成。** 可检查此任务的变更、测试输出与授权快照。
+
+            - `src/search.js`：新增去重分支
+            - `src/search.test.js`：4 个用例通过
+
+            > 所有文件与命令均为模拟结果。
+            """,
             diff: AssistantWorkspaceStore.workspaceFile,
             terminal: AssistantWorkspaceStore.WorkTerminal(
                 command: "npm test -- --runInBand", cwd: "/Users/demo/Developer/SearchKit",
@@ -2251,8 +2307,25 @@ extension AssistantView {
             capabilitySnapshot: CapabilitySnapshot(
                 modeIsWorkspace: true,
                 skill: SkillsStore.shared.skill("clear-writing"),
-                tools: []))
+                tools: []),
+            // 卡片要展示「为什么」在前：探针带上两段思考，验收分析区。
+            reasoning: [
+                "先把「搜索」在代码里的落点找出来，再决定改哪个函数。",
+                "断言是 3 条结果、实现只返回 2 条——差异在去重逻辑，改实现而不是改测试。",
+            ])
         done.status = .success
+        // 结果是一段 markdown：验收卡片按 markdown 渲染，而不是原样吐出源码。
+        done.steps[3].detail = """
+        **实现完成，测试通过。**
+
+        通过 `shell` 执行 `npm test -- --runInBand` 后，得到以下结果：
+
+        - `src/search.js`：新增去重分支，命中 3 条
+        - `src/search.test.js`：4 个用例全部通过
+        - 退出码 `0`，耗时 1.8s
+
+        > 模糊匹配仍按原语义保留，未改变大小写行为。
+        """
         done.toolRecords = [
             AssistantWorkToolRecord(
                 id: "probe-tool-1", name: "shell",
@@ -2296,11 +2369,20 @@ extension AssistantView {
             c.messages.append(AssistantWorkspaceStore.Message(role: "assistant", taskID: done.id))
             c.messages.append(AssistantWorkspaceStore.Message(role: "user", text: "修复一个测试失败"))
             c.messages.append(AssistantWorkspaceStore.Message(role: "assistant", taskID: partial.id))
-            c.selectedTaskID = partial.id
+            c.selectedTaskID = AssistantView.debugSelectCompletedTask ? done.id : partial.id
             c.inspectorOpen = true
-            c.planExpanded = true
+            c.planExpanded = !AssistantView.debugCollapsePlan
         }
         store.recordOutcomeForProbe(done)
         store.recordOutcomeForProbe(partial)
+    }
+}
+
+/// 计划胶囊正文的自然高度。胶囊正文要「按内容铺开、超限内滚」，而
+/// ScrollView 会贪婪吃掉剩余高度，所以先量再夹。
+private struct PlanBodyHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
     }
 }

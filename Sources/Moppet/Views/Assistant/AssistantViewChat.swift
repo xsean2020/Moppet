@@ -285,6 +285,7 @@ extension AssistantView {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(content)
                         .font(Airi.bodyFont)
+                        .lineSpacing(2)   // R1：与助手正文行距策略一致
                         .foregroundStyle(.white)
                         .textSelection(.enabled)
                         .padding(.horizontal, 12)
@@ -423,7 +424,7 @@ extension AssistantView {
                 }
             }
             Markdown(summary)
-                .markdownTheme(.basic)
+                .markdownTheme(.airiChat)
                 .markdownTextStyle {
                     FontSize(12)
                     ForegroundColor(Airi.neutral700)

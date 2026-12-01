@@ -94,7 +94,7 @@ struct PetBubbleContent: View {
         let text = message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? PetBus.emptyAnswerHint : message
         Markdown(text)
-            .markdownTheme(.basic)
+            .markdownTheme(.airiChat)
             .markdownTextStyle {
                 FontSize(12)
                 ForegroundColor(Airi.neutral900)

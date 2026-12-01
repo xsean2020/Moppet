@@ -47,8 +47,11 @@ struct AssistantMarkdownBubble: View, Equatable {
                 .accessibilityLabel(PrototypeShell.text("Copy reply", "复制回答"))
             }
             Markdown(text)
-                .markdownTheme(.basic)
+                .markdownTheme(.airiChat)
                 .markdownTextStyle { FontSize(13) }
+                // R1 阅读列宽收敛：气泡卡仍撑满 720 阅读列（卡片外沿对齐），
+                // 但正文限宽 640pt ≈ 中文 45 字/行，长段落不再横跨整窗。
+                .frame(maxWidth: 640, alignment: .leading)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 10)
                 .frame(maxWidth: .infinity, alignment: .leading)
