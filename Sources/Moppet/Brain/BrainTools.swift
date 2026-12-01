@@ -782,9 +782,24 @@ enum BrainTools {
             quiet: context.source != nil)
     }
 
+    /// One `key: value` line per argument, with values JSON-encoded so the
+    /// approval sheet can render them structurally (arrays become chips,
+    /// strings lose their quotes) instead of Swift's debug description
+    /// (`dates: (\n "a",\n "b"\n)`), which read as raw noise in the modal.
+    /// Keys sorted for a stable, scannable order.
     private static func prettyArgs(_ args: [String: Any]) -> String {
-        args.map { "\($0.key): \(String(describing: $0.value).prefix(160))" }
-            .joined(separator: "\n")
+        args.sorted { $0.key < $1.key }.map { key, value in
+            let text: String
+            if let data = try? JSONSerialization.data(
+                withJSONObject: value, options: [.fragmentsAllowed]),
+               let json = String(data: data, encoding: .utf8) {
+                text = json
+            } else {
+                text = String(describing: value)
+            }
+            return "\(key): \(text.prefix(400))"
+        }
+        .joined(separator: "\n")
     }
 
     // MARK: view_image

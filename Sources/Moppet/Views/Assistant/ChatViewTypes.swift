@@ -84,6 +84,39 @@ struct ApprovalSheet: View {
     /// 旧构造点）则不显示。
     var sourceLabel: String? = nil
     @State private var appeared = false
+    @State private var showRaw = false
+
+    /// `BrainTools.prettyArgs` 每个参数一行 `key: value`（value 是 JSON）。
+    /// shell 命令 / apply_patch 补丁不是这个形状——此时按代码块呈现。
+    private var structuredRows: [(key: String, value: String)] {
+        let lines = request.detail
+            .split(separator: "\n", omittingEmptySubsequences: true)
+            .map(String.init)
+        var rows: [(String, String)] = []
+        for line in lines {
+            guard let colon = line.firstIndex(of: ":") else { return [] }
+            let key = String(line[..<colon]).trimmingCharacters(in: .whitespaces)
+            let value = String(line[line.index(after: colon)...])
+                .trimmingCharacters(in: .whitespaces)
+            guard !key.isEmpty, key.count <= 24,
+                  key.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" })
+            else { return [] }
+            rows.append((key, value))
+        }
+        return rows
+    }
+
+    /// JSON 值 → 可读文本：数组展开成「甲、乙」、字符串去引号、其余原样。
+    private func readable(_ raw: String) -> String {
+        guard let data = raw.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(
+                with: data, options: [.fragmentsAllowed]) else { return raw }
+        if let array = object as? [Any] {
+            return array.map { "\($0)" }.joined(separator: "、")
+        }
+        if let string = object as? String { return string }
+        return raw
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: Airi.space3) {
@@ -92,22 +125,81 @@ struct ApprovalSheet: View {
                     .font(Airi.caption2Font.weight(.medium))
                     .foregroundStyle(Airi.primary)
             }
-            Label(request.title, systemImage: "shield.lefthalf.filled")
-                .font(Airi.emphasisFont)
-                .foregroundStyle(Airi.neutral950)
-            Text(request.detail)
-                .font(.system(size: 12, design: .monospaced))
-                .foregroundStyle(Airi.neutral700)
-                .textSelection(.enabled)
-                .lineLimit(8)
-            HStack {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Image(systemName: "shield.lefthalf.filled")
+                    .font(Airi.captionFont)
+                    .foregroundStyle(Airi.primary)
+                Text(request.title)
+                    .font(Airi.emphasisFont)
+                    .foregroundStyle(Airi.neutral950)
+                Spacer(minLength: 0)
+                Text(L("Needs your approval"))
+                    .font(Airi.caption2Font)
+                    .foregroundStyle(Airi.neutral500)
+            }
+
+            let rows = structuredRows
+            if rows.isEmpty {
+                // Shell 命令 / 补丁等自由文本：单块代码，限高 + 可选中。
+                Text(request.detail)
+                    .font(.system(size: 12, design: .monospaced))
+                    .foregroundStyle(Airi.neutral700)
+                    .textSelection(.enabled)
+                    .lineLimit(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10)
+                    .background(Airi.neutral100,
+                                in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            } else {
+                // 结构化参数：左键名右值，长值走等宽 + 限行，避免整屏 JSON。
+                VStack(alignment: .leading, spacing: 7) {
+                    ForEach(rows, id: \.key) { row in
+                        HStack(alignment: .top, spacing: 10) {
+                            Text(row.key)
+                                .font(Airi.caption2Font.weight(.medium))
+                                .foregroundStyle(Airi.neutral500)
+                                .frame(width: 92, alignment: .leading)
+                            Text(readable(row.value))
+                                .font(row.value.count > 120
+                                      ? .system(size: 11, design: .monospaced)
+                                      : Airi.captionFont)
+                                .foregroundStyle(Airi.neutral900)
+                                .lineLimit(row.value.count > 120 ? 5 : 3)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                }
+                .padding(10)
+                .background(Airi.neutral100,
+                            in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+
+            // 原始文本永远可查（审计/复制），但默认收起——ZCode 的做法：
+            // 主视图给结论，细节按需展开。
+            if !rows.isEmpty {
+                DisclosureGroup(isExpanded: $showRaw) {
+                    Text(request.detail)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(Airi.neutral500)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.top, 4)
+                } label: {
+                    Text(L("Raw arguments"))
+                        .font(Airi.caption2Font)
+                        .foregroundStyle(Airi.neutral500)
+                }
+            }
+
+            HStack(spacing: 8) {
                 Spacer()
                 AiriButton(title: L("Deny"), variant: .secondary) { request.respond(false) }
                 AiriButton(title: L("Approve"), variant: .primary) { request.respond(true) }
             }
         }
         .padding(Airi.space4)
-        .frame(width: 440)
+        .frame(width: 480)
     }
 }
 
