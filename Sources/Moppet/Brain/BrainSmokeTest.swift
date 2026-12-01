@@ -2,6 +2,7 @@ import Foundation
 import Darwin
 import AISDKProviderUtils   // ProviderOptions（thinking 断言用）
 import A2UICore             // MessageParser（a2ui 编译产物验收）
+import BasicCatalogSwiftUI // BasicCatalogImplementation（端到端 surface 断言）
 
 /// Headless Brain verification (`Moppet --brain-smoke`): a ScriptedModel
 /// drives the full codex-style loop — apply_patch on real files, sandboxed
@@ -3733,6 +3734,22 @@ enum BrainSmokeTest {
             do { _ = try A2UIDSL.compile("text \"未闭合", surfaceID: "s") }
             catch { unclosedThrew = true }
             expect("a2ui: unclosed quote throws", unclosedThrew)
+
+            // 端到端：编译产物喂给官方 MessageProcessor，surface 真实建立
+            // （processor 会做 catalog/组件级校验，比 parser 更深一层）。
+            // awaitMainValue：本 section 在同步上下文，复用文件内的
+            // @MainActor + RunLoop 驱动工具。
+            let surfaceCount = awaitMainValue { () -> Int in
+                let processor = MessageProcessor(catalogs: BasicCatalogImplementation.allCatalogs)
+                for raw in messages {
+                    if let message = try? parser.parse(jsonString: raw) {
+                        processor.process(message: message)
+                    }
+                }
+                return processor.surfaceGroupModel.surfacesMap.count
+            }
+            expect("a2ui: processor builds the surface end-to-end",
+                   surfaceCount == 1, "surfaces=\(surfaceCount)")
         } catch {
             expect("a2ui: DSL section threw unexpectedly", false, "\(error)")
         }

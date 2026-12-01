@@ -1,6 +1,9 @@
 import SwiftUI
 import MarkdownUI
 import AppKit
+import A2UICore
+import A2UISwiftUI
+import BasicCatalogSwiftUI
 
 // MARK: - Airi chat markdown theme (R1)
 //
@@ -70,8 +73,14 @@ extension Theme {
         }
 
         // 代码块：canvas 底色的圆角卡片 + 语言标签 + 复制按钮 + 横向滚动。
+        // `a2ui` 语言块例外（P1c）：内容是极简 DSL，编译为 A2UI 消息后
+        // 交给官方 SwiftUI 渲染器，原生组件直接出现在回答里。
         theme.codeBlock = BlockStyle { configuration in
-            AiriCodeBlockView(language: configuration.language, content: configuration.content)
+            if configuration.language?.lowercased() == "a2ui" {
+                A2UIBlockView(source: configuration.content)
+            } else {
+                AiriCodeBlockView(language: configuration.language, content: configuration.content)
+            }
         }
 
         return theme
@@ -134,5 +143,78 @@ private struct AiriCodeBlockView: View {
         }
         .padding(.vertical, 4)
         .onHover { hovering = $0 }
+    }
+}
+
+// MARK: - A2UI block rendering (P1c)
+//
+// ```a2ui 代码块 → 极简 DSL → A2UIDSL 编译 → 官方 MessageProcessor →
+// Surface.makeWithBasicCatalogs 原生渲染。
+//
+// 流式：MarkdownUI 在代码块未闭合时也会给出中间 content——丢弃不完整的
+// 最后一行（无换行结尾即未写完），剩余为空时显示细进度条而非代码块，
+// 避免「生成中闪现代码块」的跳变。
+//
+// 失败回退：编译抛错或 processor 未产出 surface 时，原样显示代码块——
+// 用户始终看到模型写的内容，不炸 UI、不丢信息。
+
+struct A2UIBlockView: View {
+    let source: String
+
+    @State private var surfaceID = "a2ui-" + UUID().uuidString.lowercased()
+    @State private var surfaceVM: SurfaceViewModel?
+    @State private var failed = false
+    @State private var compiled = false
+
+    var body: some View {
+        Group {
+            if let surfaceVM {
+                Surface.makeWithBasicCatalogs(viewModel: surfaceVM)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 4)
+            } else if failed {
+                AiriCodeBlockView(language: "a2ui", content: source)
+            } else {
+                // 编译成功但 surface 尚未建立（流式早期）的短暂等待态。
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text(PrototypeShell.text("Building UI…", "正在构建界面…"))
+                        .font(Airi.caption2Font)
+                        .foregroundStyle(PrototypeShell.muted)
+                }
+                .padding(.vertical, 6)
+            }
+        }
+        .onAppear(perform: recompile)
+        .onChange(of: source) { _, _ in recompile() }
+    }
+
+    private func recompile() {
+        // 去掉流式中间态的不完整尾行。
+        var effective = source
+        if !source.hasSuffix("\n"), let lastNewline = source.lastIndex(of: "\n") {
+            effective = String(source[..<lastNewline]) + "\n"
+        } else if !source.hasSuffix("\n") {
+            effective = ""   // 第一行都没写完
+        }
+        let trimmed = effective.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { surfaceVM = nil; failed = false; compiled = false; return }
+
+        do {
+            let messages = try A2UIDSL.compile(trimmed + "\n", surfaceID: surfaceID)
+            let processor = MessageProcessor(catalogs: BasicCatalogImplementation.allCatalogs)
+            let parser = MessageParser()
+            for raw in messages {
+                processor.process(message: try parser.parse(jsonString: raw))
+            }
+            let vm = processor.surfaceGroupModel.surfacesMap.values.first
+            surfaceVM = vm
+            failed = vm == nil
+            compiled = true
+        } catch {
+            surfaceVM = nil
+            failed = true
+            compiled = true
+        }
     }
 }
