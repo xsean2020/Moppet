@@ -345,16 +345,11 @@ struct AssistantTranscriptRow: Identifiable {
     let id: String
     let content: Content
 
-    static func item(_ index: Int, _ item: BrainResponseItem) -> Self {
-        // 任务结果行用 taskID 做稳定锚点：任务记录/侧栏任务可直接跳到这里。
-        // 其它行仍按位置编号（追加式 transcript 不会错位）。
-        let id: String
-        if case .taskResult(let taskID, _, _, _, _) = item {
-            id = "task-\(taskID)"
-        } else {
-            id = "item-\(index)"
-        }
-        return Self(id: id, content: .item(index: index, item: item))
+    /// id 由 projector 以「内容派生 + 出现序」生成（见 A2 注释）；
+    /// 任务结果行例外——taskID 是外部锚点协议（侧栏跳转 / ChatDeepLink），
+    /// 保持 `task-<taskID>` 原样。
+    static func item(id: String, index: Int, _ item: BrainResponseItem) -> Self {
+        Self(id: id, content: .item(index: index, item: item))
     }
 
     static func activity(_ group: AssistantActivityGroup) -> Self {
@@ -363,29 +358,85 @@ struct AssistantTranscriptRow: Identifiable {
 }
 
 enum AssistantTranscriptProjector {
+    /// 稳定行 id（A2）：原实现用位置编号（`item-<index>` /
+    /// `activity-<groupStart>`）——上下文压缩（§5.5 head+tail 换血）后索引
+    /// 移位，全部行的 SwiftUI 身份改变：整个 transcript 视图树重建、滚动
+    /// 跳变，且用户已展开的活动分组 id（`expandedActivity` / 
+    /// `expandedActivityResults`）全部失配、折叠态丢失。
+    ///
+    /// 现在 id 从内容派生：消息/计划用文本哈希，工具调用用 callID（会话内
+    /// 天然唯一），重复内容追加出现序消歧。追加式增长（流式常态）下 id
+    /// 单调稳定；压缩换血时仅当「被删中段与保留尾段内容重复」才会让出现
+    /// 序移位——远优于纯位置编号的全量失效。`task-<taskID>` 是外部锚点
+    /// 协议，原样保留。
+    ///
+    /// 哈希用 djb2：确定性（跨进程一致），非安全用途，碰撞由出现序兜底。
+    private static func stableHash(_ text: String) -> String {
+        var hash: UInt64 = 5381
+        for byte in text.utf8 {
+            hash = (hash &* 33) &+ UInt64(byte)
+        }
+        return String(format: "%016llx", hash)
+    }
+
+    /// 行内容的判别键：同 kind 同内容 ⇒ 同基础 id。
+    private static func itemBaseID(_ item: BrainResponseItem) -> String? {
+        switch item {
+        case .message(let role, let content):
+            return "msg-\(role)-\(stableHash(content))"
+        case .plan(let steps):
+            return "plan-\(stableHash(steps.map(\.step).joined(separator: "\u{1F}")))"
+        case .imageItem(let callID, _):
+            return "img-\(callID)"
+        case .taskResult(let taskID, _, _, _, _):
+            return "task-\(taskID)"   // 外部锚点协议，不参与出现序
+        case .reasoning, .functionCall, .functionCallOutput:
+            return nil                // 折叠进活动分组，不单独成行
+        }
+    }
+
+    /// 活动条目的判别键：工具调用用 callID（唯一）；思考用文本哈希。
+    private static func entryBaseID(kind: AssistantActivityEntry.Kind) -> String {
+        switch kind {
+        case .thought(let text):
+            return "thought-\(stableHash(text))"
+        case .tool(let name, let callID, _, _, _):
+            return name == "tool"
+                ? "tool-output-\(callID)"
+                : "call-\(callID)"
+        }
+    }
+
     /// 把扁平 items 投影成可渲染行：连续的 reasoning / functionCall /
     /// functionCallOutput 合成一个活动分组，其余条目各自成行。
     static func rows(from items: [BrainResponseItem]) -> [AssistantTranscriptRow] {
         var rows: [AssistantTranscriptRow] = []
         var pending: [AssistantActivityEntry] = []
-        var groupStart = 0
+        /// 基础 id → 已出现次数：重复内容消歧（含活动分组与条目）。
+        var seen: [String: Int] = [:]
+
+        func occurrence(_ base: String) -> String {
+            let n = (seen[base] ?? 0) + 1
+            seen[base] = n
+            return "\(base)-\(n)"
+        }
 
         func flush() {
-            guard !pending.isEmpty else { return }
-            rows.append(.activity(AssistantActivityGroup(id: "activity-\(groupStart)", entries: pending)))
+            guard let first = pending.first else { return }
+            let groupID = occurrence("activity-\(entryBaseID(kind: first.kind))")
+            rows.append(.activity(AssistantActivityGroup(id: groupID, entries: pending)))
             pending = []
         }
 
         for (index, item) in items.enumerated() {
             switch item {
             case .reasoning(let summary):
-                if pending.isEmpty { groupStart = index }
-                pending.append(AssistantActivityEntry(id: "thought-\(index)", kind: .thought(summary)))
+                pending.append(AssistantActivityEntry(
+                    id: occurrence("thought-\(stableHash(summary))"), kind: .thought(summary)))
 
             case .functionCall(let callID, let name, let arguments):
-                if pending.isEmpty { groupStart = index }
                 pending.append(AssistantActivityEntry(
-                    id: "call-\(callID)-\(index)",
+                    id: "call-\(callID)",
                     kind: .tool(name: name, callID: callID, arguments: arguments,
                                 output: nil, isError: false)))
 
@@ -402,16 +453,23 @@ enum AssistantTranscriptProjector {
                     }
                 } else {
                     // 找不到配对调用（系统注入/中断补写）——单独成一条，信息不丢。
-                    if pending.isEmpty { groupStart = index }
                     pending.append(AssistantActivityEntry(
-                        id: "tool-output-\(callID)-\(index)",
+                        id: "tool-output-\(callID)",
                         kind: .tool(name: "tool", callID: callID, arguments: "",
                                     output: output, isError: isError)))
                 }
 
             default:
                 flush()
-                rows.append(.item(index, item))
+                // 未来新增 case（未被上面显式匹配且 itemBaseID 未覆盖）时
+                // 回退位置 id——宁可身份不稳，不可丢行。
+                let id: String
+                if let base = itemBaseID(item) {
+                    id = base.hasPrefix("task-") ? base : occurrence(base)
+                } else {
+                    id = "item-\(index)"
+                }
+                rows.append(.item(id: id, index: index, item))
             }
         }
         flush()
@@ -433,6 +491,9 @@ struct AssistantActivityRow: View {
     var forceOpenResults: Bool = false
 
     private var outputIDs: [String] { group.outputEntryIDs }
+    /// 展开后是否真有内容可看：只有一段单行思考时，意图已经印在折叠行上，
+    /// 展开只会得到一张空白卡片。
+    private var hasBody: Bool { !visibleEntries.isEmpty || !outputIDs.isEmpty }
     private var allResultsOpen: Bool {
         !outputIDs.isEmpty && outputIDs.allSatisfy { isOpen($0) }
     }
@@ -467,7 +528,7 @@ struct AssistantActivityRow: View {
                 .accessibilityHint(Text(isExpanded
                     ? PrototypeShell.text("Collapse activity", "收起活动过程")
                     : PrototypeShell.text("Expand activity", "展开活动过程")))
-            if isExpanded {
+            if isExpanded && hasBody {
                 VStack(alignment: .leading, spacing: 7) {
                     if !outputIDs.isEmpty { bulkControls }
                     ForEach(visibleEntries) { entry in
@@ -513,6 +574,7 @@ struct AssistantActivityRow: View {
             Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
                 .font(Airi.caption2Font.weight(.semibold))
                 .foregroundStyle(PrototypeShell.muted)
+                .opacity(hasBody ? 1 : 0)
                 .padding(.top, 1)
             Image(systemName: group.hasFailure ? "exclamationmark.triangle.fill" : "sparkles")
                 .font(Airi.caption2Font)
