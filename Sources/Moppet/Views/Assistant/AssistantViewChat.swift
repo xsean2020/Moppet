@@ -7,7 +7,7 @@ import UniformTypeIdentifiers
 
 extension AssistantView {
 
-    var displayItems: [BrainResponseItem] { preview?.items ?? brain.items }
+    var displayItems: [BrainResponseItem] { preview?.items ?? brain.displayItems() }
     var displayIsWorking: Bool { preview?.isWorking ?? brain.isRunning }
     var displayStreamingText: String { preview?.streamingText ?? brain.streamingText }
     var displayError: String? { preview.map(\.lastError) ?? brain.lastError }
@@ -295,42 +295,8 @@ extension AssistantView {
     }
 
     private func markdownBubble(_ content: String) -> some View {
-        let text = content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? L("(empty response)") : content
-        return VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text(preview == nil ? PetIdentity.name : "Moppet")
-                    .font(Airi.footnoteFont.weight(.medium))
-                    .foregroundStyle(PrototypeShell.muted)
-                Spacer()
-                Button {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(content, forType: .string)
-                } label: {
-                    Image(systemName: "doc.on.doc")
-                        .font(Airi.caption2Font)
-                        .foregroundStyle(PrototypeShell.muted)
-                }
-                .buttonStyle(.plain)
-                .help(PrototypeShell.text("Copy reply", "复制回答"))
-                .accessibilityLabel(PrototypeShell.text("Copy reply", "复制回答"))
-            }
-            Markdown(text)
-                .markdownTheme(.basic)
-                .markdownTextStyle { FontSize(13) }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .fill(PrototypeShell.surface)
-                )
-                .overlay {
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .strokeBorder(PrototypeShell.separator(increasedContrast: false), lineWidth: 1)
-                }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        AssistantMarkdownBubble(content: content, authorName: preview == nil ? PetIdentity.name : "Moppet")
+            .equatable()
     }
 
     private func streamingBubble(_ text: String) -> some View {
