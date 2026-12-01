@@ -3741,10 +3741,12 @@ enum BrainSmokeTest {
 
             // 端到端：编译产物喂给官方 MessageProcessor，surface 真实建立
             // （processor 会做 catalog/组件级校验，比 parser 更深一层）。
+            // catalog 用 Moppet 这本：DSL 的 createSurface 指向它（v0.9.1 下
+            // 组件只在默认 catalog 内解析），基础组件 + 自定义组件都在其中。
             // awaitMainValue：本 section 在同步上下文，复用文件内的
             // @MainActor + RunLoop 驱动工具。
             let surfaceCount = awaitMainValue { () -> Int in
-                let processor = MessageProcessor(catalogs: BasicCatalogImplementation.allCatalogs)
+                let processor = MessageProcessor(catalogs: A2UIMoppetCatalog.all)
                 for raw in messages {
                     if let message = try? parser.parse(jsonString: raw) {
                         processor.process(message: message)
@@ -3754,6 +3756,26 @@ enum BrainSmokeTest {
             }
             expect("a2ui: processor builds the surface end-to-end",
                    surfaceCount == 1, "surfaces=\(surfaceCount)")
+
+            // P3：自定义 catalog——metrics/tasks 宏在 surface 里解析为 Moppet
+            // 原生组件。surfacesMap.count == 1 是硬门槛；rootNode 非空说明
+            // 组件树真的建立（未知类型会变成 inert 节点、无 children）。
+            let customSurface = awaitMainValue { () -> (Int, Bool) in
+                let customMessages = (try? A2UIDSL.compile(
+                    "card \"状态\"\n  metrics\n  tasks",
+                    surfaceID: "smoke-moppet")) ?? []
+                let processor = MessageProcessor(catalogs: A2UIMoppetCatalog.all)
+                for raw in customMessages {
+                    if let message = try? parser.parse(jsonString: raw) {
+                        processor.process(message: message)
+                    }
+                }
+                let vm = processor.surfaceGroupModel.surfacesMap.values.first
+                return (processor.surfaceGroupModel.surfacesMap.count, vm?.rootNode != nil)
+            }
+            expect("a2ui: custom catalog builds the metrics/tasks surface",
+                   customSurface.0 == 1 && customSurface.1,
+                   "surfaces=\(customSurface.0) root=\(customSurface.1)")
 
             // P2：交互回传——按钮事件经桥把 (动作名, context[label]) 交给宿主。
             // 钩子在主线程调用（UI 点击），所以整段放进 awaitMainValue。

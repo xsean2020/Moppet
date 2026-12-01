@@ -171,7 +171,13 @@ struct A2UIBlockView: View {
     var body: some View {
         Group {
             if let surfaceVM {
-                Surface.makeWithBasicCatalogs(viewModel: surfaceVM)
+                // catalogs 必须与 processor 注册的一致：v0.9.1 下组件只在
+                // surface 默认 catalog（createSurface 指定的 Moppet catalog）
+                // 内解析，Surface 侧也必须能找到同一批实现。
+                Surface(
+                    viewModel: surfaceVM,
+                    catalogs: A2UIMoppetCatalog.all,
+                    defaultCatalogID: surfaceVM.defaultCatalogID ?? A2UIDSL.catalogURI)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.vertical, 4)
             } else if failed {
@@ -204,7 +210,7 @@ struct A2UIBlockView: View {
 
         do {
             let messages = try A2UIDSL.compile(trimmed + "\n", surfaceID: surfaceID)
-            let processor = MessageProcessor(catalogs: BasicCatalogImplementation.allCatalogs,
+            let processor = MessageProcessor(catalogs: A2UIMoppetCatalog.all,
                                              actionHandler: actionBridge)
             let parser = MessageParser()
             for raw in messages {

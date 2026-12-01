@@ -32,9 +32,13 @@ enum A2UIDSL {
         var description: String { "a2ui 第 \(line) 行：\(message)" }
     }
 
-    /// v0.9.1 Basic Catalog URI（Text 支持 h1–h5，聊天标题需要）。
-    /// 与 V09BasicCatalog.v091CatalogURI 一致。
-    private static let catalogURI = "https://a2ui.org/specification/v0_9_1/catalogs/basic/catalog.json"
+    /// Moppet 自定义 catalog URI（P3）：v0.9.1 基础组件 + `Metrics`/`Tasks`。
+    ///
+    /// createSurface 必须指向它：v0.9.1 下组件只在 surface 的**默认** catalog
+    /// 里解析（逐组件 `catalogId` 路由是 v1.0 才有的），未知类型会成为
+    /// `unknownType` 惰性节点、不渲染。所以自定义组件必须与 18 个基础组件注册
+    /// 在同一本 catalog 里，见 `A2UIMoppetCatalog`。
+    static let catalogURI = "https://moppet.app/a2ui/v0_9_1/catalog.json"
 
     /// DSL → A2UI JSONL 消息（createSurface + updateComponents）。
     static func compile(_ source: String, surfaceID: String) throws -> [String] {
