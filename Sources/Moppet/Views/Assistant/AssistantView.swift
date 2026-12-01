@@ -70,13 +70,27 @@ struct AssistantView: View {
         let path: String
     }
 
+    /// Work 会话管理目标：侧栏的重命名/删除都指向「项目 + 会话」。
+    struct WorkSessionRef: Identifiable {
+        let projectID: String
+        let sessionID: String
+        let title: String
+        var id: String { "\(projectID)/\(sessionID)" }
+    }
+
     /// 离屏探针（PageRenderProbe）用：强制初始展示面，验收截图走真实
     /// 组件与种子数据，不伪造会话内容。
     static var debugForceWorkspace = false
     static var debugForceCapabilities = false
     static var debugSeedWorkspaceTasks = false
+    /// 离屏探针用：种子任务里选中已完成的那条，验收结果卡片（分析 + markdown）。
+    static var debugSelectCompletedTask = false
     static var debugOpenDirectoryManager = false
     static var debugInspectorTabOverride: String?
+    /// 离屏探针用：强制展开 transcript 里的活动分组，便于截图验证展开态。
+    static var debugExpandActivity = false
+    /// 离屏探针用：连活动分组里的工具结果也一并展开（二级展开态）。
+    static var debugExpandActivityResults = false
 
     /// Injected, read-only transcript state for isolated render probes/previews.
     var preview: AssistantPreviewSnapshot? = nil
@@ -85,6 +99,8 @@ struct AssistantView: View {
 
     @State var store: ChatSessionStore
     @StateObject var wsStore: AssistantWorkspaceStore
+    /// transcript 投影缓存（A1）：items 等值时跳过重投影与派生值重算。
+    @State var projectionStore = TranscriptProjectionStore()
     @StateObject var skills = SkillsStore.shared
     @StateObject var mcp = MCPCapabilityCenter.shared
     @State var chatSettings: AISettings
@@ -109,17 +125,35 @@ struct AssistantView: View {
     @State var autoFollow = true
     @State var scrollProxy: ScrollViewProxy?
     @State var expandedTaskResults: Set<String> = []
+    @State var expandedActivity: Set<String> = []
+    /// 活动分组里已展开的工具输出（二级展开）。
+    @State var expandedActivityResults: Set<String> = []
     @State var expandedWorkProcess: Set<String> = []
+    /// 计划胶囊正文的自然高度。胶囊是 chrome：正文再长也只能在卡内滚动，
+    /// 不能把窗口顶走（否则折叠按钮和输入框都会被挤出可视区域）。
+    @State var planBodyHeight: CGFloat = 0
     /// Per-project disclosure in the Work sidebar: nil → active project opens.
     @State var projectExpansion: [String: Bool] = [:]
-    /// Projects whose long task list is fully expanded in the sidebar.
-    @State var expandedProjectTaskLists: Set<String> = []
+    /// Projects whose long session list is fully expanded in the sidebar.
+    @State var expandedProjectSessionLists: Set<String> = []
+    /// 会话管理：重命名/删除的目标与输入草稿。
+    @State var workSessionRename: WorkSessionRef?
+    @State var workSessionDelete: WorkSessionRef?
+    @State var workSessionRenameDraft = ""
     @State var taskStripExpanded = true
     @State var inboxExpanded = false
     @State var showingAgentSettings = false
     @State var showingWorkSettings = false
     @State var sessionToDelete: ChatSessionStore.SessionInfo?
     @State var managingHistory = false
+    @State var sessionSearch = ""
+    /// 侧栏里已展开「任务」子列表的会话。
+    @State var expandedSessionTasks: Set<String> = []
+    /// 跨会话锚点跳转：目标会话 + 锚点（任务结果行 = "task-<taskID>"）。
+    @State var pendingAnchor: String?
+    @State var pendingAnchorSessionID: String?
+    /// 刚被定位到的行（短暂高亮，方便在长会话里认出落点）。
+    @State var highlightedAnchor: String?
     @State var selectedSessionIDs: Set<String> = []
     @State var batchDeletion: HistoryDeletion?
 
@@ -299,7 +333,7 @@ struct AssistantView: View {
     var workSlashCommands: [SlashCommand] {
         [
             SlashCommand(name: "/new", summary: PrototypeShell.text(
-                "create a Work conversation in this project", "在此项目中新建 Work 对话"), icon: "plus.circle"),
+                "start a new session in this project", "在此项目中新建会话"), icon: "plus.circle"),
             SlashCommand(name: "/cd", summary: PrototypeShell.text(
                 "choose a working folder within authorized roots", "选择已授权根目录中的工作目录"), icon: "folder.badge.gear"),
             SlashCommand(name: "/diff", summary: PrototypeShell.text(
@@ -399,6 +433,7 @@ struct AssistantView: View {
                 captureNavigation()
             }
             .onChange(of: selectedSessionIDs) { _, _ in captureNavigation() }
+            .onChange(of: expandedSessionTasks) { _, _ in captureNavigation() }
             .onChange(of: managingHistory) { _, _ in captureNavigation() }
             .onChange(of: batchDeletion?.id) { _, _ in captureNavigation() }
             .onChange(of: draft) { _, value in
@@ -466,6 +501,10 @@ struct AssistantView: View {
             guard preview == nil || navigationProbe != nil else { return }
             returnToChat()
         }
+        .onReceive(NotificationCenter.default.publisher(for: ChatDeepLink.notification)) { _ in
+            guard preview == nil else { return }
+            consumeDeepLinkIfNeeded()
+        }
         .onChange(of: page) { _, _ in captureNavigation() }
         .onChange(of: chatSelection) { _, _ in captureNavigation() }
         .onChange(of: brain.sessionID) { _, newValue in
@@ -487,10 +526,20 @@ struct AssistantView: View {
         .onChange(of: store.currentSessionID) { _, _ in
             notices = []
             expandedTaskResults = []
+            expandedActivity = []
+            expandedActivityResults = []
             autoFollow = true
-            Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 50_000_000)
-                scrollProxy?.scrollTo("brain-bottom", anchor: .bottom)
+            if let anchor = pendingAnchor,
+               let target = pendingAnchorSessionID,
+               target == store.currentSessionID {
+                pendingAnchor = nil
+                pendingAnchorSessionID = nil
+                scrollToAnchor(anchor)
+            } else {
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 50_000_000)
+                    scrollProxy?.scrollTo("brain-bottom", anchor: .bottom)
+                }
             }
         }
     }
@@ -675,6 +724,9 @@ struct AssistantView: View {
             }
             .padding(.horizontal, 16)
             .padding(.bottom, 8)
+            if !store.sessions.isEmpty {
+                sessionSearchField
+            }
             if store.totalSessions > store.sessions.count {
                 Text(PrototypeShell.text("Showing latest \(store.sessions.count)",
                                          "仅显示最近 \(store.sessions.count) 条"))
@@ -691,8 +743,13 @@ struct AssistantView: View {
                             .font(Airi.footnoteFont)
                             .foregroundStyle(.secondary)
                             .padding(.vertical, 12)
+                    } else if filteredSessions.isEmpty {
+                        Text(PrototypeShell.text("No matching chats", "没有匹配的聊天记录"))
+                            .font(Airi.footnoteFont)
+                            .foregroundStyle(.secondary)
+                            .padding(.vertical, 12)
                     }
-                    ForEach(store.sessions, id: \.id) { info in historyRow(info) }
+                    ForEach(filteredSessions, id: \.id) { info in historyRow(info) }
                 }
                 .padding(.horizontal, 10)
             }
@@ -701,52 +758,220 @@ struct AssistantView: View {
         .accessibilityIdentifier("assistant.history")
     }
 
+    private var filteredSessions: [ChatSessionStore.SessionInfo] {
+        let query = sessionSearch.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return store.sessions }
+        return store.sessions.filter { $0.title.localizedStandardContains(query) }
+    }
+
+    /// 会话搜索框（opencode 的 recent-session 搜索等价物）：窄栏里只占一行。
+    private var sessionSearchField: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(Airi.caption2Font)
+                .foregroundStyle(PrototypeShell.muted)
+            TextField(PrototypeShell.text("Search chats", "搜索聊天记录"), text: $sessionSearch)
+                .textFieldStyle(.plain)
+                .font(Airi.captionFont)
+                .foregroundStyle(PrototypeShell.ink)
+                .accessibilityLabel(Text(PrototypeShell.text("Search chats", "搜索聊天记录")))
+            if !sessionSearch.isEmpty {
+                Button { sessionSearch = "" } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(Airi.caption2Font)
+                        .foregroundStyle(PrototypeShell.muted)
+                }
+                .buttonStyle(.plain)
+                .help(PrototypeShell.text("Clear search", "清除搜索"))
+                .accessibilityLabel(Text(PrototypeShell.text("Clear search", "清除搜索")))
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(PrototypeShell.surface,
+                    in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .strokeBorder(assistantHairline, lineWidth: 1)
+                .allowsHitTesting(false)
+        }
+        .padding(.horizontal, 12)
+        .padding(.bottom, 8)
+    }
+
     private func historyRow(_ info: ChatSessionStore.SessionInfo) -> some View {
         let checked = selectedSessionIDs.contains(info.id)
         let active = managingHistory ? checked : info.id == store.currentSessionID
-        return assistantAction("assistant.history.row.\(info.id)", action: {
-            if managingHistory {
-                if selectedSessionIDs.contains(info.id) { selectedSessionIDs.remove(info.id) }
-                else { selectedSessionIDs.insert(info.id) }
-            } else { confirmSessionSwitch(.resume(info)) }
-        }) {
-            HStack(spacing: 8) {
-                if managingHistory {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 4)
-                            .fill(checked ? Color.accentColor : Color.clear)
-                        RoundedRectangle(cornerRadius: 4)
-                            .strokeBorder(checked ? Color.accentColor : PrototypeShell.muted.opacity(0.6), lineWidth: 1)
-                        if checked { PrototypeIcon(name: .check, size: 12).foregroundStyle(.white) }
+        let isRunning = !managingHistory && info.id == store.currentSessionID && store.brain.isRunning
+        let attention = TaskLedger.shared.attentionCount(for: info.id)
+        let tasks = managingHistory ? [] : TaskLedger.shared.records(for: info.id)
+        let tasksExpanded = expandedSessionTasks.contains(info.id)
+        return VStack(spacing: 2) {
+            HStack(spacing: 0) {
+                assistantAction("assistant.history.row.\(info.id)", action: {
+                    if managingHistory {
+                        if selectedSessionIDs.contains(info.id) { selectedSessionIDs.remove(info.id) }
+                        else { selectedSessionIDs.insert(info.id) }
+                    } else { confirmSessionSwitch(.resume(info)) }
+                }) {
+                    HStack(spacing: 8) {
+                        if managingHistory {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 4)
+                                    .fill(checked ? Color.accentColor : Color.clear)
+                                RoundedRectangle(cornerRadius: 4)
+                                    .strokeBorder(checked ? Color.accentColor : PrototypeShell.muted.opacity(0.6), lineWidth: 1)
+                                if checked { PrototypeIcon(name: .check, size: 12).foregroundStyle(.white) }
+                            }
+                            .frame(width: 16, height: 16)
+                            .accessibilityHidden(true)
+                        } else {
+                            PrototypeIcon(name: .chat, size: 14)
+                                .foregroundStyle(active ? Color.accentColor : PrototypeShell.muted)
+                        }
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(info.title)
+                                .font(Airi.captionFont)
+                                .foregroundStyle(active ? PrototypeShell.ink : PrototypeShell.muted)
+                                .lineLimit(1)
+                            HStack(spacing: 6) {
+                                Text(L10n.relativeDate(info.date))
+                                    .font(Airi.caption2Font)
+                                    .foregroundStyle(PrototypeShell.muted)
+                                if attention > 0, !managingHistory {
+                                    Text("\(attention)")
+                                        .font(Airi.caption2Font.weight(.semibold))
+                                        .monospacedDigit()
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 4)
+                                        .padding(.vertical, 1)
+                                        .background(Capsule().fill(Airi.danger))
+                                        .help(PrototypeShell.text("Unfinished questions in this chat",
+                                                                  "此会话有未完成的问题"))
+                                }
+                            }
+                        }
+                        Spacer(minLength: 0)
+                        if isRunning {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .scaleEffect(0.7)
+                                .frame(width: 12, height: 12)
+                                .help(PrototypeShell.text("Replying…", "正在回复…"))
+                                .accessibilityLabel(Text(PrototypeShell.text("Replying", "正在回复")))
+                        }
                     }
-                    .frame(width: 16, height: 16)
-                    .accessibilityHidden(true)
-                } else {
-                    PrototypeIcon(name: .chat, size: 14)
-                        .foregroundStyle(active ? Color.accentColor : PrototypeShell.muted)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
                 }
-                Text(info.title)
-                    .font(Airi.captionFont)
-                    .foregroundStyle(active ? PrototypeShell.ink : PrototypeShell.muted)
-                    .lineLimit(1)
-                Spacer(minLength: 0)
+                .accessibilityLabel(managingHistory
+                    ? PrototypeShell.text("Select chat: \(info.title)", "选择聊天记录：\(info.title)") : info.title)
+                .accessibilityValue(managingHistory
+                    ? (checked ? PrototypeShell.text("Selected", "已选择") : PrototypeShell.text("Not selected", "未选择")) : "")
+
+                // 任务子项开合：任务只是本会话的锚点，点击后跳到结果卡位置。
+                if !tasks.isEmpty, !managingHistory {
+                    assistantAction("assistant.history.tasks.\(info.id)", action: {
+                        // 从当前状态派生，而不是闭包捕获的开合值：探针只注册
+                        // 一次 action，捕获值会让「再点一次」仍是展开。
+                        if expandedSessionTasks.contains(info.id) {
+                            expandedSessionTasks.remove(info.id)
+                        } else {
+                            expandedSessionTasks.insert(info.id)
+                        }
+                    }) {
+                        HStack(spacing: 2) {
+                            Text("\(tasks.count)")
+                                .font(Airi.caption2Font.weight(.medium))
+                                .monospacedDigit()
+                            Image(systemName: tasksExpanded ? "chevron.down" : "chevron.right")
+                                .font(.system(size: 8, weight: .semibold))
+                        }
+                        .foregroundStyle(PrototypeShell.muted)
+                        .frame(minWidth: 22, minHeight: 22)
+                        .contentShape(Rectangle())
+                    }
+                    .help(PrototypeShell.text("Show this chat's tasks", "展开此会话的任务"))
+                    .accessibilityLabel(Text(PrototypeShell.text("Tasks in this chat", "此会话的任务")))
+                }
             }
             .padding(.horizontal, 9)
-            .padding(.vertical, 9)
+            .padding(.vertical, 7)
             .background(active ? Color.accentColor.opacity(0.12) : .clear,
                         in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-            .contentShape(Rectangle())
+
+            if tasksExpanded {
+                ForEach(tasks) { record in
+                    sessionTaskRow(record, sessionID: info.id)
+                }
+            }
         }
-        .accessibilityLabel(managingHistory
-            ? PrototypeShell.text("Select chat: \(info.title)", "选择聊天记录：\(info.title)") : info.title)
-        .accessibilityValue(managingHistory
-            ? (checked ? PrototypeShell.text("Selected", "已选择") : PrototypeShell.text("Not selected", "未选择")) : "")
         .contextMenu {
             if !managingHistory {
                 Button(PrototypeShell.text("Delete chat history", "删除聊天记录"), role: .destructive) {
                     sessionToDelete = info
                 }
             }
+        }
+    }
+
+    /// 侧栏会话下的单个任务行：状态点 + 标题 + 简短结局；点击跳到该会话里
+    /// 的结果卡位置（无结果卡的任务退回该会话底部）。
+    private func sessionTaskRow(_ record: TaskRecord, sessionID: String) -> some View {
+        Button {
+            jumpToAnchor(ChatDeepLink.taskAnchor(record.id), sessionID: sessionID)
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: taskStatusSymbol(record))
+                    .font(.system(size: 10))
+                    .foregroundStyle(taskStatusColor(record))
+                    .frame(width: 12)
+                Text(record.title.isEmpty ? PrototypeShell.text("(image)", "（图片）") : record.title)
+                    .font(Airi.caption2Font)
+                    .foregroundStyle(PrototypeShell.muted)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+                Text(jumpAvailability(record))
+                    .font(.caption2)
+                    .foregroundStyle(PrototypeShell.muted.opacity(0.7))
+            }
+            .padding(.leading, 30)
+            .padding(.trailing, 9)
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(PrototypeShell.text("Jump to this task's result", "跳到此任务的结果位置"))
+        .accessibilityLabel(Text(record.title))
+    }
+
+    private func jumpAvailability(_ record: TaskRecord) -> String {
+        // 结果卡只对成功/失败/取消且已投递的任务存在；其余跳会话底部。
+        switch record.outcome {
+        case "completed", "failed", "cancelled":
+            return PrototypeShell.text("view", "查看")
+        default:
+            return PrototypeShell.text("open", "打开")
+        }
+    }
+
+    private func taskStatusSymbol(_ record: TaskRecord) -> String {
+        if record.isLive { return "arrow.triangle.2.circlepath" }
+        switch record.outcome {
+        case "completed": return "checkmark.circle.fill"
+        case "failed": return "xmark.octagon.fill"
+        case "cancelled", "interrupted", "dropped": return "exclamationmark.triangle.fill"
+        default: return "circle"
+        }
+    }
+
+    private func taskStatusColor(_ record: TaskRecord) -> Color {
+        if record.isLive { return Airi.primary }
+        switch record.outcome {
+        case "completed": return Airi.success
+        case "failed": return Airi.danger
+        case "cancelled", "interrupted", "dropped": return Airi.warning
+        default: return PrototypeShell.muted
         }
     }
 
@@ -1013,6 +1238,7 @@ struct AssistantView: View {
             WindowRouter.shared.openMainHandler = { openWindow(id: "main") }
             WindowRouter.shared.openChatHandler = { openWindow(id: "chat") }
             consumePendingSkill()
+            consumeDeepLinkIfNeeded()
         }
     }
 
@@ -1021,6 +1247,7 @@ struct AssistantView: View {
     private func returnToChat() {
         page = .chat
         consumePendingSkill()
+        consumeDeepLinkIfNeeded()
         captureNavigation()
     }
 
@@ -1031,6 +1258,7 @@ struct AssistantView: View {
         navigationProbe.surfaceMode = surfaceMode
         navigationProbe.managingHistory = managingHistory
         navigationProbe.selectedSessionIDs = selectedSessionIDs
+        navigationProbe.expandedSessionTaskIDs = expandedSessionTasks
         navigationProbe.pendingDeletionIDs = batchDeletion?.sessionIDs ?? []
         navigationProbe.displayedSessionIDs = store.sessions.map(\.id)
         navigationProbe.historyCount = store.totalSessions
@@ -1102,6 +1330,60 @@ struct AssistantView: View {
             chatSelection = CapabilitySelection()
         case .resume(let info):
             store.resume(info)
+        }
+    }
+
+    // MARK: - 锚点跳转（任务 ↔ 会话位置）
+
+    /// 任务记录/侧栏任务 → 会话里的具体位置。会话不同就先切过去，切换完成后
+    /// 由 `transcript` 的 onChange 消费 `pendingAnchor` 再滚动 + 高亮。
+    func jumpToAnchor(_ anchor: String, sessionID: String) {
+        surfaceMode = "chat"
+        if store.currentSessionID == sessionID {
+            pendingAnchor = nil
+            pendingAnchorSessionID = nil
+            scrollToAnchor(anchor)
+            return
+        }
+        guard let info = sessionInfo(for: sessionID) else { return }
+        pendingAnchor = anchor
+        pendingAnchorSessionID = sessionID
+        confirmSessionSwitch(.resume(info))
+    }
+
+    /// 会话可能已滑出侧栏的最近 50 条窗口——直接按 id 读 rollout 兜底，
+    /// 否则「点任务却跳不过去」。
+    func sessionInfo(for sessionID: String) -> ChatSessionStore.SessionInfo? {
+        if let info = store.sessions.first(where: { $0.id == sessionID }) { return info }
+        guard let session = BrainRollout.load(sessionID: sessionID) else { return nil }
+        return ChatSessionStore.SessionInfo(
+            id: sessionID,
+            title: BrainRollout.titleForSession(sessionID: sessionID) ?? sessionID,
+            date: session.meta.timestamp,
+            itemCount: session.items.count)
+    }
+
+    func consumeDeepLinkIfNeeded() {
+        guard let jump = ChatDeepLink.take() else { return }
+        page = .chat
+        jumpToAnchor(jump.anchor, sessionID: jump.sessionID)
+    }
+
+    /// 滚动到锚点并短暂高亮。会话刚切换/刚恢复时行还没布局，做几次重试。
+    func scrollToAnchor(_ anchor: String) {
+        autoFollow = false
+        highlightedAnchor = anchor
+        Task { @MainActor in
+            for delay in [40, 140, 320] as [UInt64] {
+                try? await Task.sleep(nanoseconds: delay * 1_000_000)
+                withAnimation(Airi.controlAnimation) {
+                    scrollProxy?.scrollTo(anchor, anchor: .center)
+                }
+            }
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            if highlightedAnchor == anchor {
+                withAnimation(.easeOut(duration: 0.4)) { highlightedAnchor = nil }
+            }
         }
     }
 

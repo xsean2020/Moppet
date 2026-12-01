@@ -66,11 +66,57 @@ extension AssistantView {
         }
     }
 
+    /// 投影后的可渲染行：连续思考/工具调用折叠成一行活动摘要
+    /// （见 AssistantActivity.swift）。正文、计划、图片、任务卡保持原样。
+    /// A1：投影经 TranscriptProjectionStore 缓存——items 等值时跳过重投影，
+    /// 流式期间 body 重求值不再全量重算。
+    var displayRows: [AssistantTranscriptRow] {
+        projectionStore.rows(for: displayItems)
+    }
+
+    /// 当前 transcript 里的活动分组（用于全局展开/折叠）。
+    private var activityGroups: [AssistantActivityGroup] {
+        displayRows.compactMap { row in
+            if case .activity(let group) = row.content { return group }
+            return nil
+        }
+    }
+
+    private var allActivityExpanded: Bool {
+        !activityGroups.isEmpty && activityGroups.allSatisfy { expandedActivity.contains($0.id) }
+    }
+
+    /// 全局「全部展开 / 全部折叠」：多组活动时一次铺开（组 + 结果）或全部收回。
+    private var activityBulkBar: some View {
+        HStack(spacing: 10) {
+            Spacer(minLength: 0)
+            Button {
+                if allActivityExpanded {
+                    expandedActivity.removeAll()
+                    expandedActivityResults.removeAll()
+                } else {
+                    expandedActivity = Set(activityGroups.map(\.id))
+                    expandedActivityResults = Set(activityGroups.flatMap(\.outputEntryIDs))
+                }
+            } label: {
+                Text(allActivityExpanded
+                     ? PrototypeShell.text("Collapse all activity", "全部折叠")
+                     : PrototypeShell.text("Expand all activity", "全部展开"))
+                    .font(Airi.caption2Font)
+                    .foregroundStyle(PrototypeShell.muted)
+            }
+            .buttonStyle(.plain)
+            .help(PrototypeShell.text("Expand every activity group and its results",
+                                      "展开所有活动分组及其结果"))
+        }
+        .padding(.horizontal, 2)
+    }
+
     private func scrollToLatest(_ proxy: ScrollViewProxy) {
         guard autoFollow else { return }
-        if let last = displayItems.indices.last {
+        if let last = displayRows.last {
             withAnimation(Airi.controlAnimation) {
-                proxy.scrollTo("brain-\(last + 1)", anchor: .bottom)
+                proxy.scrollTo(last.id, anchor: .bottom)
             }
         }
     }
@@ -87,9 +133,12 @@ extension AssistantView {
         if preview == nil, !TaskLedger.shared.unacknowledged().isEmpty {
             taskInboxBanner
         }
-        ForEach(Array(displayItems.enumerated()), id: \.offset) { index, item in
-            brainBubble(item, index: index)
-                .id("brain-\(index + 1)")
+        if activityGroups.count > 1 {
+            activityBulkBar
+        }
+        ForEach(displayRows) { row in
+            transcriptRow(row)
+                .id(row.id)
         }
         if !store.scheduler.tasks.isEmpty {
             taskStripHeader
@@ -139,6 +188,54 @@ extension AssistantView {
     }
 
     @ViewBuilder
+    private func transcriptRow(_ row: AssistantTranscriptRow) -> some View {
+        switch row.content {
+        case .activity(let group):
+            AssistantActivityRow(
+                group: group,
+                isExpanded: expandedActivity.contains(group.id) || assistantActivityForcedExpanded,
+                onToggle: {
+                    if expandedActivity.contains(group.id) {
+                        expandedActivity.remove(group.id)
+                    } else {
+                        expandedActivity.insert(group.id)
+                    }
+                },
+                openOutputs: $expandedActivityResults,
+                forceOpenResults: assistantActivityResultsForcedOpen)
+        case .item(let index, let item):
+            brainBubble(item, index: index)
+                .overlay {
+                    // 定位落点：短暂描一圈主色，长会话里一眼认出跳到了哪。
+                    if highlightedAnchor == row.id {
+                        RoundedRectangle(cornerRadius: Airi.radiusCard, style: .continuous)
+                            .strokeBorder(Color.accentColor, lineWidth: 2)
+                            .padding(-3)
+                            .allowsHitTesting(false)
+                    }
+                }
+        }
+    }
+
+    /// DEBUG 探针用：强制展开活动分组，便于截图验证展开态。
+    private var assistantActivityForcedExpanded: Bool {
+        #if DEBUG
+        AssistantView.debugExpandActivity
+        #else
+        false
+        #endif
+    }
+
+    /// DEBUG 探针用：连工具结果一起展开（二级展开态）。
+    private var assistantActivityResultsForcedOpen: Bool {
+        #if DEBUG
+        AssistantView.debugExpandActivityResults
+        #else
+        false
+        #endif
+    }
+
+    @ViewBuilder
     private func brainBubble(_ item: BrainResponseItem, index: Int) -> some View {
         switch item {
         case .message(let role, let content):
@@ -148,8 +245,8 @@ extension AssistantView {
                 markdownBubble(content)
             }
         case .reasoning:
-            // Chat stays on the answer: the reasoning chain and tool calls are
-            // deliberately not rendered here (Work shows them as a disclosure).
+            // 连续活动已被投影折叠成 AssistantActivityRow；这两条分支只在
+            // 投影之外的直连渲染（如旧调用点）里兜底，保持不丢内容。
             EmptyView()
         case .functionCall:
             EmptyView()
@@ -238,9 +335,7 @@ extension AssistantView {
 
     private func streamingBubble(_ text: String) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Markdown(text)
-                .markdownTheme(.basic)
-                .markdownTextStyle { FontSize(13) }
+            PacedStreamingText(text: text)
             HStack(spacing: 3) {
                 ForEach(0..<3, id: \.self) { _ in
                     Circle()
@@ -1346,9 +1441,11 @@ extension AssistantView {
 
     func approvalLabel(_ policy: BrainApprovalPolicy) -> String {
         switch policy {
-        case .untrusted: PrototypeShell.text("Ask always", "每次询问")
-        case .onRequest: PrototypeShell.text("On request", "按需审批")
-        case .never: PrototypeShell.text("Never ask (auto-run)", "从不询问（自动执行）")
+        case .untrusted: PrototypeShell.text("Ask always (legacy)", "每次询问（旧版）")
+        case .plan: PrototypeShell.text("Plan mode · read-only", "计划模式 · 只读取")
+        case .onChange: PrototypeShell.text("Confirm changes", "变更前确认")
+        case .onRequest: PrototypeShell.text("Autonomous · ask when risky", "自主模式 · 有风险时询问")
+        case .never: PrototypeShell.text("Full access · fewer prompts", "完全访问 · 减少确认")
         }
     }
 
@@ -1435,13 +1532,13 @@ extension AssistantView {
                     setWorkConfiguration(updated)
                 }
             )) {
-                ForEach(BrainApprovalPolicy.allCases) { policy in
+                ForEach(BrainApprovalPolicy.menuCases) { policy in
                     Text(approvalLabel(policy)).tag(policy)
                 }
             }
             .help(PrototypeShell.text(
-                "Always ask · Let the model request approval · Never ask (auto-run)",
-                "每次询问 · 由模型申请审批 · 从不询问（自动执行）"))
+                "Plan · Confirm changes · Autonomous (ask when risky) · Full access (fewer prompts)",
+                "计划模式 · 变更前确认 · 自主模式（有风险时询问）· 完全访问（减少确认）"))
             if currentWorkConfiguration.sandboxMode == .workspaceWrite {
                 Toggle(PrototypeShell.text("Command network access", "命令网络访问"), isOn: Binding(
                     get: { currentWorkConfiguration.networkAccess },
@@ -1517,7 +1614,7 @@ extension AssistantView {
                     get: { brain.approvalPolicy },
                     set: { store.brain.approvalPolicy = $0 }
                 )) {
-                    ForEach(BrainApprovalPolicy.allCases) { policy in
+                    ForEach(BrainApprovalPolicy.menuCases) { policy in
                         Text(approvalLabel(policy)).tag(policy)
                     }
                 }
