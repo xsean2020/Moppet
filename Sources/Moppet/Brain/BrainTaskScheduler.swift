@@ -468,7 +468,7 @@ final class BrainTaskScheduler {
                 _ = await child.trySubmit(prompt, images: images)   // 原子占位（§5.3）
                 if Task.isCancelled { break }                       // 取消点：先于 lastError 分类复查——cancelTask 标记本 Task 后不再续发
                 if child.lastError == nil { break }                 // 成功
-                if child.lastError == "cancelled" { break }         // 取消 → 结账为 cancelled
+                if child.lastError == BrainAgent.cancelledError { break }         // 取消 → 结账为 cancelled
                 guard !Task.isCancelled, Self.isTransient(child.lastError ?? ""), attempt < 3 else { break }
                 attempt += 1
                 resumed = true
@@ -509,8 +509,8 @@ final class BrainTaskScheduler {
                             resumed: Bool = false, reason: String? = nil) {
         guard var task = tasks.first(where: { $0.id == id }), task.runState != .ended else { return }
         // 分类：child==nil（排队中直接取消）→ .cancelled；
-        //       child.lastError == "cancelled" → .cancelled；非 nil → .failed；否则 .completed
-        if child == nil || child?.lastError == "cancelled" {
+        //       child.lastError == cancelledError → .cancelled；非 nil → .failed；否则 .completed
+        if child == nil || child?.lastError == BrainAgent.cancelledError {
             task.outcome = .cancelled
         } else if child?.lastError != nil {
             task.outcome = .failed

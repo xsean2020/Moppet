@@ -167,7 +167,10 @@ extension AssistantView {
                 streamingBubble(displayStreamingText)
                     .id("brain-streaming")
             } else {
+                // D2：流式→完成切换加过渡——虚线流式卡被成品气泡替换时
+                // 直接跳变，动画让「回答完成」有落定的视觉句点。
                 markdownBubble(displayStreamingText)
+                    .transition(.opacity)
             }
         } else if displayIsWorking {
             HStack(spacing: 8) {
@@ -181,7 +184,7 @@ extension AssistantView {
             .id("brain-streaming")
         }
         if let error = displayError {
-            let cancelled = error == "cancelled"
+            let cancelled = error == BrainAgent.cancelledError
             Label(cancelled ? L("Turn cancelled") : error,
                   systemImage: cancelled ? "stop.circle" : "exclamationmark.triangle.fill")
                 .font(Airi.footnoteFont)
@@ -390,11 +393,16 @@ extension AssistantView {
         NSWorkspace.shared.open(url)
     }
 
+    /// 任务结果卡折叠阈值（D3 常量化）：超过该字数才显示「展开/收起」，
+    /// 低于则默认 6 行内已能看全。
+    private static let taskResultExpandThreshold = 160
+    private static let taskResultCollapsedLineLimit = 6
+
     private func taskResultCard(taskID: String, title: String, status: String,
                                 summary: String, usageTokens: Int?) -> some View {
         let ended = store.scheduler.recentEnded.first { $0.id == taskID }
         let isExpanded = expandedTaskResults.contains(taskID)
-        let canExpand = summary.count > 160
+        let canExpand = summary.count > Self.taskResultExpandThreshold
         return VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
                 Image(systemName: status == "completed" ? "checkmark.circle.fill"
@@ -420,7 +428,7 @@ extension AssistantView {
                     FontSize(12)
                     ForegroundColor(Airi.neutral700)
                 }
-                .lineLimit(isExpanded ? nil : 6)
+                .lineLimit(isExpanded ? nil : Self.taskResultCollapsedLineLimit)
             if canExpand {
                 Button {
                     if isExpanded { expandedTaskResults.remove(taskID) }

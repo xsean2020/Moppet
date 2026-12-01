@@ -6,8 +6,19 @@ import AISDKProviderUtils
 
 // MARK: - Model stream events
 
-enum BrainStreamEvent {
-    case textDelta(String)
+/// 一段思维链 + 它在历史里的位置（`afterIndex` = 产生时的 items.count）。
+/// 有了位置，Chat 的投影能把「为什么这么做」放回它对应的那一轮活动里，
+/// 而不是把整场会话的思考都堆在最后。
+struct BrainReasoningNote: Equatable {
+    var afterIndex: Int
+    var text: String
+}
+
+enum BrainStreamEvent {    case textDelta(String)
+    /// 模型的思维链增量（provider 的 reasoning summary）。不进 `items`：
+    /// Responses 后端会拒收回放出来的合成 reasoning 项（400）。它走
+    /// `BrainAgent.reasoningLog` 这条侧信道，只给 UI 看「为什么这么做」。
+    case reasoningDelta(String)
     case toolCall(BrainToolCall)
     case completed(finalMessage: String?, usage: BrainUsage?)
 }
@@ -41,33 +52,22 @@ struct SDKChatModel: BrainModel {
         // messages inside `messages` (AI_InvalidPromptError).
         // One-shot callers pass an empty developer note; strict vendors
         // reject an empty user message, so only send one when present.
+        // History goes through BrainContextWindow: stale/duplicate/empty tool
+        // output is compressed before it reaches the wire, so a turn full of
+        // probes stops being paid for on every later turn.
         var messages: [ModelMessage] = []
-        if !developer.isEmpty { messages.append(.user(developer)) }
-        for item in history {
+        for item in BrainContextWindow.items(
+            developer: developer, history: history,
+            summary: { BrainOutputCompactor.shared.summary(forStored: $0) }) {
             switch item {
-            case .message(let role, let content):
-                if role == "assistant" {
-                    messages.append(.assistant(content))
-                } else if !content.isEmpty {
-                    messages.append(.user(content))
-                }
-            case .functionCall(let callID, let name, let arguments):
-                // Represented via the SDK tool loop; re-inject as a note so the
-                // model retains context when resuming cross-vendor sessions.
-                messages.append(.assistant("called \(name)(\(arguments)) id=\(callID)"))
-            case .functionCallOutput(_, let output):
-                messages.append(.user("tool output: \(output.prefix(2000))"))
-            case .reasoning(let summary):
-                if !summary.isEmpty { messages.append(.assistant("reasoning: \(summary)")) }
-            case .plan:
-                break
-            case .imageItem(let callID, let dataURL):
+            case .assistant(let text):
+                messages.append(.assistant(text))
+            case .user(let text):
+                messages.append(.user(text))
+            case .image(_, let dataURL, let note):
                 // Images ride as native image parts — vendors that accept
                 // image input see the pixels; text-only vendors reject with
                 // a clear provider error (same signal codex gives upstream).
-                let note = callID == "user"
-                    ? "(the user attached an image)"
-                    : "(tool result image for call \(callID))"
                 if let mediaType = Self.dataURLMediaType(dataURL) {
                     messages.append(.user(UserModelMessage(content: .parts([
                         .text(TextPart(text: note)),
@@ -76,11 +76,6 @@ struct SDKChatModel: BrainModel {
                 } else {
                     messages.append(.user("\(note) [unsupported image data URL]"))
                 }
-            case .taskResult(_, let title, let status, let summary, _):
-                // Parallel-task result card — projected as a user note so the
-                // model keeps the outcome in history (same shape as the .plan
-                // assistant-note projection; design doc §5.5).
-                messages.append(.user("[task \(status): \(title)]\n\(summary)"))
             }
         }
 
@@ -114,6 +109,9 @@ struct SDKChatModel: BrainModel {
                         case .textDelta(_, let delta, _):
                             finalText += delta
                             continuation.yield(.textDelta(delta))
+                        case .reasoningDelta(_, let delta, _):
+                            // 思维链：只上报，不混进正文。
+                            continuation.yield(.reasoningDelta(delta))
                         case .toolCall(let call):
                             let args: String
                             if let encoded = try? JSONSerialization.data(withJSONObject: JSONBridge.toAny(call.input)),
@@ -165,6 +163,8 @@ final class ScriptedModel: BrainModel {
     private(set) var receivedSystems: [String] = []
     /// 每轮收到的 developer 消息（能力选择器 Skill 注入等 developer 层断言用）。
     private(set) var receivedDevelopers: [String] = []
+    /// 每轮收到的工具名（MCP 工具是否真的进了 spec 表、技能工具是否在表里）。
+    private(set) var receivedSpecNames: [[String]] = []
     init(scripted: [[BrainStreamEvent]]) { self.scripted = scripted }
 
     func streamTurn(system: String, developer: String,
@@ -172,6 +172,7 @@ final class ScriptedModel: BrainModel {
                     specs: [BrainTools.Spec]) async throws -> AsyncThrowingStream<BrainStreamEvent, Error> {
         receivedSystems.append(system)
         receivedDevelopers.append(developer)
+        receivedSpecNames.append(specs.map(\.name))
         if let lastUser = history.reversed().first(where: {
             if case .message("user", _) = $0 { return true }
             return false
@@ -208,6 +209,12 @@ final class ScriptedModel: BrainModel {
 @Observable
 final class BrainAgent {
 
+    /// 取消信号哨值（D1 收口）：BrainAgent → BrainTaskScheduler → UI 的
+    /// 多点字符串协议，原为裸字面量散落 5 处（BrainSmokeTest 也断言该值）。
+    /// 单一常量不改值不改语义——「cancelled」依旧是磁盘 rollout 以外的
+    /// 进程内协议，值本身保持稳定。
+    static let cancelledError = "cancelled"
+
     // Settings (codex-like knobs surfaced in UI)
     var sandboxMode: BrainSandboxMode = .workspaceWrite
     var approvalPolicy: BrainApprovalPolicy = .onRequest
@@ -237,6 +244,12 @@ final class BrainAgent {
 
     // Live state
     private(set) var items: [BrainResponseItem] = []
+    /// 本会话累积的思维链（时间顺序、相邻去重）。刻意不进 `items`：合成的
+    /// reasoning 项回放给 Responses 后端会被 400 拒收，所以它只活在内存里，
+    /// 供 Work 卡片的「分析」和 Chat 的思考行读取。
+    private(set) var reasoningNotes: [BrainReasoningNote] = []
+    /// 按时间顺序的思维链文本（Work 卡片用）。
+    var reasoningLog: [String] { reasoningNotes.map(\.text) }
     private(set) var streamingText = ""
     private(set) var plan = BrainPlan.empty
     private(set) var isRunning = false
@@ -252,12 +265,22 @@ final class BrainAgent {
     /// the chat UI binds its provider/model pickers to it.
     private(set) var settings: AISettings
     private var writer: BrainRollout.Writer?
-    private var mcpClients: [String: BrainMCPClient] = [:]
+    private var mcpClients: [String: any BrainMCPTransport] = [:]
+    private var mcpConnecting: Set<String> = []
     private var mcpToolInfos: [(server: String, name: String, description: String, schema: [String: Any])] = []
-    /// Serializes MCP state: connectMCP writes from beginSession's fire-and-
-    /// forget Task (:353) while runLoop/statusText/toolContext/task-child
-    /// copies read in parallel — unguarded Array/Dictionary access is UB
-    /// (itemsLock §5.5 同款，锁内不含 await).
+    /// Single-flight connection pass (guarded by `mcpLock`). Chat kicks it from
+    /// beginSession/resume and every turn awaits it before freezing the spec
+    /// list; sharing one task is what keeps two passes from rebuilding
+    /// `mcpToolInfos` over each other's results.
+    private var mcpConnectTask: Task<Void, Never>?
+    /// When the last pass ran. A dead server must not cost its handshake
+    /// timeout before every single turn.
+    private var mcpLastAttempt: Date?
+    static let mcpRetryCooldown: TimeInterval = 30
+    /// Serializes MCP state: the connection pass writes `mcpClients` /
+    /// `mcpToolInfos` from its own Task while runLoop/statusText/toolContext/
+    /// task-child copies read in parallel — unguarded Array/Dictionary access
+    /// is UB (itemsLock §5.5 同款，锁内不含 await).
     private let mcpLock = NSLock()
     private var runTask: Task<Void, Never>?
     /// Resumable exec sessions (codex unified_exec session map).
@@ -288,13 +311,32 @@ final class BrainAgent {
         itemsLock.lock()
         let history = items
         let currentPlan = plan
+        let thoughts = reasoningNotes.map(\.text)
         let live = stateLock.withLock { (streamingText, isRunning, lastError) }
         itemsLock.unlock()
         return BrainWorkRuntimeSnapshot(
             sessionID: sessionID, items: history, plan: currentPlan,
             streamingText: live.0, isRunning: live.1,
-            lastError: live.2, settings: settings,
+            lastError: live.2, settings: settings, reasoning: thoughts,
             roots: workCodingScope?.roots ?? [URL(fileURLWithPath: cwd)])
+    }
+
+    /// UI 投影输入：历史 + 思维链。思维链**不写进 `items`**（合成 reasoning
+    /// 项回放给 Responses 会被 400 拒收），但界面必须能看到「为什么这么做」，
+    /// 所以在这里按记录的位置临时插回去。纯读，不改状态。
+    func displayItems() -> [BrainResponseItem] {
+        itemsLock.lock()
+        let history = items
+        let notes = reasoningNotes
+        itemsLock.unlock()
+        guard !notes.isEmpty else { return history }
+        var projected = history
+        // 从后往前插，前面的下标才不会因为插入而漂移。
+        for note in notes.reversed() {
+            let index = min(max(note.afterIndex, 0), projected.count)
+            projected.insert(.reasoning(summary: note.text), at: index)
+        }
+        return projected
     }
     /// 保护 isRunning / loopGeneration 的读写（§5.3）：submit 是非隔离 async
     /// （SE-0338 切到全局并发执行器），guard→占位之间含文件 I/O，两个并发
@@ -399,9 +441,7 @@ final class BrainAgent {
         )
         writer = BrainRollout.Writer(meta: meta)
         writer?.append(context: turnContext)
-        if mcpEnabled {
-            Task { await connectMCP() }
-        }
+        if mcpEnabled { kickMCPConnect() }
     }
 
     var turnContext: BrainTurnContext {
@@ -443,33 +483,210 @@ final class BrainAgent {
         }
         writer = BrainRollout.Writer(meta: session.meta)
         writer?.append(context: turnContext)
+        // Resuming never "begins" a session, so the beginSession kick above did
+        // not run: a reopened conversation used to offer the model no `mcp__*`
+        // tools for its whole lifetime.
+        if mcpEnabled { kickMCPConnect() }
     }
 
     // MARK: - MCP
 
     func connectMCP() async {
-        // Reconnecting must not duplicate the tool list (each beginSession
-        // used to append another copy of every server's tools).
-        mcpLock.withLock { mcpToolInfos.removeAll() }
-        for (name, config) in BrainMCPClient.loadConfig() {
-            if mcpLock.withLock({ mcpClients[name] != nil }) { continue }   // already connected
-            guard let client = try? BrainMCPClient(serverName: name, config: config) else { continue }
-            do {
-                try await client.initialize()
-                let tools = try await client.listTools()
-                mcpLock.withLock {
-                    mcpClients[name] = client
-                    for tool in tools {
-                        mcpToolInfos.append((name, tool.name, tool.description, tool.schema))
-                    }
-                }
-                emit(.toolStarted(name: "mcp:\(name)", callID: "-"))
-                emit(.toolFinished(name: "mcp:\(name) connected (\(tools.count) tools)",
-                                   callID: "-", output: "", isError: false))
-            } catch {
-                // A failed server never blocks the brain.
+        // Rebuild from the live client set instead of append/clear: Chat's
+        // beginSession connect and Work's explicit pre-submit prepare can
+        // overlap, and a stale clear would leave the model with no tools.
+        var infos: [(server: String, name: String, description: String, schema: [String: Any])] = []
+
+        func claim(_ name: String) -> Bool {
+            mcpLock.withLock {
+                guard mcpClients[name] == nil, !mcpConnecting.contains(name) else { return false }
+                mcpConnecting.insert(name)
+                return true
             }
         }
+        func release(_ name: String) {
+            _ = mcpLock.withLock { mcpConnecting.remove(name) }
+        }
+
+        for (name, config) in BrainMCPClient.loadConfig() {
+            let client: any BrainMCPTransport
+            var freshTools: [BrainMCPClient.ToolInfo]?
+            if let existing = mcpLock.withLock({ mcpClients[name] as? BrainMCPClient }) {
+                client = existing
+            } else {
+                guard claim(name) else { continue }
+                defer { release(name) }
+                guard let created = try? BrainMCPClient(serverName: name, config: config) else { continue }
+                do {
+                    try await created.initialize()
+                    let tools = try await created.listToolInfos()
+                    mcpLock.withLock { mcpClients[name] = created }
+                    emit(.toolStarted(name: "mcp:\(name)", callID: "-"))
+                    emit(.toolFinished(name: "mcp:\(name) connected (\(tools.count) tools)",
+                                       callID: "-", output: "", isError: false))
+                    freshTools = tools
+                } catch {
+                    continue // A failed server never blocks the brain.
+                }
+                client = created
+            }
+            let tools: [BrainMCPClient.ToolInfo]
+            if let freshTools {
+                tools = freshTools
+            } else {
+                tools = (try? await client.listToolInfos()) ?? []
+            }
+            for tool in tools {
+                infos.append((name, tool.name, tool.description, tool.schema))
+            }
+        }
+
+        // HTTP servers configured in the Capabilities page were previously
+        // only usable by that page and --mcp-client. The tool loop needs them
+        // too, otherwise a configured MCP server never produces a tool call.
+        for (name, endpoint) in MCPHTTPClient.loadConfig() {
+            let client: any BrainMCPTransport
+            var freshTools: [BrainMCPClient.ToolInfo]?
+            if let existing = mcpLock.withLock({ mcpClients[name] as? BrainMCPHTTPTransport }) {
+                client = existing
+            } else {
+                guard claim(name) else { continue }
+                defer { release(name) }
+                do {
+                    let created = try await MCPHTTPClient.connectTransport(url: endpoint)
+                    let tools = try await created.listToolInfos()
+                    mcpLock.withLock { mcpClients[name] = created }
+                    emit(.toolStarted(name: "mcp:\(name)", callID: "-"))
+                    emit(.toolFinished(name: "mcp:\(name) connected (\(tools.count) tools)",
+                                       callID: "-", output: "", isError: false))
+                    freshTools = tools
+                    client = created
+                } catch {
+                    continue // A failed server never blocks the brain.
+                }
+            }
+            let tools: [BrainMCPClient.ToolInfo]
+            if let freshTools {
+                tools = freshTools
+            } else {
+                tools = (try? await client.listToolInfos()) ?? []
+            }
+            for tool in tools {
+                infos.append((name, tool.name, tool.description, tool.schema))
+            }
+        }
+
+        mcpLock.withLock { mcpToolInfos = infos }
+    }
+
+    /// Starts (or joins) this agent's one MCP connection pass, without waiting.
+    ///
+    /// Re-runs when the configured server set grew (the Capabilities page can
+    /// add one mid-session) but never on every turn: a pass that just failed
+    /// waits out `mcpRetryCooldown` first.
+    @discardableResult
+    private func kickMCPConnect() -> Task<Void, Never>? {
+        let (inFlight, connected) = mcpLock.withLock {
+            (mcpConnectTask, Set(mcpClients.keys))
+        }
+        if let inFlight { return inFlight }
+        let configured = Set(BrainMCPClient.loadConfig().keys)
+            .union(MCPHTTPClient.loadConfig().keys)
+        guard !configured.subtracting(connected).isEmpty else { return nil }
+        if let last = mcpLock.withLock({ mcpLastAttempt }),
+           Date().timeIntervalSince(last) < Self.mcpRetryCooldown { return nil }
+        // Re-check under the lock: two turns may pass the guard above together.
+        return mcpLock.withLock { () -> Task<Void, Never>? in
+            if let inFlight = mcpConnectTask { return inFlight }
+            let started = Task { [weak self] in
+                guard let self else { return }
+                await self.connectMCP()
+                self.mcpLock.withLock {
+                    self.mcpLastAttempt = Date()
+                    self.mcpConnectTask = nil
+                }
+            }
+            mcpConnectTask = started
+            return started
+        }
+    }
+
+    /// Chat-side guarantee: the MCP tools exist BEFORE the turn freezes its
+    /// spec list (the list is fixed for the whole turn, so a connection that
+    /// lands after the first model round only helps the NEXT message).
+    ///
+    /// Work already awaits `connectMCP()` before submit; Chat relied on
+    /// beginSession's fire-and-forget pass instead, which a resumed session
+    /// never ran and a fresh one raced — the model then answered "use
+    /// clickhouse" by shelling out (`which clickhouse`, `find /`) while
+    /// `mcp__clickhouse__*` sat unused.
+    ///
+    /// The wait is bounded: a wedged server may delay one answer, it may not
+    /// own it. The pass keeps running in the background either way, so its
+    /// tools are there for the next turn.
+    @discardableResult
+    func prepareMCP(timeout: TimeInterval = BrainAgent.mcpPrepareTimeout) async -> Bool {
+        guard mcpEnabled, let task = kickMCPConnect() else {
+            return mcpLock.withLock { !mcpToolInfos.isEmpty }
+        }
+        await Self.awaitFirst(timeout: timeout) { await task.value }
+        return mcpLock.withLock { !mcpToolInfos.isEmpty }
+    }
+
+    /// How long a turn waits for MCP before answering without those tools.
+    static let mcpPrepareTimeout: TimeInterval = 8
+
+    /// Resumes exactly once — the work and the timeout race on it.
+    private final class ResumeOnce: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<Void, Never>?
+
+        init(_ continuation: CheckedContinuation<Void, Never>) {
+            self.continuation = continuation
+        }
+
+        func resume() {
+            lock.lock()
+            let pending = continuation
+            continuation = nil
+            lock.unlock()
+            pending?.resume()
+        }
+    }
+
+    /// `work` or `timeout`, whichever lands first. The loser's resume is a
+    /// no-op, and nothing here cancels `work` — it is still needed.
+    private static func awaitFirst(timeout: TimeInterval,
+                                   _ work: @escaping @Sendable () async -> Void) async {
+        let seconds = max(0.1, timeout)
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let once = ResumeOnce(continuation)
+            Task {
+                await work()
+                once.resume()
+            }
+            Task {
+                try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                once.resume()
+            }
+        }
+    }
+
+    /// Chat only: name the connected servers and their tools in the developer
+    /// channel. The system prompt only says "use connected MCP servers" — with
+    /// no naming hint the model reached for the shell instead of the tool that
+    /// was already in its spec list.
+    static func mcpUsageNote(
+        _ tools: [(server: String, name: String, description: String, schema: [String: Any])]
+    ) -> String {
+        let grouped = Dictionary(grouping: tools) { $0.server }
+        let lines = grouped.keys.sorted().map { server -> String in
+            let names = grouped[server, default: []].map(\.name).sorted()
+            return "- \(server): " + names.joined(separator: ", ")
+        }
+        return L("Connected MCP tools (call names are mcp__<server>__<tool>; call them directly):")
+            + "\n" + lines.joined(separator: "\n") + "\n"
+            + L("When the user names an MCP service, data source or database, call these tools — do not guess with the shell or hunt for local processes.")
     }
 
     // MARK: - Submit a turn (the core loop)
@@ -603,7 +820,7 @@ final class BrainAgent {
                 runTask = nil
                 streamingText = ""
                 lastToolLine = nil
-                lastError = "cancelled"
+                lastError = BrainAgent.cancelledError
                 return task
             }
             // Close only unpaired calls, once, before a new loop can snapshot
@@ -822,7 +1039,7 @@ final class BrainAgent {
     var mcpStatusText: String {
         let (clients, allTools) = mcpLock.withLock { (mcpClients, mcpToolInfos) }
         guard !clients.isEmpty else {
-            return "no MCP servers connected — configure ~/.moppet/brain/mcp.json"
+            return "no MCP servers connected — configure ~/.moppet/brain/mcp.json (stdio) or mcp-http.json (HTTP)"
         }
         var lines: [String] = []
         for name in clients.keys.sorted() {
@@ -1031,11 +1248,6 @@ final class BrainAgent {
         // Approval decisions land in the growth log through this latch — the
         // closure fires from parallel tool children, hence the lock.
         let denied = FlagBox()
-        var context = toolContext
-        context.recordApproval = { [weak self] event in
-            if !event.approved { denied.set() }
-            self?.appendApproval(event)
-        }
         let promptIntent = IntentClass.classify(text: turnPrompt, previous: previousIntent)
         var system: String
         var developer = ""
@@ -1044,6 +1256,7 @@ final class BrainAgent {
             // The Chat harness includes shared memory/skills and can evolve.
             system = """
             You are a coding agent for this Work session. Complete the user's task using the available tools.
+            Connected MCP tools appear as mcp__<server>__<tool>; use them when the task needs those external capabilities and honor the approval decision for each call.
             Stay within the selected project roots. Inspect before editing, use apply_patch for edits, respect sandbox and approval decisions, and verify results before reporting them.
             Use exec_command and write_stdin for long-running commands. Keep the final response concise and state any unverified results.
 
@@ -1067,9 +1280,25 @@ final class BrainAgent {
                 developer += "\n\n" + instructions
             }
         }
+        // The spec list is frozen for the whole turn, so MCP has to be ready
+        // before it is built — otherwise the first message of a session answers
+        // without the configured tools. Work prepared explicitly before submit
+        // (mcpEnabled is false there), so this is a no-op for that lane.
+        await prepareMCP()
+        // The tool context snapshots the live clients, so it is built AFTER
+        // prepare: a first turn that just connected would otherwise list
+        // `mcp__*` tools and then fail every call with "not connected".
+        var context = toolContext
+        context.recordApproval = { [weak self] event in
+            if !event.approved { denied.set() }
+            self?.appendApproval(event)
+        }
         let (mcpTools, mcpConnected) = mcpLock.withLock { (mcpToolInfos, !mcpClients.isEmpty) }
         let specs = BrainTools.allSpecs(mcpTools: mcpTools, mcpConnected: mcpConnected,
                                         workScope: context.workScope)
+        if workCodingScope == nil, !mcpTools.isEmpty {
+            developer += "\n\n" + Self.mcpUsageNote(mcpTools)
+        }
 
         var outcome = TurnOutcome(sessionID: sessionID, turnIndex: turnIndex,
                                   intent: promptIntent, startedAt: turnStartedAt)
@@ -1113,6 +1342,9 @@ final class BrainAgent {
             var turnFinal: String? = nil
             var usage: BrainUsage? = nil
             var streamedText = ""
+            // 本步的思维链。streamingText 只装正文（那是气泡内容），
+            // 思维链单独累积，回合结束才落进 reasoningLog。
+            var streamedReasoning = ""
             guard updateLoopState(generation, { streamingText = "" }) else { return }
 
             do {
@@ -1136,6 +1368,8 @@ final class BrainAgent {
                         if announcesToPet {
                             PetBus.shared.setState(.talking)
                         }
+                    case .reasoningDelta(let delta):
+                        streamedReasoning += delta
                     case .toolCall(let call):
                         pendingCalls.append(call)
                     case .completed(let message, let eventUsage):
@@ -1155,6 +1389,19 @@ final class BrainAgent {
                 emit(.error(error.localizedDescription))
                 finish(nil, usage: usage)
                 return
+            }
+
+            // 思维链落进侧信道（不进 items / rollout）：Work 卡片要用它当
+            // 「分析」，Chat 的思考行也读这里。去重相邻重复，避免多步里同一
+            // 段摘要被 provider 重发。
+            let reasoningNote = streamedReasoning.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !reasoningNote.isEmpty {
+                itemsLock.withLock {
+                    if reasoningNotes.last?.text != reasoningNote {
+                        reasoningNotes.append(BrainReasoningNote(afterIndex: items.count,
+                                                                 text: reasoningNote))
+                    }
+                }
             }
 
             if let usage {
@@ -1209,56 +1456,85 @@ final class BrainAgent {
             outcome.toolCalls += pendingCalls.count
             outcome.toolNames.append(contentsOf: pendingCalls.map(\.name))
 
-            // Dispatch tool calls in parallel (codex runs tool calls concurrently).
+            // Codex gates calls with supports_parallel_tool_calls(): safe
+            // reads may overlap, mutating calls take the write gate and wait
+            // for the current read batch. Codex then records outputs in MODEL
+            // emission order (FuturesOrdered) — never by callID or completion
+            // order — so do both here instead of firing every call at once.
             let notify: @Sendable (BrainEvent) -> Void = { [weak self] event in
                 guard let self, self.ownsLoop(generation), !Task.isCancelled else { return }
                 self.emit(event)
             }
-            let outputs: [BrainToolOutput] = await withTaskGroup(
-                of: BrainToolOutput.self
-            ) { group in
-                for call in pendingCalls {
-                    group.addTask {
-                        notify(.toolStarted(name: call.name, callID: call.callID))
-                        // Pose only — the old "→ tool" TEXT fought the bubble
-                        // contract ("bubble shows results, not progress") in
-                        // the QuickChat path; tool names live in the transcript.
-                        if self.announcesToPet, self.ownsLoop(generation), !Task.isCancelled {
-                            PetBus.shared.setState(.scanning)
-                        }
-                        let output = await BrainTools.dispatch(call: call, context: context) { event in
-                            notify(event)
-                        }
-                        let isError = output.hasPrefix("error:")
-                        notify(.toolFinished(name: call.name, callID: call.callID,
-                                             output: output, isError: isError))
-                        return BrainToolOutput(callID: call.callID, output: output, isError: isError)
-                    }
+            let execute: @Sendable (BrainToolCall) async -> BrainToolOutput = { [weak self] call in
+                guard let self else {
+                    return BrainToolOutput(callID: call.callID, output: "error: agent released", isError: true)
                 }
-                var collected: [BrainToolOutput] = []
-                for await output in group { collected.append(output) }
-                return collected
+                notify(.toolStarted(name: call.name, callID: call.callID))
+                // Pose only — the old "→ tool" TEXT fought the bubble
+                // contract ("bubble shows results, not progress") in
+                // the QuickChat path; tool names live in the transcript.
+                if self.announcesToPet, self.ownsLoop(generation), !Task.isCancelled {
+                    PetBus.shared.setState(.scanning)
+                }
+                let output = await BrainTools.dispatch(call: call, context: context) { event in
+                    notify(event)
+                }
+                let isError = output.hasPrefix("error:")
+                notify(.toolFinished(name: call.name, callID: call.callID,
+                                     output: output, isError: isError))
+                return BrainToolOutput(callID: call.callID, output: output, isError: isError)
+            }
+
+            var resultsByID: [String: BrainToolOutput] = [:]
+            var cursor = 0
+            while cursor < pendingCalls.count, !Task.isCancelled, ownsLoop(generation) {
+                if BrainTools.supportsParallel(pendingCalls[cursor].name) {
+                    let start = cursor
+                    while cursor < pendingCalls.count,
+                          BrainTools.supportsParallel(pendingCalls[cursor].name) {
+                        cursor += 1
+                    }
+                    let batch = Array(pendingCalls[start..<cursor])
+                    let outputs = await withTaskGroup(of: BrainToolOutput.self) { group in
+                        for call in batch { group.addTask { await execute(call) } }
+                        var collected: [BrainToolOutput] = []
+                        for await output in group { collected.append(output) }
+                        return collected
+                    }
+                    for output in outputs { resultsByID[output.callID] = output }
+                } else {
+                    let call = pendingCalls[cursor]
+                    cursor += 1
+                    resultsByID[call.callID] = await execute(call)
+                }
             }
 
             // The group may finish after cancel and a new submit. Cancel has
             // already paired every outstanding call; stale results must not
             // cross that boundary (including image attachments).
             guard ownsLoop(generation), !Task.isCancelled else { return }
+            let outputs = pendingCalls.compactMap { resultsByID[$0.callID] }
             outcome.toolErrors += outputs.filter(\.isError).count
 
             var outputItems: [BrainResponseItem] = []
-            for output in outputs.sorted(by: { a, b in a.callID < b.callID }) {
-                if output.output.hasPrefix("image:data:image/") {
-                    let dataURL = String(output.output.dropFirst("image:".count))
+            for output in outputs {
+                // Raw output stays in the UI event/rollout; only the
+                // model-facing item gets Codex's 10k-token output budget.
+                // 超长输出先发首尾版本，同时异步让模型压成无损摘要：下一轮
+                // 起同一段输出改用摘要，精度不降、token 降。
+                let modelOutput = BrainOutputCompactor.shared.modelOutput(
+                    for: output.output, model: self.model)
+                if modelOutput.hasPrefix("image:data:image/") {
+                    let dataURL = String(modelOutput.dropFirst("image:".count))
                     outputItems.append(.functionCallOutput(callID: output.callID,
                                                            output: Self.imageSummary(dataURL)))
                     outputItems.append(.imageItem(callID: output.callID, dataURL: dataURL))
                 } else {
-                    outputItems.append(.functionCallOutput(callID: output.callID, output: output.output))
+                    outputItems.append(.functionCallOutput(callID: output.callID, output: modelOutput))
                 }
             }
             guard persistLoopItems(outputItems, generation: generation) else { return }
-            if let output = outputs.max(by: { $0.callID < $1.callID }) {
+            if let output = outputs.last {
                 updateLoopState(generation) { lastToolLine = "← \(output.output.prefix(120))" }
             }
         }
