@@ -17,7 +17,12 @@ extension AssistantView {
             ZStack(alignment: .bottomTrailing) {
                 GeometryReader { geometry in
                     ScrollView {
-                        VStack(spacing: 14) {
+                        // LazyVStack（A5）：长会话恢复（60+ rollout）时全部
+                        // 气泡一次性实例化+布局是主要卡顿源。前置条件已齐：
+                        // A2 稳定行 id（视图复用与 scrollTo 锚点）、A3 气泡
+                        // Equatable 隔离（非可视区行身份比较 O(1)）。
+                        // 保留 spacing/align 与原 VStack 一致。
+                        LazyVStack(spacing: 14) {
                             if showsWelcome {
                                 assistantWelcome
                             } else {
