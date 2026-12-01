@@ -374,17 +374,28 @@ extension AssistantView {
     }
 
     private func planCard(_ steps: [BrainPlanStep]) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Label(L("Plan"), systemImage: "list.clipboard")
-                .font(Airi.cardTitleFont)
+        // R4：进度计数让「计划推进到哪了」一眼可见；当前项主色高亮。
+        let completed = steps.filter { $0.status == "completed" }.count
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Label(L("Plan"), systemImage: "list.clipboard")
+                    .font(Airi.cardTitleFont)
+                Spacer(minLength: 0)
+                Text("\(completed)/\(steps.count)")
+                    .font(Airi.caption2Font.monospacedDigit())
+                    .foregroundStyle(completed == steps.count ? Airi.success : PrototypeShell.muted)
+            }
             ForEach(steps) { step in
+                let isCurrent = step.status == "in_progress"
                 HStack(spacing: 6) {
                     Image(systemName: step.status == "completed" ? "checkmark.circle.fill"
-                          : step.status == "in_progress" ? "arrow.right.circle.fill" : "circle")
-                        .foregroundStyle(step.status == "completed" ? Airi.success : Airi.neutral400)
-                    Text(step.step).font(Airi.captionFont)
+                          : isCurrent ? "arrow.right.circle.fill" : "circle")
+                        .foregroundStyle(step.status == "completed" ? Airi.success
+                                         : isCurrent ? Airi.primary : Airi.neutral400)
+                    Text(step.step).font(Airi.captionFont.weight(isCurrent ? .medium : .regular))
                         .strikethrough(step.status == "completed")
-                        .foregroundStyle(step.status == "completed" ? Airi.neutral500 : Airi.neutral900)
+                        .foregroundStyle(step.status == "completed" ? Airi.neutral500
+                                         : isCurrent ? Airi.primary : Airi.neutral900)
                 }
             }
         }
@@ -402,22 +413,8 @@ extension AssistantView {
                       systemImage: callID == "user" ? "photo" : "eye")
                     .font(Airi.caption2Font.weight(.medium))
                     .foregroundStyle(Airi.neutral500)
-                if let image = NSImage(contentsOfDataURL: dataURL) {
-                    Image(nsImage: image)
-                        .resizable()
-                        .aspectRatio(contentMode: .fit)
-                        .frame(maxWidth: 240, maxHeight: 180)
-                        .clipShape(RoundedRectangle(cornerRadius: Airi.radiusCard, style: .continuous))
-                        .contentShape(Rectangle())
-                        .onTapGesture { openImageDataURL(dataURL) }
-                        .accessibilityLabel(Text(L("Attached image")))
-                        .accessibilityAddTraits(.isButton)
-                        .accessibilityAction { openImageDataURL(dataURL) }
-                } else {
-                    Text(L("(unreadable image)"))
-                        .font(Airi.captionFont)
-                        .foregroundStyle(Airi.neutral500)
-                }
+                // R4：独立子 View（hover 态）+ 放大到 320×240。
+                AssistantImageThumbnail(dataURL: dataURL, onOpen: { openImageDataURL(dataURL) })
             }
             Spacer(minLength: 48)
         }
@@ -442,7 +439,15 @@ extension AssistantView {
         let ended = store.scheduler.recentEnded.first { $0.id == taskID }
         let isExpanded = expandedTaskResults.contains(taskID)
         let canExpand = summary.count > Self.taskResultExpandThreshold
-        return VStack(alignment: .leading, spacing: 5) {
+        // R4：左缘 3px 状态色条——整卡语义先于文字（失败红条在余光里就可辨）。
+        let statusColor: Color = status == "completed" ? Airi.success
+            : status == "failed" ? Airi.danger : Airi.neutral400
+        return HStack(spacing: 0) {
+            RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                .fill(statusColor)
+                .frame(width: 3)
+                .padding(.vertical, 10)
+            VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
                 Image(systemName: status == "completed" ? "checkmark.circle.fill"
                       : status == "failed" ? "xmark.octagon.fill" : "stop.circle.fill")
@@ -484,8 +489,11 @@ extension AssistantView {
                     _ = store.scheduler.retry(taskID: taskID)
                 }
             }
+            }
+            .padding(.leading, 8)
         }
-        .padding(10)
+        .padding(.vertical, 10)
+        .padding(.trailing, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: Airi.radiusCard)
@@ -1753,5 +1761,49 @@ extension AssistantView {
             ChipPicker.Item(id: option, title: option,
                             selected: option == label)
         }, onSelect: { selection.wrappedValue = $0 })
+    }
+}
+
+// MARK: - Image thumbnail (R4)
+
+/// 图片缩略图：240×180 → 320×240，hover 浮现「点击放大」提示。
+/// 独立 struct 承载 hover 态（父视图的函数无法持有 @State）。
+struct AssistantImageThumbnail: View {
+    let dataURL: String
+    let onOpen: () -> Void
+
+    @State private var hovering = false
+
+    var body: some View {
+        if let image = NSImage(contentsOfDataURL: dataURL) {
+            Image(nsImage: image)
+                .resizable()
+                .aspectRatio(contentMode: .fit)
+                .frame(maxWidth: 320, maxHeight: 240)
+                .clipShape(RoundedRectangle(cornerRadius: Airi.radiusCard, style: .continuous))
+                .contentShape(Rectangle())
+                .overlay(alignment: .bottom) {
+                    if hovering {
+                        Label(PrototypeShell.text("Click to enlarge", "点击放大"),
+                              systemImage: "arrow.up.left.and.arrow.down.right")
+                            .font(Airi.caption2Font)
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(.black.opacity(0.55), in: Capsule())
+                            .padding(.bottom, 8)
+                            .allowsHitTesting(false)
+                    }
+                }
+                .onHover { hovering = $0 }
+                .onTapGesture(perform: onOpen)
+                .accessibilityLabel(Text(L("Attached image")))
+                .accessibilityAddTraits(.isButton)
+                .accessibilityAction { onOpen() }
+        } else {
+            Text(L("(unreadable image)"))
+                .font(Airi.captionFont)
+                .foregroundStyle(Airi.neutral500)
+        }
     }
 }
