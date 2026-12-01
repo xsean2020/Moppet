@@ -22,6 +22,11 @@ let package = Package(
         // 0.11.0 source in Vendor so the VRM0 collider coordinate fix and
         // its regression tests survive SwiftPM checkout refreshes.
         .package(path: "Vendor/VRMKit"),
+        // A2UI（Apache-2.0，Google 开源）：agent 以数据（而非代码）描述 UI，
+        // 客户端用原生 SwiftUI 组件渲染。Moppet 让模型在 ```a2ui 代码块里写
+        // 极简 DSL，编译为标准 A2UI 消息后由本包渲染（见 Brain/A2UIDSL.swift）。
+        // pin release tag，升级显式进行（协议仍在演进）。
+        .package(url: "https://github.com/a2ui-project/a2ui.git", exact: "0.12.0+swift"),
     ],
     targets: [
         // Desktop-pet avatar engine (Pet), a self-contained submodule that
@@ -55,6 +60,9 @@ let package = Package(
                 .product(name: "MarkdownUI", package: "swift-markdown-ui"),
                 .product(name: "KeychainAccess", package: "KeychainAccess"),
                 .product(name: "LaunchAtLogin", package: "LaunchAtLogin-Modern"),
+                .product(name: "A2UISwiftCore", package: "a2ui"),
+                .product(name: "A2UISwiftUI", package: "a2ui"),
+                .product(name: "BasicCatalogSwiftUI", package: "a2ui"),
             ],
             path: "Sources/Moppet",
             // `Sources/Moppet/Pet` is its own SwiftPM target (module `Pet`),
