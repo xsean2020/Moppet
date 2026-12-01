@@ -93,11 +93,46 @@ enum HarnessSeeds {
         ),
     ]
 
+    /// A2UI DSL 指南（P1d）：教模型用极简 DSL 代替 JSON 描述原生组件——
+    /// 输出 token 省 70–80%。始终注入（~450 token），模型自主决定何时使用。
+    static let a2uiGuide = """
+    # A2UI：用原生组件丰富回答
+
+    当回答适合卡片/选项/列表等结构化界面时，写一个 ```a2ui 代码块，内容是下面的
+    极简 DSL（不是 JSON）。客户端会编译成原生 SwiftUI 组件渲染。
+
+    语法（缩进 2 空格 = 一级子内容）：
+    - card "标题"                    卡片；子行缩进成为卡内容
+    - text "内容" / text h2 "标题"    正文 / 标题（h1–h5）
+    - caption "脚注"                 小字注释
+    - row / column                  横向 / 纵向容器（子行缩进）
+    - button primary "标签" -> act    按钮（primary/default/ghost），-> 后是动作名
+    - image "https://…"             网络图片
+    - list ["甲","乙"]               列表
+    - divider                       分隔线
+    - metrics                       Moppet 系统指标卡（原生数据，无需你提供）
+    - tasks                         当前并行任务卡
+
+    示例：
+    card "今日安排"
+      text "上午专注写作，下午开会。"
+      row
+        button primary "开始执行" -> start_plan
+        button ghost "换个方案" -> replan
+
+    规则：
+    - 一个回答最多一个 a2ui 块；纯文字问答不要用。
+    - 动作名用简短 snake_case 英文；用户点击按钮后你会收到对应消息。
+    - 文字内容跟随用户语言。
+    - DSL 非法时客户端显示原文代码块，务必遵守语法。
+    """
+
     /// Everything P1 adds to the tree. P0's two files stay in `PetHarness.seed`.
     static var tree: HarnessSurface.Tree {
         var out: HarnessSurface.Tree = [
             "tool_guidance.md": toolGuidance,
             "memory/INDEX.md": memoryIndex,
+            "a2ui.md": a2uiGuide,
         ]
         for skill in skills {
             out[skill.path] = Frontmatter.render(fields: [

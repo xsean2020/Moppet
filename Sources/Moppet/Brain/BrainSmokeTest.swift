@@ -190,8 +190,12 @@ enum BrainSmokeTest {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let index = (seeded["memory/INDEX.md"] ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        expect("harness compose appends only tool guidance and the memory index",
-               String(composed.dropFirst(expectedWithSeed.count)) == "\n\n" + guidance + "\n\n" + index,
+        // P1d：A2UI DSL 指南成为第三个合法追加段（始终注入，~450 token）。
+        let a2ui = (seeded["a2ui.md"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        expect("harness compose appends only tool guidance, memory index and a2ui guide",
+               String(composed.dropFirst(expectedWithSeed.count))
+                == "\n\n" + guidance + "\n\n" + index + "\n\n" + a2ui,
                "delta \(composed.count - expectedWithSeed.count) chars")
         expect("harness prompt advertises every skill",
                composed.contains("- cleanup-scope:") && composed.contains("- slim-gate:"))

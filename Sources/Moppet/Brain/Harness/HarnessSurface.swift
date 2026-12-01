@@ -24,6 +24,7 @@ enum HarnessSurface {
         "guardrails.md",
         "tool_guidance.md",
         "memory/INDEX.md",
+        "a2ui.md",   // A2UI DSL 指南（P1d），始终注入
     ]
 
     /// Per-file character caps. Over cap == validation failure (V1), never a
@@ -33,10 +34,11 @@ enum HarnessSurface {
         "guardrails.md": 1_800,
         "tool_guidance.md": 1_200,
         "memory/INDEX.md": 1_200,
+        "a2ui.md": 1_600,
     ]
 
-    /// Total always-on budget (~1,650 tokens). See design doc §5.1.
-    static let totalCap = 6_600
+    /// Total always-on budget (~2,050 tokens，含 a2ui 指南). See design doc §5.1.
+    static let totalCap = 8_200
 
     static let skillDir = "skills"
     static let factDir = "memory/facts"
