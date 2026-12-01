@@ -114,8 +114,13 @@ enum ScanEngine {
     /// ~/.Trash and ~/.moppet, so protected data is not even enumerated and
     /// the walk skips the heaviest irrelevant trees. Errors are skipped, not
     /// fatal — a permission-denied subtree just yields nothing.
+    ///
+    /// `deadline` (optional) tightens the built-in 45s walk budget and the
+    /// mdfind process timeouts to whatever the caller has left, so a deep
+    /// item cannot outlive the whole scan's budget.
     static func deepScan(root: URL, extensions: [String],
                          prunePrefixes: [String]? = nil,
+                         deadline: Date? = nil,
                          onVisitedDirectory: ((String) -> Void)? = nil) -> [URL] {
         // Realpath FIRST — resolvingSymlinksInPath leaves /var unresolved on
         // this machine while the enumerator yields /private/var paths, so
@@ -145,7 +150,10 @@ enum ScanEngine {
         let query = extensions
             .map { "(kMDItemFSName == '*.\($0)'c)" }
             .joined(separator: " || ")
-        let mdfindOutput = runShell("/usr/bin/mdfind", ["-onlyin", resolvedRoot, query])
+        let budgetEnd = min(Date().addingTimeInterval(45), deadline ?? .distantFuture)
+        let mdfindTimeout = min(20, max(2, budgetEnd.timeIntervalSinceNow))
+        let mdfindOutput = runShell("/usr/bin/mdfind", ["-onlyin", resolvedRoot, query],
+                                    timeout: mdfindTimeout)
         let mdfindResults: [URL] = mdfindOutput.split(separator: "\n").compactMap { line -> URL? in
             let path = line.trimmingCharacters(in: .whitespaces)
             guard !path.isEmpty, !pruned(path) else { return nil }
@@ -160,7 +168,8 @@ enum ScanEngine {
             // (plists exist on every Mac) disambiguates — without it, every
             // clean home paid the 45s fallback walk (measured).
             let control = runShell("/usr/bin/mdfind",
-                                   ["-onlyin", resolvedRoot, "(kMDItemFSName == '*.plist'c)"])
+                                   ["-onlyin", resolvedRoot, "(kMDItemFSName == '*.plist'c)"],
+                                   timeout: min(20, max(2, budgetEnd.timeIntervalSinceNow)))
             if !control.split(separator: "\n").isEmpty {
                 return []   // Spotlight works and found nothing — trust it
             }
@@ -173,9 +182,9 @@ enum ScanEngine {
         // user installers in practice (and its protected subpaths are
         // pruned anyway) — skipping it entirely brings the walk to ~1s;
         // Spotlight-enabled machines still get Library coverage via stage 1.
-        // The 45s deadline stays as a belt: partial-but-timely beats
-        // complete-but-never.
-        let deadline = Date().addingTimeInterval(45)
+        // The 45s budget (tightened by the caller's deadline) stays as a
+        // belt: partial-but-timely beats complete-but-never.
+        let walkDeadline = budgetEnd
         var extraPrunes = prunes
         let home = SafetyGuard.home.path
         extraPrunes.append(realFileSystemPath(home + "/Library"))
@@ -203,7 +212,7 @@ enum ScanEngine {
             includingPropertiesForKeys: [.isRegularFileKey],
             options: [], errorHandler: { _, _ in true })   // keep walking past errors
         while let next = enumerator?.nextObject() as? URL {
-            if Task.isCancelled || Date() > deadline || results.count >= 1000 { break }
+            if Task.isCancelled || Date() > walkDeadline || results.count >= 1000 { break }
             let path = next.path
             if extraPrunes.contains(where: { path == $0 || path.hasPrefix($0 + "/") }) {
                 enumerator?.skipDescendants()
@@ -245,8 +254,11 @@ enum ScanEngine {
     /// The wait is a semaphore signalled from `terminationHandler`, not a
     /// `Thread.sleep` poll: the old loop woke every 20ms for up to 20s
     /// (1000 wakeups per query) and held a thread spinning on a process
-    /// that was doing all the actual work.
-    private static func runShell(_ launchPath: String, _ arguments: [String]) -> String {
+    /// that was doing all the actual work. `timeout` lets a caller that is
+    /// already near its scan budget cut the wait short instead of paying
+    /// the full 20s.
+    private static func runShell(_ launchPath: String, _ arguments: [String],
+                                 timeout: TimeInterval = 20) -> String {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: launchPath)
         process.arguments = arguments
@@ -280,7 +292,7 @@ enum ScanEngine {
             drained.leave()
         }
 
-        if exited.wait(timeout: .now() + 20) == .timedOut {
+        if exited.wait(timeout: .now() + timeout) == .timedOut {
             process.terminate()
             if exited.wait(timeout: .now() + 2) == .timedOut {
                 // A child that ignores SIGTERM would otherwise keep the read
@@ -305,7 +317,13 @@ enum ScanEngine {
 
     /// Recursively sizes a file or directory using allocated size
     /// (closer to real disk usage than logical size).
-    static func size(of url: URL) -> SizeSummary {
+    ///
+    /// `deadline` bounds the walk: a cold `~/Library/Caches` subtree can hold
+    /// hundreds of thousands of entries, and an unbounded walk used to keep a
+    /// tool call (and the chat turn waiting on it) busy for minutes with no
+    /// output. Callers that need a bounded scan pass the same deadline they
+    /// check between candidates, so one huge directory cannot outlive it.
+    static func size(of url: URL, deadline: Date? = nil) -> SizeSummary {
         var summary = SizeSummary()
         let fm = FileManager.default
         let keys: Set<URLResourceKey> = [
@@ -325,6 +343,11 @@ enum ScanEngine {
             return summary
         }
         for case let child as URL in deep {
+            // Cooperative cancel + deadline: the enumerator runs synchronously
+            // inside a task-group child, so checking here is what lets Cancel
+            // and the scan budget actually interrupt a huge tree.
+            if Task.isCancelled { break }
+            if let deadline, Date() > deadline { break }
             guard let values = try? child.resourceValues(forKeys: keys) else { continue }
             if values.isDirectory == true { continue }
             summary.bytes += Int64(values.totalFileAllocatedSize ?? values.fileSize ?? 0)
@@ -337,8 +360,8 @@ enum ScanEngine {
     /// uninstall leftovers, purge artifacts): a path whose directory mtime
     /// is unchanged serves the cached summary; any change re-measures just
     /// that path. Same contract as parallelSize's cache, without needing an
-    /// async context.
-    static func cachedSize(of url: URL) -> SizeSummary {
+    /// async context. `deadline` is forwarded to the cold measurement.
+    static func cachedSize(of url: URL, deadline: Date? = nil) -> SizeSummary {
         if let cached = SizeCache.shared.lookup(url) {
             return cached
         }
@@ -346,7 +369,7 @@ enum ScanEngine {
         // flight must invalidate the summary, not be baked into it (the
         // entry's dirMTime is the mtime the measurement started from).
         let mtimeBaseline = SizeCache.shared.measurementStartMTime(of: url)
-        let summary = size(of: url)
+        let summary = size(of: url, deadline: deadline)
         guard summary.bytes > 0 || summary.files > 0 else { return summary }
         SizeCache.shared.store(url, summary: summary, mtimeBaseline: mtimeBaseline)
         return summary
@@ -427,15 +450,42 @@ enum ScanEngine {
 
     // MARK: - Rule scanning (dry-run equivalent)
 
+    /// Result of a bounded scan: `timedOut` means the budget ran out and the
+    /// findings are PARTIAL — callers must say so instead of presenting them
+    /// as a complete scan.
+    struct ScanOutcome {
+        let results: [ItemScanResult]
+        let timedOut: Bool
+    }
+
     /// Expands every item pattern, filters candidates through the safety
-    /// layer, sizes them in parallel, and returns one result per item.
+    /// layer, sizes them, and returns one result per item.
+    ///
+    /// The whole scan shares ONE budget (`budget` seconds, default 20):
+    /// sizing a cold `~/Library/Caches/*` tree used to run unbounded, so a
+    /// tool call (and the chat turn waiting on it) could sit for minutes
+    /// with no output and the UI read as frozen. On expiry the scan returns
+    /// what it has and flags `timedOut` — a partial answer now beats a
+    /// complete one never.
     static func scan(items: [CleanItem],
                      progress: @escaping @Sendable (String) -> Void = { _ in })
         async -> [ItemScanResult] {
+        await scanWithStatus(items: items, progress: progress).results
+    }
+
+    static func scanWithStatus(items: [CleanItem],
+                               progress: @escaping @Sendable (String) -> Void = { _ in },
+                               budget: TimeInterval = 20) async -> ScanOutcome {
         let selected = items
-        let results = await withTaskGroup(of: (String, [Finding]).self) { group in
+        let deadline = Date().addingTimeInterval(budget)
+        return await withTaskGroup(of: (String, [Finding], Bool).self) { group -> ScanOutcome in
             for item in selected {
                 group.addTask {
+                    var timedOut = Date() > deadline
+                    if timedOut || Task.isCancelled {
+                        return (item.id, [], timedOut)
+                    }
+                    progress("Scanning \(item.name)…")
                     // Deep items walk the whole home for their extensions;
                     // classic items use single-wildcard pattern expansion.
                     let candidates: [URL]
@@ -443,7 +493,8 @@ enum ScanEngine {
                         // 10–15s over a real home: report the folder being
                         // walked so the UI is not a frozen ring.
                         candidates = deepScan(root: SafetyGuard.home,
-                                              extensions: extensions) { name in
+                                              extensions: extensions,
+                                              deadline: deadline) { name in
                             progress("Scanning \(name)…")
                         }
                     } else {
@@ -458,10 +509,13 @@ enum ScanEngine {
                         // but each child must check it between candidates or a
                         // huge directory walk keeps burning CPU after cancel.
                         if Task.isCancelled { break }
+                        if Date() > deadline { timedOut = true; break }
                         // Safety filtering happens BEFORE sizing so protected
                         // paths never even show up in the preview.
                         guard SafetyGuard.checkDeletable(url).allowed else { continue }
-                        let summary = cachedSize(of: url)
+                        // Same deadline as the candidate loop: one huge cache
+                        // directory cannot outlive the whole scan's budget.
+                        let summary = cachedSize(of: url, deadline: deadline)
                         guard summary.bytes > 0 || summary.files > 0 else { continue }
                         findings.append(
                             Finding(
@@ -474,6 +528,7 @@ enum ScanEngine {
                         )
                         idx += 1
                     }
+                    if Date() > deadline { timedOut = true }
                     let scanned = findings
                     let label = item.name
                     // Progress only while the scan still owns the slot: after
@@ -482,11 +537,13 @@ enum ScanEngine {
                     if !Task.isCancelled {
                         progress("Scanned \(label) — \(scanned.count) paths")
                     }
-                    return (item.id, findings)
+                    return (item.id, findings, timedOut)
                 }
             }
             var map: [String: [Finding]] = [:]
-            for await (id, findings) in group {
+            var didTimeOut = false
+            for await (id, findings, timedOut) in group {
+                if timedOut { didTimeOut = true }
                 map[id] = findings
             }
             var ordered: [ItemScanResult] = []
@@ -495,9 +552,8 @@ enum ScanEngine {
                     ordered.append(ItemScanResult(item: item, findings: findings))
                 }
             }
-            return ordered
+            return ScanOutcome(results: ordered, timedOut: didTimeOut)
         }
-        return results
     }
 
     // MARK: - Disk usage (for Analyze view)

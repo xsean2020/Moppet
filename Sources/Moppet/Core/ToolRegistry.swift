@@ -234,7 +234,14 @@ enum ToolRegistry {
                     + " — available section ids: \(RuleLibrary.sections.map(\.id).joined(separator: ", "))")
             }
             if !quiet { PetBus.shared.say("Scanning \(selected.count) locations…", state: .scanning) }
-            let results = await ScanEngine.scan(items: selected)
+            // 进度直通宠物气泡：冷缓存的 `~/Library/Caches/*` 逐个目录走
+            // 同步 sizing，旧实现没有任何中间反馈，整轮聊天看起来是卡死的。
+            let progress: @Sendable (String) -> Void = { message in
+                guard !quiet else { return }
+                PetBus.shared.say(message, state: .scanning)
+            }
+            let outcome = await ScanEngine.scanWithStatus(items: selected, progress: progress)
+            let results = outcome.results
             let token = UUID()
             let findings = results.flatMap(\.findings)
             pendingStore(token, findings)
@@ -242,7 +249,10 @@ enum ToolRegistry {
                 PetBus.shared.say("Found \(findings.count) paths (\(findings.reduce(0) { $0 + $1.bytes }.bytesFormatted))", state: .celebrating)
             }
 
-            var text = "Scan complete (nothing deleted). Scanned scope: \(selected.map(\.id).joined(separator: ", "))\n"
+            var text = outcome.timedOut
+                ? "Scan stopped at its 20s budget — PARTIAL results (nothing deleted). Re-run to finish.\n"
+                : "Scan complete (nothing deleted).\n"
+            text += "Scanned scope: \(selected.map(\.id).joined(separator: ", "))\n"
             for r in results where !r.findings.isEmpty {
                 text += "\n\(r.item.name) — \(r.totalBytes.bytesFormatted), \(r.findings.count) paths\n"
                 text += r.findings.prefix(8).map { "  · \($0.lastPathComponent) (\($0.bytes.bytesFormatted))" }
@@ -251,6 +261,9 @@ enum ToolRegistry {
             }
             text += "\n\nconfirmation_token: \(token.uuidString)"
             text += "\nTotal reclaimable: \(findings.reduce(0) { $0 + $1.bytes }.bytesFormatted) in \(findings.count) paths."
+            if outcome.timedOut {
+                text += "\nTell the user the scan was partial (time budget) before proposing anything."
+            }
             return text
         })
 

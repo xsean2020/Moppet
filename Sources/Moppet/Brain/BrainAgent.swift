@@ -43,6 +43,12 @@ struct SDKChatModel: BrainModel {
 
     let settings: AISettings
 
+    /// 应用层流空闲上限（秒）。URLSession 的 inactivity 计时只数**字节**：
+    /// 兼容中转（如自建 grok 端点）常用 SSE 心跳/注释行把连接保活，语义
+    /// 事件却停了——`for try await` 于是永远挂着，UI 停在「正在思考」、
+    /// 工具永远不执行。按事件计时，超过这个间隔就取消底层流并显式报错。
+    static let streamIdleTimeout: TimeInterval = 180
+
     func streamTurn(system: String, developer: String,
                     history: [BrainResponseItem],
                     specs: [BrainTools.Spec]) async throws -> AsyncThrowingStream<BrainStreamEvent, Error> {
@@ -100,11 +106,22 @@ struct SDKChatModel: BrainModel {
         )
 
         return AsyncThrowingStream { (continuation: AsyncThrowingStream<BrainStreamEvent, Error>.Continuation) in
+            // 语义事件计时器（见 streamIdleTimeout 注释）：每收到一个 part
+            // 刷新；看门狗每 5s 检查一次，超时即取消生产任务并以明确错误
+            // 结束流——回合必然落地，不会再无限停在「正在思考」。
+            final class LastActivity: @unchecked Sendable {
+                private let lock = NSLock()
+                private var at = Date()
+                var last: Date { lock.lock(); defer { lock.unlock() }; return at }
+                func touch() { lock.lock(); at = Date(); lock.unlock() }
+            }
+            let activity = LastActivity()
             let task = Task {
                 do {
                     var finalText = ""
                     var usage = BrainUsage(inputTokens: 0, outputTokens: 0)
                     for try await part in stream.fullStream {
+                        activity.touch()
                         switch part {
                         case .textDelta(_, let delta, _):
                             finalText += delta
@@ -140,7 +157,24 @@ struct SDKChatModel: BrainModel {
                     continuation.finish(throwing: error)
                 }
             }
-            continuation.onTermination = { _ in task.cancel() }
+            let watchdog = Task {
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 5_000_000_000)
+                    if Task.isCancelled { return }
+                    let idle = Date().timeIntervalSince(activity.last)
+                    guard idle > Self.streamIdleTimeout else { continue }
+                    task.cancel()
+                    continuation.finish(throwing: BrainError(
+                        "model stream idle for \(Int(idle))s with no response events — "
+                        + "the provider or network stalled. Retry. "
+                        + "模型响应中断（\(Int(idle)) 秒无数据），请重试。"))
+                    return
+                }
+            }
+            continuation.onTermination = { _ in
+                task.cancel()
+                watchdog.cancel()
+            }
         }
     }
 
