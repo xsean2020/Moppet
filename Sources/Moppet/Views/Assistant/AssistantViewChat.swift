@@ -115,9 +115,10 @@ extension AssistantView {
     private func scrollToLatest(_ proxy: ScrollViewProxy) {
         guard autoFollow else { return }
         if let last = displayRows.last {
-            withAnimation(Airi.controlAnimation) {
-                proxy.scrollTo(last.id, anchor: .bottom)
-            }
+            // 不包 withAnimation（A4）：items 逐条 append 时每条都会触发本
+            // 回调，动画叠动画既掉帧又拖慢滚动落位；直接 scrollTo，ScrollView
+            // 自带的滚动表现已经足够顺。流式 token 滚动同样不带动画。
+            proxy.scrollTo(last.id, anchor: .bottom)
         }
     }
 
