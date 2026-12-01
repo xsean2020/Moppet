@@ -94,12 +94,23 @@ enum HarnessSeeds {
     ]
 
     /// A2UI DSL 指南（P1d）：教模型用极简 DSL 代替 JSON 描述原生组件——
-    /// 输出 token 省 70–80%。始终注入（~450 token），模型自主决定何时使用。
+    /// 输出 token 省 70–80%。始终注入（~450 token）。需要用户决策时强制
+    /// 用卡片按钮（不许再让用户「回复 y/yes」）。已有安装的磁盘上缺这个
+    /// 文件，`PetHarness.effectiveTree` 会用本 seed 补齐——改这里能直达旧安装。
     static let a2uiGuide = """
     # A2UI：用原生组件丰富回答
 
     当回答适合卡片/选项/列表等结构化界面时，写一个 ```a2ui 代码块，内容是下面的
     极简 DSL（不是 JSON）。客户端会编译成原生 SwiftUI 组件渲染。
+
+    **需要用户确认或选择时（清理前确认、是否继续、多方案取舍、y/n 问题）必须
+    用 a2ui 卡片 + button 呈现，禁止只写文字让用户「回复 y/yes」。** 例如清理确认：
+
+    card "清理确认"
+      text "将清理 Chrome 缓存，可回收 137.3 MB，清理后进入废纸篓。"
+      row
+        button primary "立即清理" -> confirm_clean
+        button ghost "先不清理" -> skip_clean
 
     语法（缩进 2 空格 = 一级子内容）：
     - card "标题"                    卡片；子行缩进成为卡内容
