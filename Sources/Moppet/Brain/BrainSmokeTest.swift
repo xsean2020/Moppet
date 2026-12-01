@@ -3754,6 +3754,25 @@ enum BrainSmokeTest {
             }
             expect("a2ui: processor builds the surface end-to-end",
                    surfaceCount == 1, "surfaces=\(surfaceCount)")
+
+            // P2：交互回传——按钮事件经桥把 (动作名, context[label]) 交给宿主。
+            // 钩子在主线程调用（UI 点击），所以整段放进 awaitMainValue。
+            let relayed = awaitMainValue { () -> (String, String) in
+                var captured: (String, String) = ("", "")
+                A2UIActionBridge.onAction = { name, context in
+                    captured = (name, context["label"] ?? "")
+                }
+                defer { A2UIActionBridge.onAction = nil }
+                let action = ResolvedAction(
+                    identity: .event(name: "clean",
+                                     context: ["label": .string("清理内存")]),
+                    trigger: {})
+                A2UIActionBridge().handle(action: action, from: "smoke-a2ui")
+                return captured
+            }
+            expect("a2ui: action hook receives event name and label",
+                   relayed.0 == "clean" && relayed.1 == "清理内存",
+                   "name=\(relayed.0) label=\(relayed.1)")
         } catch {
             expect("a2ui: DSL section threw unexpectedly", false, "\(error)")
         }

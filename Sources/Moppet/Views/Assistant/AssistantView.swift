@@ -490,6 +490,7 @@ struct AssistantView: View {
         .onDisappear {
             navigationProbe?.disappearances += 1
             guard preview == nil else { return }
+            A2UIActionBridge.onAction = nil
             UserInputCenter.chatSurfaceVisible = false
             // §5.10：关窗即终止一切在跑工作（任务 + 排队人消息 + 对话 turn）。
             store.shutdownForClose()
@@ -1240,6 +1241,7 @@ struct AssistantView: View {
             restoreChatConfiguration(for: brain.sessionID, applyToAgent: true)
             providerProfiles = AIProviderRegistry.load()
             UserInputCenter.chatSurfaceVisible = true
+            installA2UIActionHook()
             let pendingAttention = TaskLedger.shared.unacknowledgedCount
             if pendingAttention > 0 {
                 PetBus.shared.say(
@@ -1251,6 +1253,29 @@ struct AssistantView: View {
             WindowRouter.shared.openChatHandler = { openWindow(id: "chat") }
             consumePendingSkill()
             consumeDeepLinkIfNeeded()
+        }
+    }
+
+    /// P2：A2UI 卡片的按钮点击 → 一条用户消息 → Brain 继续回答。
+    ///
+    /// 钩子是静态的（MarkdownUI 的 codeBlock 渲染链没有环境对象通道），所以
+    /// 由聊天窗口负责安装/清除，且整份 app 只保留当前窗口的这一个。消息文案
+    /// 固定成「你在卡片里点击了：<label>（动作 <name>）」，模型能从动作名和
+    /// 标签推断意图；context 里其余键值一并附上，避免信息丢失。
+    private func installA2UIActionHook() {
+        let scheduler = store.scheduler
+        A2UIActionBridge.onAction = { name, context in
+            let label = context["label"] ?? name
+            let extras = context
+                .filter { $0.key != "label" }
+                .sorted { $0.key < $1.key }
+                .map { "\($0.key)=\($0.value)" }
+                .joined(separator: "，")
+            let suffix = extras.isEmpty ? "" : "（\(extras)）"
+            let text = PrototypeShell.text(
+                "I tapped “\(label)” on the card (action \(name))\(suffix).",
+                "你在卡片里点击了：\(label)（动作 \(name)）\(suffix)")
+            scheduler.submitPerson(text, images: [], instructions: nil)
         }
     }
 

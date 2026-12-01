@@ -165,6 +165,8 @@ struct A2UIBlockView: View {
     @State private var surfaceVM: SurfaceViewModel?
     @State private var failed = false
     @State private var compiled = false
+    /// 动作回传桥（P2）：processor 与 surface 都只弱持有 handler，桥必须由视图保活。
+    @State private var actionBridge = A2UIActionBridge()
 
     var body: some View {
         Group {
@@ -202,7 +204,8 @@ struct A2UIBlockView: View {
 
         do {
             let messages = try A2UIDSL.compile(trimmed + "\n", surfaceID: surfaceID)
-            let processor = MessageProcessor(catalogs: BasicCatalogImplementation.allCatalogs)
+            let processor = MessageProcessor(catalogs: BasicCatalogImplementation.allCatalogs,
+                                             actionHandler: actionBridge)
             let parser = MessageParser()
             for raw in messages {
                 processor.process(message: try parser.parse(jsonString: raw))
@@ -217,4 +220,45 @@ struct A2UIBlockView: View {
             compiled = true
         }
     }
+}
+
+// MARK: - A2UI 动作回传桥（P2）
+//
+// 卡片按钮点击 → ResolvedAction(.event) → 静态钩子 → 宿主把它转成一条用户
+// 消息发回聊天，Brain 下一轮就能读到「用户点了什么」。
+//
+// 为什么是静态钩子：渲染链路是 MarkdownUI codeBlock → 主题 → A2UIBlockView，
+// 中间没有贯穿的环境对象通道（AssistantViewChat.markdownBubble →
+// AssistantMarkdownBubble → Theme），逐层加参数会污染整条 Markdown 渲染链。
+// 钩子由 AssistantView 在 onAppear 安装、onDisappear 清除，只在主线程读写。
+final class A2UIActionBridge: ActionHandling, @unchecked Sendable {
+    /// 宿主安装的动作回调：(动作名, context 扁平化字符串)。主线程调用。
+    nonisolated(unsafe) static var onAction: (@MainActor (String, [String: String]) -> Void)?
+
+    func handle(action: ResolvedAction, from surfaceID: String) {
+        // 只有 .event（按钮）需要回传；.function 是客户端本地函数调用。
+        guard case .event(let name, let context, _) = action.identity else { return }
+        var flat: [String: String] = [:]
+        if let context {
+            for (key, value) in context {
+                switch value {
+                case .string(let text): flat[key] = text
+                case .integer(let number): flat[key] = String(number)
+                case .number(let number): flat[key] = String(number)
+                case .boolean(let flag): flat[key] = String(flag)
+                case .array, .object, .null: break
+                }
+            }
+        }
+        let hook = Self.onAction
+        let deliver: @MainActor () -> Void = { hook?(name, flat) }
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { deliver() }
+        } else {
+            Task { @MainActor in deliver() }
+        }
+    }
+
+    /// 渲染错误不冒泡给用户：渲染失败已有代码块回退，这里只吞掉通知。
+    func handle(error: RendererError, from surfaceID: String) {}
 }
