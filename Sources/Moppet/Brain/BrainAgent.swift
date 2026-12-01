@@ -46,8 +46,9 @@ struct SDKChatModel: BrainModel {
     /// 应用层流空闲上限（秒）。URLSession 的 inactivity 计时只数**字节**：
     /// 兼容中转（如自建 grok 端点）常用 SSE 心跳/注释行把连接保活，语义
     /// 事件却停了——`for try await` 于是永远挂着，UI 停在「正在思考」、
-    /// 工具永远不执行。按事件计时，超过这个间隔就取消底层流并显式报错。
-    static let streamIdleTimeout: TimeInterval = 180
+    /// 工具永远不执行。按事件计时，超过这个间隔就取消底层流并显式报错；
+    /// 60s 是「及时反馈」与「慢首 token」的折中（180s 用户已经当成卡死）。
+    static let streamIdleTimeout: TimeInterval = 60
 
     func streamTurn(system: String, developer: String,
                     history: [BrainResponseItem],
