@@ -85,6 +85,14 @@ struct AssistantView: View {
     static var debugSeedWorkspaceTasks = false
     /// 离屏探针用：种子任务里选中已完成的那条，验收结果卡片（分析 + markdown）。
     static var debugSelectCompletedTask = false
+    /// 探针专用：种子任务把计划胶囊收起，让转录卡完整可见。
+    static var debugCollapsePlan = false
+    /// 探针专用（`expanded` 参数）：把执行过程折叠行默认展开，用于验收
+    /// 步骤/工具调用列表；不加这个参数时渲染的就是用户看到的默认态。
+    static var debugExpandWorkProcess = false
+    /// 探针专用（同一个 `expanded` 参数）：Work 转录卡里的工具活动卡也默认
+    /// 展开，用于验收「和 Chat 同款」的命令行与输出开关。
+    static var debugExpandWorkTools = false
     static var debugOpenDirectoryManager = false
     static var debugInspectorTabOverride: String?
     /// 离屏探针用：强制展开 transcript 里的活动分组，便于截图验证展开态。
@@ -123,6 +131,8 @@ struct AssistantView: View {
     /// UI-only command/error feedback stays with its Work project and conversation.
     @State var workNotices: [String: [ChatNotice]] = [:]
     @State var autoFollow = true
+    /// R3 思考耗时起点：isWorking 上升沿记录，回落清零。
+    @State var thinkingStartedAt: Date?
     @State var scrollProxy: ScrollViewProxy?
     @State var expandedTaskResults: Set<String> = []
     @State var expandedActivity: Set<String> = []
@@ -1186,8 +1196,10 @@ struct AssistantView: View {
         if Self.debugForceWorkspace { surfaceMode = "workspace" }
         if Self.debugSeedWorkspaceTasks {
             Self.seedWorkspaceDemoTasks(in: wsStore)
-            // Probe-only: show the expanded execution log once.
-            expandedWorkProcess.insert("task-probe-success")
+            // Probe-only: the execution log opens when the render asks for it.
+            if Self.debugExpandWorkProcess {
+                expandedWorkProcess.insert("task-probe-success")
+            }
         }
         if Self.debugOpenDirectoryManager { directoryManagerPresented = true }
         if let tabOverride = Self.debugInspectorTabOverride { inspectorTab = tabOverride }

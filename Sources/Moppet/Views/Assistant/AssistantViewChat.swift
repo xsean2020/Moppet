@@ -62,7 +62,18 @@ extension AssistantView {
                 }
             }
             .airiAnimation(Airi.controlAnimation, value: autoFollow)
-            .onAppear { scrollProxy = proxy }
+            .onAppear {
+                scrollProxy = proxy
+                // R3：进入即处于工作中（如恢复进行中的会话）时补记起点。
+                if displayIsWorking && thinkingStartedAt == nil { thinkingStartedAt = Date() }
+            }
+            .onChange(of: displayIsWorking) { _, working in
+                if working {
+                    if thinkingStartedAt == nil { thinkingStartedAt = Date() }
+                } else {
+                    thinkingStartedAt = nil
+                }
+            }
             .onChange(of: displayItems.count) { _, _ in scrollToLatest(proxy) }
             .onChange(of: displayStreamingText) { _, newValue in
                 guard !newValue.isEmpty else { return }
@@ -178,6 +189,17 @@ extension AssistantView {
                 Text(PrototypeShell.text("Thinking…", "正在思考…"))
                     .font(Airi.footnoteFont)
                     .foregroundStyle(PrototypeShell.muted)
+                // R3：等待超过 5s 显示耗时——长思考不再像卡死。
+                if let started = thinkingStartedAt {
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        let elapsed = Int(context.date.timeIntervalSince(started))
+                        if elapsed >= 5 {
+                            Text("· \(elapsed)s")
+                                .font(Airi.caption2Font.monospacedDigit())
+                                .foregroundStyle(PrototypeShell.muted.opacity(0.8))
+                        }
+                    }
+                }
                 Spacer(minLength: 0)
             }
             .padding(12)

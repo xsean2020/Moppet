@@ -150,3 +150,30 @@ struct PacedStreamingText: View {
             .onChange(of: text) { _, newValue in pacer.update(newValue) }
     }
 }
+
+// MARK: - Streaming dots (R3)
+//
+// 原实现三个圆点恒为 opacity 0.5 的静态点——「正在生成」的动感不足。
+// 相位错开的呼吸动画（0.6s easeInOut 往返 + 每点 0.18s 延迟），让等待有生命感。
+
+struct AssistantStreamingDots: View {
+    @State private var animating = false
+
+    var body: some View {
+        HStack(spacing: 3) {
+            ForEach(0..<3, id: \.self) { index in
+                Circle()
+                    .fill(Airi.neutral400)
+                    .frame(width: 4, height: 4)
+                    .opacity(animating ? 0.9 : 0.25)
+                    .scaleEffect(animating ? 1.15 : 0.85)
+                    .animation(
+                        .easeInOut(duration: 0.6)
+                            .repeatForever(autoreverses: true)
+                            .delay(Double(index) * 0.18),
+                        value: animating)
+            }
+        }
+        .onAppear { animating = true }
+    }
+}
