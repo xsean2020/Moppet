@@ -37,6 +37,9 @@ struct AssistantActivityGroup: Identifiable, Equatable {
     private(set) var retrievals: [AssistantRetrieval]
     private(set) var outputEntryIDs: [String]
     private(set) var hasFailure: Bool
+    /// R2 语义化图标：折叠行图标反映这组活动「主要干了什么」，
+    /// 不再是恒定的 sparkles。失败优先警告；其后按检索>编辑>命令>读取归类。
+    private(set) var iconName: String
 
     init(id: String, entries: [AssistantActivityEntry]) {
         self.id = id
@@ -47,6 +50,7 @@ struct AssistantActivityGroup: Identifiable, Equatable {
         self.retrievals = derived.retrievals
         self.outputEntryIDs = derived.outputEntryIDs
         self.hasFailure = derived.hasFailure
+        self.iconName = derived.iconName
     }
 
     /// 工具调用的分类计数（opencode 的 activity label 思路：按动词归类，
@@ -107,6 +111,7 @@ struct AssistantActivityGroup: Identifiable, Equatable {
         var retrievals: [AssistantRetrieval]
         var outputEntryIDs: [String]
         var hasFailure: Bool
+        var iconName: String
 
         init(entries: [AssistantActivityEntry]) {
             let tally = AssistantActivityGroup.tally(entries)
@@ -116,6 +121,21 @@ struct AssistantActivityGroup: Identifiable, Equatable {
             self.outputEntryIDs = Self.outputEntryIDs(entries)
             self.summary = Self.summary(tally: tally, entries: entries, intent: intent,
                                         retrievals: retrievals)
+            // R2：图标与 summary 的聚合顺序一致（检索>编辑>命令>读取），
+            // 失败永远优先——读者先看到「出错了」。
+            if tally.failures > 0 {
+                self.iconName = "exclamationmark.triangle.fill"
+            } else if !retrievals.isEmpty {
+                self.iconName = "text.magnifyingglass"
+            } else if tally.edits > 0 {
+                self.iconName = "square.and.pencil"
+            } else if tally.commands > 0 {
+                self.iconName = "terminal"
+            } else if tally.reads > 0 {
+                self.iconName = "doc.text"
+            } else {
+                self.iconName = "sparkles"
+            }
         }
 
         /// 第一段非空思考的首行——折叠行的一句话策略摘要（设计文档 §3.A）。
@@ -200,9 +220,10 @@ struct AssistantActivityGroup: Identifiable, Equatable {
                 parts.append(PrototypeShell.text("\(t.failures) failed", "\(t.failures) 次失败"))
             }
             if parts.isEmpty {
-                // 只有思考：贴一句话策略摘要，而不是干巴巴的「思考 1 段」。
-                if let hint = intent {
-                    return PrototypeShell.text("Thought", "思考") + " · " + hint
+                // 只有思考：折叠行第一行已经印了意图，第二行只留标签，
+                // 不再把同一句话重复一遍。
+                if intent != nil {
+                    return PrototypeShell.text("Thought", "思考")
                 }
                 return PrototypeShell.text("Activity", "活动")
             }
@@ -576,7 +597,7 @@ struct AssistantActivityRow: View {
                 .foregroundStyle(PrototypeShell.muted)
                 .opacity(hasBody ? 1 : 0)
                 .padding(.top, 1)
-            Image(systemName: group.hasFailure ? "exclamationmark.triangle.fill" : "sparkles")
+            Image(systemName: group.iconName)
                 .font(Airi.caption2Font)
                 .foregroundStyle(group.hasFailure ? PrototypeShell.danger : PrototypeShell.muted)
                 .padding(.top, 1)

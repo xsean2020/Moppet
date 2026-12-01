@@ -251,7 +251,7 @@ extension AssistantView {
             if role == "user" {
                 userBubble(content, provenance: nil)
             } else {
-                markdownBubble(content)
+                markdownBubble(content, showHeader: !isConsecutiveAssistantMessage(at: index))
             }
         case .reasoning:
             // 连续活动已被投影折叠成 AssistantActivityRow；这两条分支只在
@@ -286,13 +286,18 @@ extension AssistantView {
                     Text(content)
                         .font(Airi.bodyFont)
                         .lineSpacing(2)   // R1：与助手正文行距策略一致
-                        .foregroundStyle(.white)
+                        // R2 柔和实心蓝：底色 primary600（深色模式是浅蓝），
+                        // 文字随之切换——深色下浅蓝底 + 深蓝字，保证对比度。
+                        .foregroundStyle(Airi.dynamicColor(light: "#FFFFFF", dark: "#1E3A8A"))
                         .textSelection(.enabled)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 8)
                         .background(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .fill(Color.accentColor.opacity(0.92))
+                            // 右下小角：对话的方向感（与左侧助手圆角卡呼应）。
+                            UnevenRoundedRectangle(topLeadingRadius: 12, bottomLeadingRadius: 12,
+                                                   bottomTrailingRadius: 4, topTrailingRadius: 12,
+                                                   style: .continuous)
+                                .fill(Airi.primary600)
                         )
                 }
             }
@@ -304,9 +309,20 @@ extension AssistantView {
         }
     }
 
-    private func markdownBubble(_ content: String) -> some View {
-        AssistantMarkdownBubble(content: content, authorName: preview == nil ? PetIdentity.name : "Moppet")
+    private func markdownBubble(_ content: String, showHeader: Bool = true) -> some View {
+        AssistantMarkdownBubble(content: content, authorName: preview == nil ? PetIdentity.name : "Moppet",
+                                showHeader: showHeader)
             .equatable()
+    }
+
+    /// R2 连续助手消息：上一条 item 也是助手正文 ⇒ 本气泡省略作者头部。
+    /// 中间夹了活动分组（工具调用）时不算连续——分组本身就是视觉分隔。
+    private func isConsecutiveAssistantMessage(at index: Int) -> Bool {
+        guard index > 0, index < displayItems.count + 1 else { return false }
+        if case .message(let prevRole, _) = displayItems[index - 1], prevRole != "user" {
+            return true
+        }
+        return false
     }
 
     private func streamingBubble(_ text: String) -> some View {

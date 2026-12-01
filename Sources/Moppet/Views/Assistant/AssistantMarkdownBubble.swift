@@ -2,49 +2,62 @@ import SwiftUI
 import MarkdownUI
 import AppKit
 
-// MARK: - Markdown bubble (A3)
+// MARK: - Markdown bubble (A3 + R2)
 //
-// `markdownBubble` 原是 AssistantView 的内联函数：父视图 body 每次重求值
-// （流式 token、notices 增减、任何 @State 变化）都会让全部历史气泡的
-// Markdown 重新求值——MarkdownUI 每次从头解析，长会话成本肉眼可见。
+// A3：独立 struct + Equatable，A2 稳定行 id 让 SwiftUI 复用实例，相等即短路。
 //
-// 抽成独立 struct 后：A2 的稳定行 id 让 SwiftUI 复用既有视图实例，
-// Equatable 短路让「content 与 authorName 未变」的气泡跳过重渲染，
-// 历史消息只在首次出现时解析一次。复制按钮留在气泡内（局部交互，
-// 不构成对父视图状态依赖）。
+// R2 降噪：
+// - showHeader=false（上一条也是助手正文时）省略「Moppet + 复制」头部——
+//   连续多段回答不再重复作者名；复制入口改为悬停时右上角浮现。
+// - 复制按钮 hover 才出现（showHeader=true 时同规则），点击后 1.2s 对勾
+//   反馈，与代码块的复制交互一致。
 
-/// 值语义的 markdown 气泡：内容与作者名相等 ⇒ 视图整体短路。
+/// 值语义的 markdown 气泡：内容/作者/头部可见性相等 ⇒ 视图整体短路。
 struct AssistantMarkdownBubble: View, Equatable {
     let content: String
     let authorName: String
+    /// 是否显示作者头部（连续助手消息省略）。
+    var showHeader: Bool = true
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.content == rhs.content && lhs.authorName == rhs.authorName
+            && lhs.showHeader == rhs.showHeader
     }
+
+    @State private var hovering = false
+    @State private var copied = false
 
     private var text: String {
         content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? L("(empty response)") : content
     }
 
+    private var copyButton: some View {
+        Button {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(content, forType: .string)
+            copied = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { copied = false }
+        } label: {
+            Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                .font(Airi.caption2Font)
+                .foregroundStyle(copied ? Airi.success : PrototypeShell.muted)
+        }
+        .buttonStyle(.plain)
+        .help(PrototypeShell.text("Copy reply", "复制回答"))
+        .accessibilityLabel(PrototypeShell.text("Copy reply", "复制回答"))
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text(authorName)
-                    .font(Airi.footnoteFont.weight(.medium))
-                    .foregroundStyle(PrototypeShell.muted)
-                Spacer()
-                Button {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(content, forType: .string)
-                } label: {
-                    Image(systemName: "doc.on.doc")
-                        .font(Airi.caption2Font)
+            if showHeader {
+                HStack {
+                    Text(authorName)
+                        .font(Airi.footnoteFont.weight(.medium))
                         .foregroundStyle(PrototypeShell.muted)
+                    Spacer()
+                    if hovering || copied { copyButton }
                 }
-                .buttonStyle(.plain)
-                .help(PrototypeShell.text("Copy reply", "复制回答"))
-                .accessibilityLabel(PrototypeShell.text("Copy reply", "复制回答"))
             }
             Markdown(text)
                 .markdownTheme(.airiChat)
@@ -63,7 +76,18 @@ struct AssistantMarkdownBubble: View, Equatable {
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
                         .strokeBorder(PrototypeShell.separator(increasedContrast: false), lineWidth: 1)
                 }
+                // 无头部的连续消息：hover 时复制按钮浮在卡片右上角。
+                .overlay(alignment: .topTrailing) {
+                    if !showHeader && (hovering || copied) {
+                        copyButton
+                            .padding(8)
+                            .background(PrototypeShell.surface.opacity(0.9),
+                                        in: Circle())
+                            .padding(6)
+                    }
+                }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .onHover { hovering = $0 }
     }
 }
