@@ -1,5 +1,7 @@
 import Foundation
 import Darwin
+import AISDKProviderUtils   // ProviderOptions（thinking 断言用）
+import A2UICore             // MessageParser（a2ui 编译产物验收）
 
 /// Headless Brain verification (`Moppet --brain-smoke`): a ScriptedModel
 /// drives the full codex-style loop — apply_patch on real files, sandboxed
@@ -99,6 +101,23 @@ enum BrainSmokeTest {
         GrowthSettings.enabledOverride = false
         GrowthSettings.evolveOverride = false
 
+        // 输出压缩走真实模型调用（异步 one-shot）；脚本化模型下必须关掉，否则
+        // 会吃掉脚本回合。压缩规则本身由下面的纯函数断言覆盖。
+        BrainOutputCompactor.shared.isEnabled = false
+
+        // MCP 全程隔离：Chat 的首轮现在会等连接就位，所以本进程绝不能连开发者
+        // 真实配置的服务器（否则用例会随机器变慢、甚至被外网卡住）。默认指向
+        // 空表；chat-mcp 段自行覆盖这两个路径并在结束时还原。
+        let mcpIsolation = FileManager.default.temporaryDirectory
+            .appendingPathComponent("brain-smoke-mcp-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: mcpIsolation, withIntermediateDirectories: true)
+        let emptyStdioConfig = mcpIsolation.appendingPathComponent("mcp.json")
+        let emptyHTTPConfig = mcpIsolation.appendingPathComponent("mcp-http.json")
+        try? Data("{}".utf8).write(to: emptyStdioConfig)
+        try? Data("{}".utf8).write(to: emptyHTTPConfig)
+        BrainMCPClient.configFileOverride = emptyStdioConfig
+        MCPCapabilityCenter.httpConfigFileOverride = emptyHTTPConfig
+
         // 0) Harness as data (P0): seed writes, composition is byte-identical to
         //    the legacy prompt modulo the two documented edits, and every
         //    degradation path still yields a non-empty prompt.
@@ -106,6 +125,14 @@ enum BrainSmokeTest {
         let harnessRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("brain-harness-\(UUID().uuidString)", isDirectory: true)
         HarnessStore.rootOverride = harnessRoot
+        // SkillCatalog also reads the user's own skills (能力 → Skills). Point
+        // that at a temp file so this run never depends on the developer's
+        // `skills.json` (a user skill would otherwise break the five-skill
+        // assertion below and the run would differ per machine). Kept OUTSIDE
+        // harnessRoot: the harness section wipes that directory mid-run.
+        let skillsFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("brain-user-skills-\(UUID().uuidString).json")
+        SkillsStore.storeFileOverride = skillsFile
 
         let wroteSeed = HarnessStore.ensureSeeded()
         expect("harness seed writes on first run", wroteSeed)
@@ -309,6 +336,33 @@ enum BrainSmokeTest {
                && SkillCatalog.load(name: "nope").contains("Available"))
         expect("skills: install refuses a skill with no description",
                !SkillCatalog.install(Skill(name: "x", description: " ", body: "y")))
+
+        // 用户技能（能力页 skills.json）必须与内置技能同处一个目录：只注入
+        // 一句话、却不可被 use_skill 按名字加载，等于「普通聊天不会用 skill」。
+        let userSkillsJSON = """
+        [{"id":"clear-writing","name":"清晰表达","command":"clear-writing",
+          "description":"把说明组织成结论、依据和下一步。","scope":"chat","enabled":true,
+          "instructions":"USER-SKILL-BODY：先给结论，再给依据。","source":"内置"},
+         {"id":"project-review","name":"项目检查","command":"project-review",
+          "description":"仅 Workspace。","scope":"workspace","enabled":true,
+          "instructions":"WORKSPACE-ONLY-BODY","source":"内置"},
+         {"id":"release-notes","name":"更新说明","command":"release-notes",
+          "description":"已停用。","scope":"chat","enabled":false,
+          "instructions":"DISABLED-BODY","source":"内置"}]
+        """
+        try? userSkillsJSON.write(to: skillsFile, atomically: true, encoding: .utf8)
+        let catalogNames = SkillCatalog.skills().map(\.name)
+        expect("skills: user skills join the catalog",
+               catalogNames.contains("clear-writing"), catalogNames.joined(separator: ","))
+        expect("skills: workspace-only user skills stay out of the chat catalog",
+               !catalogNames.contains("project-review"))
+        expect("skills: disabled user skills stay out of the catalog",
+               !catalogNames.contains("release-notes"))
+        expect("skills: use_skill loads a user skill body by name",
+               SkillCatalog.load(name: "clear-writing").contains("USER-SKILL-BODY"))
+        expect("skills: the advertisement names the user skill too",
+               SkillCatalog.advertisement(tree: HarnessStore.load()).contains("clear-writing"))
+        try? FileManager.default.removeItem(at: skillsFile)
 
         // Validator — a gate, not a suggestion (§5.2).
         let seedTree = HarnessStore.load()
@@ -1362,6 +1416,51 @@ enum BrainSmokeTest {
                   return nil
                }.first { $0.contains("brain-smoke-ok") }
             expect("brain shell tool executed", shellOutput != nil)
+
+            // Codex parity: per-tool parallel opt-in, model-order output
+            // recording, and a 10k-token model-facing output budget.
+            expect("parallel gate mirrors codex per-tool opt-in",
+                   BrainTools.supportsParallel("read_file")
+                   && BrainTools.supportsParallel("exec_command")
+                   && !BrainTools.supportsParallel("shell")
+                   && !BrainTools.supportsParallel("apply_patch")
+                   && !BrainTools.supportsParallel("mcp__demo__tool"))
+            let oversized = String(repeating: "x", count: BrainTools.modelOutputByteBudget * 2)
+            let budgeted = BrainTools.budgetedModelOutput(oversized)
+            // 首尾都留，所以结果不再保证比「刚超预算的输入」更短；保证的是
+            // 仍被钉在预算附近，并且带上截断提示。
+            expect("model tool output is budgeted with a warning",
+                   budgeted.hasPrefix("Warning: truncated tool output")
+                   && budgeted.contains("… [truncated]")
+                   && budgeted.utf8.count < BrainTools.modelOutputByteBudget + 400)
+            let imageOutput = "image:data:image/png;base64," + String(repeating: "A", count: BrainTools.modelOutputByteBudget + 100)
+            expect("image data URLs are exempt from the text budget",
+                   BrainTools.budgetedModelOutput(imageOutput) == imageOutput)
+
+            let orderModel = ScriptedModel(scripted: [
+                [
+                    .toolCall(BrainToolCall(callID: "z9", name: "read_file",
+                                            argumentsJSON: #"{"path":"hello.txt"}"#)),
+                    .toolCall(BrainToolCall(callID: "a1", name: "update_plan",
+                                            argumentsJSON: #"{"plan":["one","two"]}"#)),
+                    .toolCall(BrainToolCall(callID: "m5", name: "read_file",
+                                            argumentsJSON: #"{"path":"hello.txt"}"#)),
+                    .completed(finalMessage: nil, usage: nil),
+                ],
+                [.completed(finalMessage: "ordered", usage: nil)],
+            ])
+            let orderAgent = BrainAgent(model: orderModel)
+            orderAgent.mcpEnabled = false
+            orderAgent.cwd = workspace.path
+            orderAgent.approvalPolicy = .never
+            orderAgent.onEvent = { _ in }
+            await orderAgent.submit("order check")
+            let outputIDs = orderAgent.items.compactMap { item -> String? in
+                if case .functionCallOutput(let id, _) = item { return id }
+                return nil
+            }
+            expect("tool outputs follow model emission order, not callID",
+                   outputIDs == ["z9", "a1", "m5"], "\(outputIDs)")
             expect("brain read_file worked",
                    agent.items.contains {
                        if case .functionCallOutput(_, let output) = $0 { return output.contains("LINE-TWO") }
@@ -1430,6 +1529,82 @@ enum BrainSmokeTest {
         brainDone.wait()
 
         trace("brain section done")
+
+        // 4.5) 普通聊天的 MCP 可用性（回归）：spec 表在回合开始时冻结，所以
+        // 已连接工具必须在第一轮模型调用之前就位。曾经 beginSession 用
+        // fire-and-forget 连接（与首轮赛跑），而 resume() 完全不连接——重开
+        // 的会话整条生命周期都没有 mcp__ 工具，模型只能 `which clickhouse`
+        // 去猜。这里对新会话与 resume 会话各断言一次。
+        let chatMCPDone = DispatchSemaphore(value: 0)
+        trace("scheduling chat-mcp task")
+        Task {
+            let selfPath = CommandLine.arguments.first ?? ""
+            let root = FileManager.default.temporaryDirectory
+                .appendingPathComponent("brain-chat-mcp-\(UUID().uuidString)", isDirectory: true)
+            try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            let stdioFile = root.appendingPathComponent("mcp.json")
+            let httpFile = root.appendingPathComponent("mcp-http.json")
+            let config = ["selfchat": BrainMCPClient.ServerConfig(command: selfPath, args: ["--mcp"])]
+            try? JSONEncoder().encode(config).write(to: stdioFile)
+            // 空 HTTP 表：这条用例绝不能拨用户真实配置的服务器。
+            try? Data("{}".utf8).write(to: httpFile)
+            let savedStdio = BrainMCPClient.configFileOverride
+            let savedHTTP = MCPCapabilityCenter.httpConfigFileOverride
+            let savedRollouts = BrainRollout.rootOverride
+            BrainMCPClient.configFileOverride = stdioFile
+            MCPCapabilityCenter.httpConfigFileOverride = httpFile
+            BrainRollout.rootOverride = root.appendingPathComponent("rollouts", isDirectory: true)
+            defer {
+                BrainMCPClient.configFileOverride = savedStdio
+                MCPCapabilityCenter.httpConfigFileOverride = savedHTTP
+                BrainRollout.rootOverride = savedRollouts
+                try? FileManager.default.removeItem(at: root)
+            }
+
+            let freshModel = ScriptedModel(scripted: [
+                // 第一轮就调一个 MCP 工具：既验 spec 表，也验 dispatch 拿到的
+                // context 里真有这台客户端（否则「列得出、调不到」）。
+                [.toolCall(BrainToolCall(callID: "m1", name: "mcp__selfchat__list_clean_rules",
+                                         argumentsJSON: "{}")),
+                 .completed(finalMessage: nil, usage: BrainUsage(inputTokens: 1, outputTokens: 1))],
+                [.completed(finalMessage: "ok", usage: BrainUsage(inputTokens: 1, outputTokens: 1))],
+            ])
+            let fresh = BrainAgent(model: freshModel)
+            fresh.cwd = root.path
+            fresh.onEvent = { _ in }
+            await fresh.submit("第一轮就该带 MCP 工具")
+            let freshSpecs = freshModel.receivedSpecNames.first ?? []
+            expect("chat mcp: the very first turn already offers the connected tools",
+                   freshSpecs.contains("mcp__selfchat__scan_clean"),
+                   freshSpecs.filter { $0.hasPrefix("mcp__") }.joined(separator: ","))
+            expect("chat mcp: the developer channel names the connected server",
+                   freshModel.receivedDevelopers.first?.contains("selfchat") == true,
+                   "developer tail=\(freshModel.receivedDevelopers.first?.suffix(60) ?? "")")
+            expect("chat mcp: the spec list still carries use_skill",
+                   freshSpecs.contains("use_skill"))
+            let freshOutputs = fresh.items.compactMap { item -> String? in
+                if case .functionCallOutput("m1", let output) = item { return output }
+                return nil
+            }
+            expect("chat mcp: a first-turn MCP call really dispatches",
+                   freshOutputs.first.map { !$0.hasPrefix("error:") && !$0.isEmpty } == true,
+                   freshOutputs.first.map { String($0.prefix(120)) } ?? "no output item")
+
+            let resumedModel = ScriptedModel(scripted: [[
+                .completed(finalMessage: "ok", usage: BrainUsage(inputTokens: 1, outputTokens: 1)),
+            ]])
+            let resumed = BrainAgent(model: resumedModel)
+            resumed.resume(sessionID: fresh.sessionID)
+            resumed.onEvent = { _ in }
+            await resumed.submit("重开的会话也要有 MCP 工具")
+            let resumedSpecs = resumedModel.receivedSpecNames.first ?? []
+            expect("chat mcp: a resumed session still offers the connected tools",
+                   resumedSpecs.contains("mcp__selfchat__scan_clean"),
+                   resumedSpecs.filter { $0.hasPrefix("mcp__") }.joined(separator: ","))
+            chatMCPDone.signal()
+        }
+        chatMCPDone.wait()
+        trace("chat-mcp section done")
 
         // 5) MCP client round-trip against our own MCP server binary (self path).
         let mcpDone = DispatchSemaphore(value: 0)
@@ -3329,6 +3504,359 @@ enum BrainSmokeTest {
         PetBus.shared.say("done")
         expect("pet queue: a normal message clears the queue",
                PetBus.shared.taskAnswerCount == 0)
+
+        // MARK: context window (token budget)
+        // 工具输出是请求里的 token 主因：一次探测风暴会留下很多空/重复输出，
+        // 之后每一轮都重复付费。这里钉住裁剪规则。
+        do {
+            var history: [BrainResponseItem] = [.message(role: "user", content: "go")]
+            for index in 0..<8 {
+                history.append(.functionCall(callID: "c\(index)", name: "exec_command",
+                                             arguments: "{\"cmd\":\"ls dir\(index)\"}"))
+                history.append(.functionCallOutput(
+                    callID: "c\(index)",
+                    output: index % 2 == 0 ? "" : String(repeating: "x", count: 500)))
+            }
+            history.append(.reasoning(summary: String(repeating: "r", count: 900)))
+
+            let items = BrainContextWindow.items(developer: "", history: history)
+            let outputs = items.compactMap { item -> String? in
+                guard case .user(let text) = item,
+                      text.hasPrefix("tool output: ") else { return nil }
+                return String(text.dropFirst("tool output: ".count))
+            }
+            let reasoning = items.compactMap { item -> String? in
+                guard case .assistant(let text) = item,
+                      text.hasPrefix("reasoning: ") else { return nil }
+                return text
+            }
+
+            expect("context: every tool output keeps a line", outputs.count == 8)
+            expect("context: an empty output compresses to one marker",
+                   outputs.filter { $0 == BrainContextWindow.emptyOutput }.count == 4,
+                   "\(outputs.filter { $0 == BrainContextWindow.emptyOutput }.count)")
+            expect("context: a repeated output collapses to one line",
+                   outputs.filter { $0 == BrainContextWindow.duplicateOutput }.count == 3,
+                   "\(outputs.filter { $0 == BrainContextWindow.duplicateOutput }.count)")
+            expect("context: reasoning is clamped",
+                   reasoning.first.map { $0.count < 900 } == true,
+                   "\(reasoning.first?.count ?? -1)")
+
+            // 8 条各 3000 字符：最近 4 条吃满预算，更早的只留一行标记。
+            var big: [BrainResponseItem] = []
+            for index in 0..<8 {
+                big.append(.functionCallOutput(callID: "b\(index)",
+                                               output: String(repeating: "\(index)", count: 3_000)))
+            }
+            let bigTexts = BrainContextWindow.items(developer: "", history: big).compactMap { item -> String? in
+                guard case .user(let text) = item else { return nil }
+                return text
+            }
+            expect("context: older outputs drop once the budget is spent",
+                   bigTexts.filter { $0.contains("earlier output omitted") }.count == 4,
+                   "\(bigTexts.filter { $0.contains("earlier output omitted") }.count)")
+            expect("context: the newest output stays whole",
+                   (bigTexts.last?.count ?? 0) > 2_000,
+                   "\(bigTexts.last?.count ?? -1)")
+
+            // 首尾保留：只留开头会把尾部错误与退出码砍掉。
+            let tailMarker = "ERROR tail-marker: /tmp/out.log exit 1"
+            let huge = String(repeating: "head-line\n", count: 6_000) + tailMarker
+            let trimmedOutput = BrainTools.budgetedModelOutput(huge)
+            expect("budget: the tail (error + exit code) survives truncation",
+                   trimmedOutput.contains(tailMarker))
+            expect("budget: the omitted middle is reported",
+                   trimmedOutput.contains("omitted middle:"))
+
+            // 压缩摘要的精度闸：漏掉报错里的路径就拒收，宁可继续发首尾版本。
+            let rawError = "build log\nERROR: cannot open /Users/me/project/config.json\nexit 1\n"
+            expect("compactor: critical tokens come from failure lines",
+                   BrainOutputCompactor.criticalTokens(rawError)
+                       .contains("/Users/me/project/config.json"))
+            expect("compactor: a faithful summary passes",
+                   BrainOutputCompactor.keepsPrecision(
+                       raw: rawError,
+                       summary: "ERROR: cannot open /Users/me/project/config.json; exit 1"))
+            expect("compactor: a summary that drops the path is rejected",
+                   !BrainOutputCompactor.keepsPrecision(raw: rawError, summary: "Build failed."))
+
+            // 没有失败行的长列表同样受保护：路径不能被压掉。
+            let listing = (0..<40).map { "/var/log/moppet/run-\($0).log" }.joined(separator: "\n")
+            expect("compactor: a listing without failures still guards its paths",
+                   BrainOutputCompactor.criticalTokens(listing).contains("/var/log/moppet/run-7.log"))
+            expect("compactor: a summary that drops listing paths is rejected",
+                   !BrainOutputCompactor.keepsPrecision(raw: listing, summary: "40 log files found."))
+
+            // 有摘要就用摘要，而不是首尾截断。
+            let long = String(repeating: "line\n", count: 600)
+            let storedLong = long.trimmingCharacters(in: .whitespacesAndNewlines)
+            let withSummary = BrainContextWindow.items(
+                developer: "", history: [.functionCallOutput(callID: "s1", output: long)],
+                summary: { $0 == storedLong ? "SUMMARY" : nil })
+            expect("context: a compressed summary replaces the raw output",
+                   withSummary.count == 1 && withSummary[0] == .user("tool output: SUMMARY"),
+                   "\(withSummary)")
+
+            // 端到端：一次异步压缩真的能落到缓存里，之后的请求就改用摘要。
+            let compressModel = ScriptedModel(scripted: [[.textDelta("SUMMARY: /tmp/out.log exit 1")]])
+            let bigRaw = String(repeating: "line\n", count: 1_000)
+            let bigStored = BrainTools.budgetedModelOutput(bigRaw)
+            BrainOutputCompactor.shared.isEnabled = true
+            _ = BrainOutputCompactor.shared.modelOutput(for: bigRaw, model: compressModel)
+            var waited = 0
+            while BrainOutputCompactor.shared.summary(forStored: bigStored) == nil, waited < 200 {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+                waited += 1
+            }
+            let compressed = BrainOutputCompactor.shared.summary(forStored: bigStored)
+            BrainOutputCompactor.shared.isEnabled = false
+            expect("compactor: a background compression lands in the cache",
+                   compressed == "SUMMARY: /tmp/out.log exit 1", compressed ?? "nil")
+        }
+        trace("context-window section done")
+
+        // MARK: activity projection (thinking first, retrieval as a step)
+        // 折叠行先说「模型在想什么」，检索是流程里的一步而不是一条工具记录。
+        do {
+            let items: [BrainResponseItem] = [
+                .reasoning(summary: "先查记忆，再动手。"),
+                .functionCall(callID: "r1", name: "recall", arguments: "{\"query\":\"日志目录\"}"),
+                .functionCallOutput(callID: "r1",
+                                    output: "【日志目录】~/Library/Logs/Moppet（来源：上次会话）"),
+                .functionCall(callID: "r2", name: "recall", arguments: "{\"query\":\"不存在的偏好\"}"),
+                .functionCallOutput(callID: "r2", output: "没有相关记忆。"),
+                .functionCall(callID: "s1", name: "exec_command", arguments: "{\"cmd\":\"ls\"}"),
+                .functionCallOutput(callID: "s1", output: "a b c"),
+            ]
+            let groups = AssistantTranscriptProjector.rows(from: items).compactMap { row -> AssistantActivityGroup? in
+                if case .activity(let group) = row.content { return group }
+                return nil
+            }
+            let group = groups.first
+            let searchLabel = PrototypeShell.text("2 search · 1 hit", "检索 2 次 · 1 条命中")
+
+            expect("activity: one group for the run", groups.count == 1, "\(groups.count)")
+            expect("activity: the header leads with the model's intent",
+                   group?.intent == "先查记忆，再动手。", group?.intent ?? "nil")
+            expect("activity: retrieval is counted first",
+                   group?.summary.hasPrefix(searchLabel) == true, group?.summary ?? "nil")
+            expect("activity: one hit and one miss both stay visible",
+                   group?.retrievals.count == 2
+                       && group?.retrievals.first?.hits.count == 1
+                       && group?.retrievals.last?.hits.isEmpty == true)
+            expect("activity: a recall is not also counted as a read",
+                   group?.summary.contains(PrototypeShell.text("lookup", "查看")) == false,
+                   group?.summary ?? "nil")
+        }
+        trace("activity-projection section done")
+
+        // MARK: a2ui DSL 编译器（极简 DSL → 标准 A2UI 消息）
+        // 模型写缩进 DSL（省 70–80% 输出 token），客户端编译为官方
+        // MessageParser 可解析的 v0.9.1 消息。断言：产物可解析 + 结构正确
+        // + list 客户端展开 + 非法输入抛错（渲染侧据此回退代码块）。
+        do {
+            let dsl = """
+            card "今日系统状态"
+              text "CPU 正常，内存偏高"
+              row
+                button primary "清理内存" -> clean
+                button ghost "忽略" -> dismiss
+            """
+            let messages = try A2UIDSL.compile(dsl, surfaceID: "smoke-a2ui")
+            expect("a2ui: DSL compiles to createSurface + updateComponents",
+                   messages.count == 2, "\(messages.count)")
+
+            // 官方解析器逐条验收（格式非法会在这里抛错）。
+            let parser = MessageParser()
+            var parsedOK = true
+            for raw in messages {
+                do { _ = try parser.parse(jsonString: raw) }
+                catch {
+                    parsedOK = false
+                    print("a2ui parse error: \(error)\n  raw: \(raw)")
+                }
+            }
+            expect("a2ui: official MessageParser accepts every message", parsedOK)
+
+            guard let components = try JSONSerialization.jsonObject(
+                with: Data(messages[1].utf8)) as? [String: Any],
+                  let update = components["updateComponents"] as? [String: Any],
+                  let list = update["components"] as? [[String: Any]] else {
+                throw A2UIDSL.CompileError(line: 0, message: "updateComponents JSON structure")
+            }
+            let byComponent = Dictionary(grouping: list, by: { $0["component"] as? String ?? "" })
+            expect("a2ui: root is a Column",
+                   list.contains { ($0["id"] as? String) == "root" && ($0["component"] as? String) == "Column" })
+            expect("a2ui: card title becomes an h3 Text",
+                   byComponent["Text"]?.contains { ($0["text"] as? String) == "今日系统状态"
+                       && ($0["variant"] as? String) == "h3" } == true)
+            expect("a2ui: card wraps a single child column",
+                   byComponent["Card"]?.first?["child"] is String)
+            let buttons = byComponent["Button"] ?? []
+            expect("a2ui: two buttons with actions and variants",
+                   buttons.count == 2
+                       && buttons.contains { ($0["variant"] as? String) == "primary" }
+                       && buttons.contains { ($0["variant"] as? String) == "borderless" }
+                       && buttons.contains {
+                           (($0["action"] as? [String: Any])?["event"] as? [String: Any])?["name"]
+                               as? String == "clean" },
+                   "buttons=\(buttons.count)")
+            expect("a2ui: button action carries the label as context",
+                   buttons.contains {
+                       ((($0["action"] as? [String: Any])?["event"] as? [String: Any])?["context"]
+                           as? [String: Any])?["label"] as? String == "清理内存" })
+
+            // list：模型一行，客户端展开为 Text 列（不占模型 token）。
+            let listMessages = try A2UIDSL.compile("list [\"甲\",\"乙\",\"丙\"]", surfaceID: "smoke-list")
+            guard let listUpdate = try JSONSerialization.jsonObject(
+                with: Data(listMessages[1].utf8)) as? [String: Any],
+                  let listComponents = (listUpdate["updateComponents"] as? [String: Any])?["components"]
+                    as? [[String: Any]] else {
+                throw A2UIDSL.CompileError(line: 0, message: "list JSON structure")
+            }
+            let texts = listComponents.filter { ($0["component"] as? String) == "Text" }
+            expect("a2ui: list expands into one Text per item",
+                   texts.count == 3 && texts.contains { ($0["text"] as? String) == "乙" },
+                   "texts=\(texts.count)")
+
+            // 宏组件透传（P3 自定义 catalog 注册）。
+            let macroMessages = try A2UIDSL.compile("metrics", surfaceID: "smoke-macro")
+            expect("a2ui: metrics macro passes through as a custom component",
+                   macroMessages[1].contains("\"component\":\"Metrics\""))
+
+            // 非法输入：未知组件与未闭合引号都必须抛错（回退代码块的依据）。
+            var unknownThrew = false
+            do { _ = try A2UIDSL.compile("unknownwidget \"x\"", surfaceID: "s") }
+            catch { unknownThrew = error is A2UIDSL.CompileError }
+            expect("a2ui: unknown component throws CompileError", unknownThrew)
+            var unclosedThrew = false
+            do { _ = try A2UIDSL.compile("text \"未闭合", surfaceID: "s") }
+            catch { unclosedThrew = true }
+            expect("a2ui: unclosed quote throws", unclosedThrew)
+        } catch {
+            expect("a2ui: DSL section threw unexpectedly", false, "\(error)")
+        }
+        trace("a2ui-dsl section done")
+
+        // MARK: work tool activity (Work 复用 Chat 那张工具卡)
+        // Work 的转录卡不再把每次调用的原始输出铺在正文里：同一批工具记录现在
+        // 投影成 Chat 的活动分组——一行摘要、命令行、点开才有输出。
+        do {
+            let records = [
+                AssistantWorkToolRecord(
+                    id: "w1", name: "shell", argumentsJSON: "{\"command\":\"ls -la\"}",
+                    command: "ls -la",
+                    output: "status: completed\nexit: 0\noutput:\na\nb",
+                    isError: false, exitCode: 0, execSessionID: nil),
+                AssistantWorkToolRecord(
+                    id: "w2", name: "shell", argumentsJSON: "{\"command\":\"npm test\"}",
+                    command: "npm test",
+                    output: "status: completed\nexit: 1\noutput:\nFAIL",
+                    isError: true, exitCode: 1, execSessionID: nil),
+                AssistantWorkToolRecord(
+                    id: "w3", name: "mcp__clickhouse__run_select_query",
+                    argumentsJSON: "{\"query\":\"SELECT 1\"}",
+                    command: nil,
+                    output: "{\"columns\":[\"n\"],\"rows\":[[1]]}",
+                    isError: false, exitCode: nil, execSessionID: nil),
+            ]
+            let group = AssistantActivityGroup.workTools(records, id: "work-tools-test")
+            expect("work-tools: shell calls read as commands",
+                   group.summary.contains(PrototypeShell.text("2 commands", "执行 2 条命令")),
+                   group.summary)
+            expect("work-tools: an MCP call is still counted",
+                   group.summary.contains(PrototypeShell.text("1 tool call", "调用 1 次工具")),
+                   group.summary)
+            expect("work-tools: a failed call is surfaced in the header", group.hasFailure)
+            expect("work-tools: every call with output gets a result toggle",
+                   group.outputEntryIDs.count == 3, "\(group.outputEntryIDs.count)")
+            if case .tool(let name, _, let arguments, let output, _) = group.entries[0].kind,
+               case .shell(let shell) = AssistantToolRender.classify(
+                   name: name, arguments: arguments, output: output) {
+                expect("work-tools: the shell row keeps its command, exit code and body",
+                       shell.command == "ls -la" && shell.exitCode == 0 && shell.body == "a\nb",
+                       "\(shell.command) / \(String(describing: shell.exitCode)) / \(shell.body)")
+            } else {
+                expect("work-tools: the shell row keeps its command, exit code and body",
+                       false, "row did not classify as a shell row")
+            }
+        }
+        trace("work-tools section done")
+
+        // MARK: reasoning side channel (chain of thought, not tool calls)
+        // 思维链不进 items（Responses 回放会 400），但 UI 必须看得到：agent 记
+        // 在 reasoningNotes 里，displayItems() 按位置插回供投影使用。
+        do {
+            let reasoningScript: [[BrainStreamEvent]] = [[
+                .reasoningDelta("先确认测试命令，"),
+                .reasoningDelta("再决定改哪里。"),
+                .toolCall(BrainToolCall(callID: "c1", name: "exec_command",
+                                        argumentsJSON: "{\"cmd\":\"ls\"}")),
+                .completed(finalMessage: nil, usage: BrainUsage(inputTokens: 3, outputTokens: 2)),
+            ], [
+                .textDelta("完成。"),
+                .completed(finalMessage: "完成。", usage: BrainUsage(inputTokens: 3, outputTokens: 1)),
+            ]]
+            let reasoningDone = DispatchSemaphore(value: 0)
+            Task {
+                let agent = BrainAgent(model: ScriptedModel(scripted: reasoningScript))
+                agent.mcpEnabled = false
+                await agent.submit("跑一下测试")
+                expect("reasoning: deltas are joined into one chain of thought",
+                       agent.reasoningLog.first == "先确认测试命令，再决定改哪里。",
+                       agent.reasoningLog.first ?? "nil")
+                expect("reasoning: the chain of thought never enters items",
+                       !agent.items.contains { if case .reasoning = $0 { return true }; return false })
+                let display = agent.displayItems()
+                expect("reasoning: the projection gets it back as a reasoning row",
+                       display.contains { if case .reasoning = $0 { return true }; return false })
+                let groups = AssistantTranscriptProjector.rows(from: display)
+                    .compactMap { row -> AssistantActivityGroup? in
+                        if case .activity(let group) = row.content { return group }
+                        return nil
+                    }
+                expect("reasoning: the activity header shows the thought, not the tool count",
+                       groups.first?.intent == "先确认测试命令，再决定改哪里。",
+                       groups.first?.intent ?? "nil")
+                reasoningDone.signal()
+            }
+            reasoningDone.wait()
+        }
+        trace("reasoning section done")
+
+        // MARK: thinking mode (GLM only streams reasoning when asked)
+        // 智谱的兼容端点默认不返回 reasoning_content：请求里必须带
+        // thinking:{type:enabled}，否则「执行过程」永远没有思考可显示。
+        do {
+            let glm = AISettings(vendor: .glm, baseURL: "https://open.bigmodel.cn/api/paas/v4",
+                                 model: "glm-4.6", apiKey: "", activeProfileID: nil)
+            let glmOptions = SDKChatModel.thinkingOptions(for: glm)
+            var glmType: String?
+            if case .object(let body)? = glmOptions?["glm"]?["thinking"],
+               case .string(let value)? = body["type"] { glmType = value }
+            expect("thinking: GLM asks for reasoning_content explicitly", glmType == "enabled",
+                   glmType ?? "nil")
+
+            let openai = AISettings(vendor: .openai, baseURL: "", model: "gpt-4o",
+                                    apiKey: "", activeProfileID: nil)
+            expect("thinking: other vendors are left alone",
+                   SDKChatModel.thinkingOptions(for: openai) == nil)
+
+            let customGLM = AISettings(vendor: .custom, baseURL: "https://open.bigmodel.cn/api/paas/v4",
+                                       model: "glm-4.6", apiKey: "", activeProfileID: nil)
+            let customOptions = SDKChatModel.thinkingOptions(for: customGLM)
+            var customType: String?
+            if case .object(let body)? = customOptions?["custom"]?["thinking"],
+               case .string(let value)? = body["type"] { customType = value }
+            expect("thinking: a custom provider on the Zhipu endpoint also opts in",
+                   customType == "enabled", customType ?? "nil")
+
+            let customOther = AISettings(vendor: .custom, baseURL: "https://api.example.com/v1",
+                                         model: "x", apiKey: "", activeProfileID: nil)
+            expect("thinking: an unrelated compatible endpoint gets no extra field",
+                   SDKChatModel.thinkingOptions(for: customOther) == nil)
+        }
+        trace("thinking section done")
 
         // cleanup
         HarnessStore.rootOverride = nil
