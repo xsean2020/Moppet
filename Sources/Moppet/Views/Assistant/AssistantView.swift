@@ -18,6 +18,7 @@ final class AssistantNavigationProbe {
     var disappearances = 0
     var managingHistory = false
     var selectedSessionIDs: Set<String> = []
+    var expandedSessionTaskIDs: Set<String> = []
     var pendingDeletionIDs: [String] = []
     var displayedSessionIDs: [String] = []
     var historyCount = 0
@@ -61,6 +62,10 @@ final class AssistantNavigationProbe {
 /// - Work：真实项目目录上的独立编码会话；任务使用项目授权、沙盒与运行记录，
 ///   Chat 与 Work 的草稿、附件和会话模型配置分别保存。
 /// - 页面级路由：chat ⇄ capabilities（Skills 与 MCP 管理页）。
+/// 主线程隔离说明（P1-18）：View 协议本身就是 @MainActor，这里不重复标
+/// 注——显式标注还会把 11 个 debug* 静态开关也变成 MainActor 隔离，
+/// 可能打断非主线程的探针调用点。P1-18 真正要改的是 Task / DispatchQueue
+/// 混用的调用点，不是这个 struct 的声明。
 struct AssistantView: View {
     enum Page: String { case chat, capabilities }
 
@@ -80,6 +85,10 @@ struct AssistantView: View {
 
     /// 离屏探针（PageRenderProbe）用：强制初始展示面，验收截图走真实
     /// 组件与种子数据，不伪造会话内容。
+    /// 探针收拢规矩（P0-2）：这 11 个 debug* 声明本身不包 #if DEBUG——
+    /// 赋值点（PageRenderProbe）与使用点（onAppearOnce、
+    /// assistantActivityForcedExpanded 等）全部在用点包 #if DEBUG。
+    /// 新增使用点必须沿用此惯例，禁止在 Release 路径读这些开关。
     static var debugForceWorkspace = false
     static var debugForceCapabilities = false
     static var debugSeedWorkspaceTasks = false
@@ -105,6 +114,11 @@ struct AssistantView: View {
     /// Optional hosted-smoke driver; preview navigation stays inert by default.
     var navigationProbe: AssistantNavigationProbe? = nil
 
+    // 状态收敛规矩（P1-2）：共享 Store 的持有方式按类型分流，不是一刀切。
+    // ChatSessionStore 是 @Observable（@Observable 类型用 @State 持有是
+    // SwiftUI 的标准写法），改成 @StateObject 编译不过，不要“修复”它。
+    // AssistantWorkspaceStore / SkillsStore / MCPCapabilityCenter 是
+    // ObservableObject，才用 @StateObject。两者不要混用、不要互换。
     @State var store: ChatSessionStore
     @StateObject var wsStore: AssistantWorkspaceStore
     /// transcript 投影缓存（A1）：items 等值时跳过重投影与派生值重算。
@@ -131,6 +145,17 @@ struct AssistantView: View {
     /// UI-only command/error feedback stays with its Work project and conversation.
     @State var workNotices: [String: [ChatNotice]] = [:]
     @State var autoFollow = true
+    /// 流式滚动节流：token 到达频率远高于布局完成频率，逐 token scrollTo
+    /// 会强制 LazyVStack 反复布局。节流到 ~8 Hz 并用尾部补位保证落点。
+    @State var streamFollowTask: Task<Void, Never>?
+    @State var lastStreamFollow = Date.distantPast
+    /// Measured viewport height of the transcript ScrollView. Replaces the
+    /// ancestor GeometryReader that forced a two-pass layout of the whole
+    /// scrolling subtree on every body evaluation.
+    @State var transcriptViewportHeight: CGFloat = 0
+    /// 由 AssistantStreamingSection 在空↔非空切换时回填。父视图不再读取
+    /// 流式 token，避免每个 token 重算整棵 AssistantView。
+    @State var hasStreamingText = false
     /// R3 思考耗时起点：isWorking 上升沿记录，回落清零。
     @State var thinkingStartedAt: Date?
     @State var scrollProxy: ScrollViewProxy?
@@ -227,6 +252,26 @@ struct AssistantView: View {
     var assistantChrome: some View {
         if assistantUsesOpaqueSurfaces { PrototypeShell.chrome }
         else { Rectangle().fill(.ultraThinMaterial) }
+    }
+
+    // MARK: - Composer focus
+
+    /// The ONLY entrance for programmatic composer focus. Welcome/slash
+    /// suggestions, workspace session creation and `onAppear` all used to
+    /// set `inputFocused` directly; any of them could land while the chat
+    /// window was opening in the background, which is what produced the
+    /// IMK mach-port / TSM caps-lock diagnostics (and swallowed the first
+    /// Chinese keystroke). `TextFocus` waits for real foreground + key state
+    /// and drops stale requests.
+    func focusChatComposer() {
+        TextFocus.whenReady({
+            NSApp.isActive
+                && !NSApp.isHidden
+                && NSApp.keyWindow?.identifier?.rawValue == WindowRouter.chatWindowID
+                && NSApp.keyWindow?.isKeyWindow == true
+        }) {
+            inputFocused = true
+        }
     }
 
     // MARK: - Composer field
@@ -418,15 +463,15 @@ struct AssistantView: View {
             } message: { revocation in
                 Text(revocation.path)
             }
-        .sheet(item: approvalBinding) { request in
-            ApprovalSheet(request: request, sourceLabel: assistantSourceLabel(request.source))
-        }
         .sheet(item: userInputBinding) { request in
             UserInputSheet(request: request, sourceLabel: assistantSourceLabel(request.source))
         }
+        // 审批不再弹窗：`ApprovalSheet` 内联在聊天流里（AssistantViewChat
+        // 的 brainTranscript），用户在图 2 式的卡片上点按钮；做出选择后
+        // ApprovalCenter.pending 清空，卡片随 @Observable 自动消失。
     }
 
-    private func assistantSourceLabel(_ source: String?) -> String? {
+    func assistantSourceLabel(_ source: String?) -> String? {
         guard let source else { return L("Chat") }
         if source.hasPrefix("work-") { return L("Work") }
         return store.scheduler.sourceLabel(for: source)
@@ -460,6 +505,26 @@ struct AssistantView: View {
     }
 
     private var workspaceObservedSurface: some View {
+        Group {
+            if navigationProbe != nil {
+                // These onChange values map/serialize whole conversations and
+                // task lists on EVERY body pass (including every streaming
+                // token). `captureNavigation` is a no-op without a probe, so
+                // only pay for them in probe/preview hosts.
+                baseWorkspaceSurface
+                    .onChange(of: wsStore.activeConversation?.messages.map(\.text) ?? []) { _, _ in
+                        captureNavigation()
+                    }
+                    .onChange(of: wsStore.tasks.map {
+                        "\($0.id)|\($0.status.rawValue)|\($0.response)|\($0.toolRecords.count)|\($0.changedFiles.count)"
+                    }) { _, _ in captureNavigation() }
+            } else {
+                baseWorkspaceSurface
+            }
+        }
+    }
+
+    private var baseWorkspaceSurface: some View {
         chatObservedSurface
             .onChange(of: wsStore.activeWorkspaceID) { _, _ in
                 restoreWorkConfiguration(for: wsStore.activeConversation?.id)
@@ -472,12 +537,6 @@ struct AssistantView: View {
             .onChange(of: wsStore.activeConversation?.attachments.map(\.name) ?? []) { _, _ in
                 captureNavigation()
             }
-            .onChange(of: wsStore.activeConversation?.messages.map(\.text) ?? []) { _, _ in
-                captureNavigation()
-            }
-            .onChange(of: wsStore.tasks.map {
-                "\($0.id)|\($0.status.rawValue)|\($0.response)|\($0.toolRecords.count)|\($0.changedFiles.count)"
-            }) { _, _ in captureNavigation() }
     }
 
     var body: some View {
@@ -490,8 +549,13 @@ struct AssistantView: View {
         .onDisappear {
             navigationProbe?.disappearances += 1
             guard preview == nil else { return }
-            A2UIActionBridge.onAction = nil
+            // 不在这里清 A2UI 钩子：窗口短暂让位（切页/隐藏）也会触发
+            // onDisappear，之后回来看历史卡片就「点了没反应」。钩子只在
+            // 下一次 onAppear 覆盖安装；捕获的 store 是全局会话存储，安全。
             UserInputCenter.chatSurfaceVisible = false
+            // Debounced draft persistence: flush before the view goes away so
+            // the last keystrokes survive an immediate quit.
+            AssistantChatPresentationStore.flush()
             // §5.10：关窗即终止一切在跑工作（任务 + 排队人消息 + 对话 turn）。
             store.shutdownForClose()
             wsStore.closeWork()
@@ -522,6 +586,7 @@ struct AssistantView: View {
             guard preview == nil else { return }
             if !presentationSessionID.isEmpty, presentationSessionID != newValue {
                 persistChatPresentation(sessionID: presentationSessionID)
+                AssistantChatPresentationStore.flush()
             }
             restoreChatConfiguration(for: newValue, applyToAgent: true)
         }
@@ -707,329 +772,47 @@ struct AssistantView: View {
     }
 
     private var chatHistory: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 6) {
-                Text(PrototypeShell.text("Conversations", "聊天记录"))
-                    .font(Airi.footnoteFont.weight(.medium))
-                Text("\(store.totalSessions)")
-                    .font(Airi.caption2Font.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                Spacer(minLength: 0)
-                if !managingHistory {
-                    assistantAction("assistant.history.manage", action: {
-                        selectedSessionIDs = []
-                        managingHistory = true
-                    }) {
-                        Text(PrototypeShell.text("Manage", "管理"))
-                            .font(Airi.captionFont.weight(.medium))
-                            // Secondary action: stays quiet so the only accent
-                            // in the sidebar is the selected Chat/Workspace tab.
-                            .foregroundStyle(PrototypeShell.muted)
-                            .padding(.horizontal, 6)
-                            .frame(minHeight: 24)
-                            .contentShape(Rectangle())
-                    }
-                    .disabled(store.sessions.isEmpty)
-                    .accessibilityLabel(PrototypeShell.text("Manage chat history", "管理聊天记录"))
+        ChatHistoryPane(
+            sessions: store.sessions,
+            totalSessions: store.totalSessions,
+            currentSessionID: store.currentSessionID,
+            isRunning: store.brain.isRunning,
+            search: sessionSearch,
+            selectedIDs: selectedSessionIDs,
+            managing: managingHistory,
+            expandedTaskIDs: expandedSessionTasks,
+            hairline: assistantHairline,
+            probe: navigationProbe,
+            onSearchChange: { sessionSearch = $0 },
+            onManage: {
+                selectedSessionIDs = []
+                managingHistory = true
+            },
+            onSelect: { confirmSessionSwitch(.resume($0)) },
+            onToggleSelect: { id in
+                if selectedSessionIDs.contains(id) { selectedSessionIDs.remove(id) }
+                else { selectedSessionIDs.insert(id) }
+            },
+            onToggleTasks: { id in
+                if expandedSessionTasks.contains(id) { expandedSessionTasks.remove(id) }
+                else { expandedSessionTasks.insert(id) }
+            },
+            onRequestDelete: { sessionToDelete = $0 },
+            onJump: { anchor, sessionID in jumpToAnchor(anchor, sessionID: sessionID) },
+            onSelectAll: {
+                if selectedSessionIDs.isEmpty {
+                    selectedSessionIDs = Set(store.sessions.map(\.id))
+                } else {
+                    selectedSessionIDs = []
                 }
-            }
-            .padding(.horizontal, 16)
-            .padding(.bottom, 8)
-            if !store.sessions.isEmpty {
-                sessionSearchField
-            }
-            if store.totalSessions > store.sessions.count {
-                Text(PrototypeShell.text("Showing latest \(store.sessions.count)",
-                                         "仅显示最近 \(store.sessions.count) 条"))
-                    .font(Airi.caption2Font)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 6)
-            }
-            ScrollView {
-                VStack(spacing: 2) {
-                    if store.sessions.isEmpty {
-                        Text(PrototypeShell.text("Your conversations appear here", "聊天记录会保存在这里"))
-                            .font(Airi.footnoteFont)
-                            .foregroundStyle(.secondary)
-                            .padding(.vertical, 12)
-                    } else if filteredSessions.isEmpty {
-                        Text(PrototypeShell.text("No matching chats", "没有匹配的聊天记录"))
-                            .font(Airi.footnoteFont)
-                            .foregroundStyle(.secondary)
-                            .padding(.vertical, 12)
-                    }
-                    ForEach(filteredSessions, id: \.id) { info in historyRow(info) }
-                }
-                .padding(.horizontal, 10)
-            }
-            if managingHistory { historySelectionFooter }
-        }
-        .accessibilityIdentifier("assistant.history")
-    }
-
-    private var filteredSessions: [ChatSessionStore.SessionInfo] {
-        let query = sessionSearch.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return store.sessions }
-        return store.sessions.filter { $0.title.localizedStandardContains(query) }
-    }
-
-    /// 会话搜索框（opencode 的 recent-session 搜索等价物）：窄栏里只占一行。
-    private var sessionSearchField: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "magnifyingglass")
-                .font(Airi.caption2Font)
-                .foregroundStyle(PrototypeShell.muted)
-            TextField(PrototypeShell.text("Search chats", "搜索聊天记录"), text: $sessionSearch)
-                .textFieldStyle(.plain)
-                .font(Airi.captionFont)
-                .foregroundStyle(PrototypeShell.ink)
-                .accessibilityLabel(Text(PrototypeShell.text("Search chats", "搜索聊天记录")))
-            if !sessionSearch.isEmpty {
-                Button { sessionSearch = "" } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(Airi.caption2Font)
-                        .foregroundStyle(PrototypeShell.muted)
-                }
-                .buttonStyle(.plain)
-                .help(PrototypeShell.text("Clear search", "清除搜索"))
-                .accessibilityLabel(Text(PrototypeShell.text("Clear search", "清除搜索")))
-            }
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 5)
-        .background(PrototypeShell.surface,
-                    in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .strokeBorder(assistantHairline, lineWidth: 1)
-                .allowsHitTesting(false)
-        }
-        .padding(.horizontal, 12)
-        .padding(.bottom, 8)
-    }
-
-    private func historyRow(_ info: ChatSessionStore.SessionInfo) -> some View {
-        let checked = selectedSessionIDs.contains(info.id)
-        let active = managingHistory ? checked : info.id == store.currentSessionID
-        let isRunning = !managingHistory && info.id == store.currentSessionID && store.brain.isRunning
-        let attention = TaskLedger.shared.attentionCount(for: info.id)
-        let tasks = managingHistory ? [] : TaskLedger.shared.records(for: info.id)
-        let tasksExpanded = expandedSessionTasks.contains(info.id)
-        return VStack(spacing: 2) {
-            HStack(spacing: 0) {
-                assistantAction("assistant.history.row.\(info.id)", action: {
-                    if managingHistory {
-                        if selectedSessionIDs.contains(info.id) { selectedSessionIDs.remove(info.id) }
-                        else { selectedSessionIDs.insert(info.id) }
-                    } else { confirmSessionSwitch(.resume(info)) }
-                }) {
-                    HStack(spacing: 8) {
-                        if managingHistory {
-                            ZStack {
-                                RoundedRectangle(cornerRadius: 4)
-                                    .fill(checked ? Color.accentColor : Color.clear)
-                                RoundedRectangle(cornerRadius: 4)
-                                    .strokeBorder(checked ? Color.accentColor : PrototypeShell.muted.opacity(0.6), lineWidth: 1)
-                                if checked { PrototypeIcon(name: .check, size: 12).foregroundStyle(.white) }
-                            }
-                            .frame(width: 16, height: 16)
-                            .accessibilityHidden(true)
-                        } else {
-                            PrototypeIcon(name: .chat, size: 14)
-                                .foregroundStyle(active ? Color.accentColor : PrototypeShell.muted)
-                        }
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(info.title)
-                                .font(Airi.captionFont)
-                                .foregroundStyle(active ? PrototypeShell.ink : PrototypeShell.muted)
-                                .lineLimit(1)
-                            HStack(spacing: 6) {
-                                Text(L10n.relativeDate(info.date))
-                                    .font(Airi.caption2Font)
-                                    .foregroundStyle(PrototypeShell.muted)
-                                if attention > 0, !managingHistory {
-                                    Text("\(attention)")
-                                        .font(Airi.caption2Font.weight(.semibold))
-                                        .monospacedDigit()
-                                        .foregroundStyle(.white)
-                                        .padding(.horizontal, 4)
-                                        .padding(.vertical, 1)
-                                        .background(Capsule().fill(Airi.danger))
-                                        .help(PrototypeShell.text("Unfinished questions in this chat",
-                                                                  "此会话有未完成的问题"))
-                                }
-                            }
-                        }
-                        Spacer(minLength: 0)
-                        if isRunning {
-                            ProgressView()
-                                .controlSize(.mini)
-                                .scaleEffect(0.7)
-                                .frame(width: 12, height: 12)
-                                .help(PrototypeShell.text("Replying…", "正在回复…"))
-                                .accessibilityLabel(Text(PrototypeShell.text("Replying", "正在回复")))
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
-                }
-                .accessibilityLabel(managingHistory
-                    ? PrototypeShell.text("Select chat: \(info.title)", "选择聊天记录：\(info.title)") : info.title)
-                .accessibilityValue(managingHistory
-                    ? (checked ? PrototypeShell.text("Selected", "已选择") : PrototypeShell.text("Not selected", "未选择")) : "")
-
-                // 任务子项开合：任务只是本会话的锚点，点击后跳到结果卡位置。
-                if !tasks.isEmpty, !managingHistory {
-                    assistantAction("assistant.history.tasks.\(info.id)", action: {
-                        // 从当前状态派生，而不是闭包捕获的开合值：探针只注册
-                        // 一次 action，捕获值会让「再点一次」仍是展开。
-                        if expandedSessionTasks.contains(info.id) {
-                            expandedSessionTasks.remove(info.id)
-                        } else {
-                            expandedSessionTasks.insert(info.id)
-                        }
-                    }) {
-                        HStack(spacing: 2) {
-                            Text("\(tasks.count)")
-                                .font(Airi.caption2Font.weight(.medium))
-                                .monospacedDigit()
-                            Image(systemName: tasksExpanded ? "chevron.down" : "chevron.right")
-                                .font(.system(size: 8, weight: .semibold))
-                        }
-                        .foregroundStyle(PrototypeShell.muted)
-                        .frame(minWidth: 22, minHeight: 22)
-                        .contentShape(Rectangle())
-                    }
-                    .help(PrototypeShell.text("Show this chat's tasks", "展开此会话的任务"))
-                    .accessibilityLabel(Text(PrototypeShell.text("Tasks in this chat", "此会话的任务")))
-                }
-            }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 7)
-            .background(active ? Color.accentColor.opacity(0.12) : .clear,
-                        in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-
-            if tasksExpanded {
-                ForEach(tasks) { record in
-                    sessionTaskRow(record, sessionID: info.id)
-                }
-            }
-        }
-        .contextMenu {
-            if !managingHistory {
-                Button(PrototypeShell.text("Delete chat history", "删除聊天记录"), role: .destructive) {
-                    sessionToDelete = info
-                }
-            }
-        }
-    }
-
-    /// 侧栏会话下的单个任务行：状态点 + 标题 + 简短结局；点击跳到该会话里
-    /// 的结果卡位置（无结果卡的任务退回该会话底部）。
-    private func sessionTaskRow(_ record: TaskRecord, sessionID: String) -> some View {
-        Button {
-            jumpToAnchor(ChatDeepLink.taskAnchor(record.id), sessionID: sessionID)
-        } label: {
-            HStack(spacing: 6) {
-                Image(systemName: taskStatusSymbol(record))
-                    .font(.system(size: 10))
-                    .foregroundStyle(taskStatusColor(record))
-                    .frame(width: 12)
-                Text(record.title.isEmpty ? PrototypeShell.text("(image)", "（图片）") : record.title)
-                    .font(Airi.caption2Font)
-                    .foregroundStyle(PrototypeShell.muted)
-                    .lineLimit(1)
-                Spacer(minLength: 0)
-                Text(jumpAvailability(record))
-                    .font(.caption2)
-                    .foregroundStyle(PrototypeShell.muted.opacity(0.7))
-            }
-            .padding(.leading, 30)
-            .padding(.trailing, 9)
-            .padding(.vertical, 4)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help(PrototypeShell.text("Jump to this task's result", "跳到此任务的结果位置"))
-        .accessibilityLabel(Text(record.title))
-    }
-
-    private func jumpAvailability(_ record: TaskRecord) -> String {
-        // 结果卡只对成功/失败/取消且已投递的任务存在；其余跳会话底部。
-        switch record.outcome {
-        case "completed", "failed", "cancelled":
-            return PrototypeShell.text("view", "查看")
-        default:
-            return PrototypeShell.text("open", "打开")
-        }
-    }
-
-    private func taskStatusSymbol(_ record: TaskRecord) -> String {
-        if record.isLive { return "arrow.triangle.2.circlepath" }
-        switch record.outcome {
-        case "completed": return "checkmark.circle.fill"
-        case "failed": return "xmark.octagon.fill"
-        case "cancelled", "interrupted", "dropped": return "exclamationmark.triangle.fill"
-        default: return "circle"
-        }
-    }
-
-    private func taskStatusColor(_ record: TaskRecord) -> Color {
-        if record.isLive { return Airi.primary }
-        switch record.outcome {
-        case "completed": return Airi.success
-        case "failed": return Airi.danger
-        case "cancelled", "interrupted", "dropped": return Airi.warning
-        default: return PrototypeShell.muted
-        }
-    }
-
-    private var historySelectionFooter: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Divider()
-            HStack {
-                assistantAction("assistant.history.all", action: {
-                    if selectedSessionIDs.isEmpty { selectedSessionIDs = Set(store.sessions.map(\.id)) }
-                    else { selectedSessionIDs = [] }
-                }) {
-                    Text(selectedSessionIDs.isEmpty
-                         ? PrototypeShell.text("Select all", "全选")
-                         : PrototypeShell.text("Deselect all", "取消全选"))
-                }
-                .disabled(store.sessions.isEmpty)
-                .accessibilityLabel(selectedSessionIDs.isEmpty
-                    ? PrototypeShell.text("Select all displayed chats", "全选当前显示的聊天记录")
-                    : PrototypeShell.text("Deselect all chats", "取消全选聊天记录"))
-                Spacer(minLength: 0)
-                assistantAction("assistant.history.cancel", action: finishManagingHistory) {
-                    Text(PrototypeShell.text("Done", "完成"))
-                }
-                .accessibilityLabel(PrototypeShell.text("Finish managing history", "完成管理聊天记录"))
-            }
-            .foregroundStyle(Color.accentColor)
-            assistantAction("assistant.history.delete", action: {
-                let ids = store.sessions.map(\.id).filter { selectedSessionIDs.contains($0) }
+            },
+            onDone: finishManagingHistory,
+            onDeleteSelected: { ids in
                 guard !ids.isEmpty else { return }
                 batchDeletion = HistoryDeletion(sessionIDs: ids)
-            }) {
-                HStack(spacing: 6) {
-                    PrototypeIcon(name: .trash, size: 13)
-                    Text(PrototypeShell.text("Delete \(selectedSessionIDs.count) chats", "删除 \(selectedSessionIDs.count) 条"))
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 8)
-                .background(Airi.danger.opacity(selectedSessionIDs.isEmpty ? 0.04 : 0.1),
-                            in: RoundedRectangle(cornerRadius: 7, style: .continuous))
             }
-            .foregroundStyle(selectedSessionIDs.isEmpty ? PrototypeShell.muted : Airi.danger)
-            .disabled(selectedSessionIDs.isEmpty)
-            .accessibilityLabel(PrototypeShell.text("Delete \(selectedSessionIDs.count) selected chats", "删除选中的 \(selectedSessionIDs.count) 条聊天记录"))
-        }
-        .font(Airi.captionFont)
-        .padding(.horizontal, 14)
-        .padding(.bottom, 14)
+        )
+        .equatable()
     }
 
     private func finishManagingHistory() {
@@ -1193,6 +976,10 @@ struct AssistantView: View {
 
     private func onAppearOnce() {
         if preview == nil { wsStore.reopenWork() }
+        // P0-2 收拢：探针强制面只在 DEBUG 构建生效。声明本身保留（调用点
+        // 全部按本文件 assistantActivityForcedExpanded 的惯例在用点包
+        // #if DEBUG），PageRenderProbe 的赋值点也已在 #if DEBUG 内。
+        #if DEBUG
         if Self.debugForceCapabilities { page = .capabilities }
         if Self.debugForceWorkspace { surfaceMode = "workspace" }
         if Self.debugSeedWorkspaceTasks {
@@ -1204,6 +991,7 @@ struct AssistantView: View {
         }
         if Self.debugOpenDirectoryManager { directoryManagerPresented = true }
         if let tabOverride = Self.debugInspectorTabOverride { inspectorTab = tabOverride }
+        #endif
         if let navigationProbe {
             navigationProbe.openCapabilities = { page = .capabilities }
             navigationProbe.setDraft = { draft = $0; captureNavigation() }
@@ -1230,13 +1018,7 @@ struct AssistantView: View {
             captureNavigation()
         }
         guard preview == nil else { return }
-        TextFocus.whenReady({
-            NSApp.isActive
-                && NSApp.keyWindow?.identifier?.rawValue == WindowRouter.chatWindowID
-                && NSApp.keyWindow?.isKeyWindow == true
-        }) {
-            inputFocused = true
-        }
+        focusChatComposer()
         if preview == nil {
             restoreChatConfiguration(for: brain.sessionID, applyToAgent: true)
             providerProfiles = AIProviderRegistry.load()
@@ -1253,6 +1035,19 @@ struct AssistantView: View {
             WindowRouter.shared.openChatHandler = { openWindow(id: "chat") }
             consumePendingSkill()
             consumeDeepLinkIfNeeded()
+            // 调试入口（仅显式传参时生效）：窗口出现后自动发一条消息，
+            // 用于复现「发送后卡死」并配合 `sample <pid>` 抓主线程栈。
+            // P0-2：必须包在 #if DEBUG 里——Release 构建中启动参数就能
+            // 让应用以用户身份自动发消息，属于后门级风险。
+            #if DEBUG
+            if let index = CommandLine.arguments.firstIndex(of: "--probe-chat-send"),
+               index + 1 < CommandLine.arguments.count {
+                let text = CommandLine.arguments[index + 1]
+                DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
+                    store.scheduler.submitPerson(text, images: [], instructions: nil)
+                }
+            }
+            #endif
         }
     }
 
@@ -1508,20 +1303,11 @@ struct AssistantView: View {
         .frame(width: 380)
     }
 
-    // MARK: - Approval / user input bindings (§ dismissal contracts)
-
-    private var approvalBinding: Binding<ApprovalRequest?> {
-        Binding(
-            get: { ApprovalCenter.shared.pending },
-            set: { newValue in
-                if newValue == nil, let current = ApprovalCenter.shared.pending {
-                    current.respond(false)
-                } else {
-                    ApprovalCenter.shared.dismissPendingAsDenied()
-                }
-            }
-        )
-    }
+    // MARK: - User input binding (§ dismissal contract)
+    // P0-1：这里原来还有一个 approvalBinding，它的 set 在 newValue != nil
+    //（新审批弹出）时也会调 dismissPendingAsDenied()，等价于“审批刚出现
+    // 就被否决”。它是死代码（无任何引用），已直接删除，不要按名复活。
+    // 审批的唯一回答通道是 ApprovalSheet 里的 request.respond(_:)。
 
     private var userInputBinding: Binding<UserInputRequest?> {
         Binding(

@@ -19,9 +19,11 @@ import Observation
 
 @Observable
 final class StreamingTextPacer {
-    /// 当前应渲染的文本（唯一被观察的字段）。
-    private(set) var visible = ""
+    /// 当前应渲染的分块（唯一被观察的字段）。已完成块内容不变时，
+    /// Equatable 气泡直接短路；含换行的增量才需要整段重切。
+    private(set) var blocks: [String] = []
 
+    @ObservationIgnored private var visibleText = ""
     @ObservationIgnored private var target = ""
     @ObservationIgnored private var chars: [Character] = []
     @ObservationIgnored private var visibleCount = 0
@@ -31,8 +33,16 @@ final class StreamingTextPacer {
     static let immediateThreshold = 512
     /// 单拍最多揭示的字符数。
     static let maxSlice = 256
-    /// 合帧节拍（纳秒）。
+    /// 合帧节拍（纳秒）。短回答维持 30ms；长回答 Markdown 解析成本随
+    /// 文本长度线性上升，退避到 15/8 fps 才能保持主线程有余量。
     static let frameInterval: UInt64 = 30_000_000
+    static func frameInterval(forLength length: Int) -> UInt64 {
+        switch length {
+        case ..<2_000: return 30_000_000
+        case ..<8_000: return 66_000_000
+        default: return 120_000_000
+        }
+    }
 
     deinit { pump?.cancel() }
 
@@ -44,20 +54,23 @@ final class StreamingTextPacer {
             chars.append(contentsOf: newTarget.dropFirst(target.count))
         } else {
             chars = Array(newTarget)
-            if newTarget.hasPrefix(visible) {
+            if newTarget.hasPrefix(visibleText) {
                 if visibleCount > chars.count {
                     visibleCount = chars.count
-                    visible = String(chars.prefix(visibleCount))
+                    visibleText = String(chars.prefix(visibleCount))
+                    blocks = StreamingBlockSplitter.blocks(of: visibleText)
                 }
             } else {
-                visible = ""
+                visibleText = ""
+                blocks = []
                 visibleCount = 0
             }
         }
         target = newTarget
 
         if newTarget.isEmpty {
-            visible = ""
+            visibleText = ""
+            blocks = []
             visibleCount = 0
             chars = []
             stopPump()
@@ -65,9 +78,10 @@ final class StreamingTextPacer {
         }
 
         // 首帧直接显示，避免开头 30ms 空白闪烁。
-        if visible.isEmpty {
+        if visibleText.isEmpty {
             visibleCount = chars.count
-            visible = newTarget
+            visibleText = newTarget
+            blocks = StreamingBlockSplitter.blocks(of: newTarget)
             return
         }
 
@@ -78,7 +92,8 @@ final class StreamingTextPacer {
         guard pump == nil else { return }
         pump = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: StreamingTextPacer.frameInterval)
+                let interval = StreamingTextPacer.frameInterval(forLength: self?.chars.count ?? 0)
+                try? await Task.sleep(nanoseconds: interval)
                 guard let self, !Task.isCancelled else { return }
                 if self.tick() {
                     self.pump = nil
@@ -122,7 +137,18 @@ final class StreamingTextPacer {
 
     private func extendVisible(to newCount: Int) {
         guard newCount > visibleCount else { return }
-        visible.append(contentsOf: chars[visibleCount..<newCount])
+        let added = String(chars[visibleCount..<newCount])
+        visibleText.append(contentsOf: added)
+        // PERF: 绝大多数 token 增量不含换行——直接追加到尾块，避免每拍
+        // 把整段回答重新 split/create String（长回答时这是主要开销）。
+        // 只有跨段落时才走全量切块；围栏状态也只可能随换行改变。
+        if added.contains("\n") {
+            blocks = StreamingBlockSplitter.blocks(of: visibleText)
+        } else if !blocks.isEmpty {
+            blocks[blocks.count - 1].append(contentsOf: added)
+        } else {
+            blocks = [added]
+        }
         visibleCount = newCount
     }
 
@@ -138,16 +164,63 @@ final class StreamingTextPacer {
 }
 
 /// 流式正文：把目标文本交给 pacer 节奏揭示，再用 Markdown 渲染。
+///
+/// PERF：MarkdownUI 没有增量渲染——把整段文本交给 `Markdown(...)` 会在
+/// 每个节拍从头解析+排版，长回答越写越卡。这里按空行切块：已经写完的
+/// 块是 Equatable 子视图，内容不变时 SwiftUI 直接短路，只有最后一块
+/// （正在生长的那段）需要重解析。代码块（``` 围栏）内部的空行不会切块。
 struct PacedStreamingText: View {
     let text: String
     @State private var pacer = StreamingTextPacer()
 
     var body: some View {
-        Markdown(pacer.visible.isEmpty ? text : pacer.visible)
+        let blocks = pacer.blocks.isEmpty ? StreamingBlockSplitter.blocks(of: text) : pacer.blocks
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(blocks.enumerated()), id: \.offset) { index, block in
+                StreamingMarkdownBlock(content: block)
+                    .equatable()
+                    .padding(.bottom, index < blocks.count - 1 ? 8 : 0)
+            }
+        }
+        .onAppear { pacer.update(text) }
+        .onChange(of: text) { _, newValue in pacer.update(newValue) }
+    }
+}
+
+/// 按空行切分；围栏代码块内部的空行保留在块内，避免破坏代码渲染。
+enum StreamingBlockSplitter {
+    static func blocks(of text: String) -> [String] {
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        var result: [String] = []
+        var current = ""
+        var inFence = false
+        for (index, line) in lines.enumerated() {
+            if line.trimmingCharacters(in: .whitespaces).hasPrefix("```") { inFence.toggle() }
+            current += line
+            if index < lines.count - 1 {
+                current += "\n"
+                if !inFence && line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    result.append(current)
+                    current = ""
+                }
+            }
+        }
+        if !current.isEmpty { result.append(current) }
+        return result
+    }
+}
+
+/// 已完成的段落：内容相等即跳过重建，只有尾块会随 token 变化。
+private struct StreamingMarkdownBlock: View, Equatable {
+    let content: String
+
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.content == rhs.content }
+
+    var body: some View {
+        Markdown(content)
             .markdownTheme(.airiChat)
             .markdownTextStyle { FontSize(13) }
-            .onAppear { pacer.update(text) }
-            .onChange(of: text) { _, newValue in pacer.update(newValue) }
+            .frame(maxWidth: 640, alignment: .leading)
     }
 }
 

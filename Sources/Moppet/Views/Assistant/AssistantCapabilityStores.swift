@@ -7,9 +7,11 @@ import SwiftUI
 /// - Skill 启用只让它出现在选择器里，选中后把指令注入**当回合的
 ///   developer 消息**（真实生效）；不授予任何文件/命令权限。
 /// - MCP 服务器配置落在真实的 `~/.moppet/brain/mcp.json`（stdio）与
-///   `~/.moppet/brain/mcp-http.json`（HTTP 展示项）；连接/测试是真实的
-///   JSON-RPC 握手 + tools/list（stdio）。普通聊天不通过选择器调用
-///   MCP 工具（Brain 的既有 MCP 工具接入不受本页影响）。
+///   `~/.moppet/brain/mcp-http.json`（HTTP）；连接/测试是真实的
+///   JSON-RPC 握手 + tools/list（stdio 走子进程、HTTP 走 Streamable HTTP）。
+///   已连接工具由 Brain 的 tool loop 在普通聊天与 Work 任务中真实调用
+///   （遵循当回合的审批策略）。普通聊天没有逐工具选择器：Brain 每回合
+///   自动把全部已连接工具放进工具表。
 
 // MARK: - Skills
 
@@ -177,14 +179,14 @@ struct CapabilitySnapshot: Equatable {
     var provenance: String {
         var parts: [String] = []
         if let skill { parts.append("Skill：\(skill.name)（指令已注入）") }
-        for tool in tools { parts.append("MCP：\(tool.serverName)/\(tool.id)（模拟）") }
+        for tool in tools { parts.append("MCP：\(tool.serverName)/\(tool.id)（已连接 · 按审批执行）") }
         return parts.joined(separator: " · ")
     }
 }
 
 // MARK: - MCP servers (real config)
 
-/// 管理页里的服务器行：stdio 来自真实 `mcp.json`；HTTP 展示项来自
+/// 管理页里的服务器行：stdio 来自真实 `mcp.json`；HTTP 来自
 /// `mcp-http.json`（Brain 的解码器要求每条都有 command，HTTP 条目不能
 /// 混入——否则一条坏记录会让整张配置解码失败、全部服务器失联）。
 struct MCPServerEntry: Identifiable, Equatable {
@@ -228,8 +230,69 @@ struct MCPServerEntry: Identifiable, Equatable {
     }
 }
 
-/// MCP 服务器管理中心：真实读写配置、真实连接（stdio spawn + initialize
-/// + tools/list）、真实断开。连接中的进程由本中心持有。
+/// 服务器级「自动批准工具调用」开关。连接服务器只是允许握手，不等于
+/// 信任它的每一次工具调用；这个开关必须由用户在能力页明确打开。
+final class MCPToolTrust: @unchecked Sendable {
+    static let shared = MCPToolTrust()
+
+    nonisolated(unsafe) static var storeFileOverride: URL?
+
+    nonisolated static var storeFile: URL {
+        storeFileOverride
+            ?? FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent(".moppet/brain/mcp-trust.json")
+    }
+
+    private let lock = NSLock()
+    private var ids: Set<String>
+
+    private init() {
+        ids = Self.load()
+    }
+
+    /// Smoke / config-file redirection must take effect after first access.
+    func reload() {
+        let loaded = Self.load()
+        lock.withLock { ids = loaded }
+    }
+
+    func isTrusted(_ id: String) -> Bool {
+        lock.withLock { ids.contains(id) }
+    }
+
+    func setTrusted(_ id: String, _ trusted: Bool) {
+        lock.withLock {
+            if trusted { ids.insert(id) } else { ids.remove(id) }
+            saveLocked()
+        }
+    }
+
+    func remove(_ id: String) {
+        lock.withLock {
+            guard ids.remove(id) != nil else { return }
+            saveLocked()
+        }
+    }
+
+    private static func load() -> Set<String> {
+        guard let data = try? Data(contentsOf: storeFile),
+              let list = try? JSONDecoder().decode([String].self, from: data) else { return [] }
+        return Set(list)
+    }
+
+    /// 调用方持锁。
+    private func saveLocked() {
+        let file = Self.storeFile
+        let dir = file.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        guard let data = try? JSONEncoder().encode(ids.sorted()) else { return }
+        try? data.write(to: file, options: .atomic)
+    }
+}
+
+/// MCP 服务器管理中心：真实读写配置、真实连接（stdio spawn / HTTP
+/// Streamable HTTP + initialize + tools/list）、真实断开。连接中的进程
+/// 与 HTTP 会话由本中心持有。
 @MainActor
 final class MCPCapabilityCenter: ObservableObject {
     static let shared = MCPCapabilityCenter()
@@ -238,7 +301,11 @@ final class MCPCapabilityCenter: ObservableObject {
 
     /// 本页保持的 stdio 连接（serverKey → client）。持有引用才能让子进程
     /// 活着；断开即置 nil（BrainMCPClient.deinit terminate 子进程）。
-    private var connections: [String: BrainMCPClient] = [:]
+    private var stdioConnections: [String: BrainMCPClient] = [:]
+
+    /// HTTP 会话（serverKey → session）。close() 会按协议发 DELETE 结束
+    /// Mcp-Session-Id，不留服务端的半开流。
+    private var httpConnections: [String: MCPHTTPClient.Session] = [:]
 
     /// Smoke 可重定向（默认为真实用户文件）。
     nonisolated(unsafe) static var httpConfigFileOverride: URL?
@@ -331,16 +398,15 @@ final class MCPCapabilityCenter: ObservableObject {
         // 编辑时改名 → 删旧键写新键。
         if let id, id != key {
             if let old = servers.first(where: { $0.id == id }) {
-                if old.transport == .stdio, let client = connections.removeValue(forKey: old.id) {
-                    client.terminate()
-                }
+                closeConnection(old.id)
                 servers.removeAll { $0.id == id }
             }
+            let wasTrusted = MCPToolTrust.shared.isTrusted(id)
+            MCPToolTrust.shared.remove(id)
+            if wasTrusted { MCPToolTrust.shared.setTrusted(key, true) }
         }
         if let index = servers.firstIndex(where: { $0.id == key }) {
-            if servers[index].transport == .stdio, let client = connections.removeValue(forKey: key) {
-                client.terminate()
-            }
+            closeConnection(key)
             servers[index].name = trimmedName
             servers[index].transport = transport
             servers[index].command = command
@@ -362,13 +428,23 @@ final class MCPCapabilityCenter: ObservableObject {
 
     /// 移除服务器（真实删除配置项；断开其连接）。
     func remove(id: String) {
-        if let entry = servers.first(where: { $0.id == id }),
-           entry.transport == .stdio, let client = connections.removeValue(forKey: id) {
-            client.terminate()
-        }
+        closeConnection(id)
+        MCPToolTrust.shared.remove(id)
         servers.removeAll { $0.id == id }
         writeStdioConfig()
         writeHTTPConfig()
+    }
+
+    /// 服务器级自动批准（减少重复弹窗），用户可在能力页随时关闭。
+    func isTrusted(_ id: String) -> Bool { MCPToolTrust.shared.isTrusted(id) }
+
+    func setTrusted(_ id: String, _ trusted: Bool) {
+        MCPToolTrust.shared.setTrusted(id, trusted)
+        applyResult(id) {
+            $0.result = trusted
+                ? "已开启自动批准：该服务器的工具调用不再逐一询问。"
+                : "已关闭自动批准：该服务器的工具调用将按审批模式询问。"
+        }
     }
 
     var connectedCount: Int { servers.filter { $0.state == .connected }.count }
@@ -379,81 +455,123 @@ final class MCPCapabilityCenter: ObservableObject {
             .flatMap { server in server.tools.map { (server, $0) } }
     }
 
-    /// 真实连接（stdio）：spawn + initialize + tools/list。HTTP 仅保存展示。
+    /// 真实连接：stdio 走 spawn + initialize + tools/list；HTTP 走
+    /// Streamable HTTP 的 initialize + tools/list。两者都是真握手。
     func connect(_ id: String) {
         guard let index = servers.firstIndex(where: { $0.id == id }) else { return }
         guard servers[index].state != .connecting, !servers[index].testing else { return }
-        if servers[index].transport == .http {
-            servers[index].result = "HTTP 传输暂未支持自动连接；配置已保存，可用 stdio 命令获得真实连接。"
-            return
-        }
-        servers[index].state = .connecting
-        servers[index].result = "正在连接…"
+        let transport = servers[index].transport
+        let endpoint = servers[index].endpoint
         let config = BrainMCPClient.ServerConfig(command: servers[index].command, args: servers[index].args)
         let key = servers[index].id
+        servers[index].state = .connecting
+        servers[index].result = "正在连接…"
         Task { [weak self] in
             guard let self else { return }
             do {
-                let client = try BrainMCPClient(serverName: key, config: config)
-                try await client.initialize()
-                let tools = try await client.listTools()
-                self.connections[key] = client
+                let tools: [MCPServerEntry.ToolEntry]
+                switch transport {
+                case .stdio:
+                    let client = try BrainMCPClient(serverName: key, config: config)
+                    try await client.initialize()
+                    tools = try await client.listTools().map { Self.toolEntry(from: $0) }
+                    self.stdioConnections[key] = client
+                case .http:
+                    let session = try await MCPHTTPClient.connect(url: endpoint)
+                    do {
+                        tools = try await session.listTools().map { Self.toolEntry(from: $0) }
+                    } catch {
+                        // 半开连接留在服务端会占住 event stream，失败即结束会话。
+                        await session.close()
+                        throw error
+                    }
+                    self.httpConnections[key] = session
+                }
                 self.applyResult(key) {
                     $0.state = .connected
-                    $0.tools = tools.map {
-                        .init(id: $0.name, name: $0.name,
-                              skillDescription: $0.description,
-                              schema: Self.schemaSummary($0.schema))
-                    }
-                    $0.result = "已连接，发现 \(tools.count) 个工具。进程由管理页保持，断开即结束。"
+                    $0.tools = tools
+                    $0.result = "已连接，发现 \(tools.count) 个工具。\(transport == .stdio ? "进程" : "会话")由管理页保持，断开即结束。"
                 }
             } catch {
                 self.applyResult(key) {
                     $0.state = .failed
-                    $0.result = "连接失败：\(error.localizedDescription)"
+                    $0.result = "连接失败：\(Self.describe(error))"
                 }
             }
         }
     }
 
-    /// 断开（terminate 子进程；历史任务使用提交时的能力快照）。
+    /// 断开（stdio terminate 子进程 / HTTP 结束会话；历史任务使用提交时的能力快照）。
     func disconnect(_ id: String) {
-        if let client = connections.removeValue(forKey: id) { client.terminate() }
+        closeConnection(id)
         guard let index = servers.firstIndex(where: { $0.id == id }) else { return }
         servers[index].state = .disconnected
         servers[index].tools = []
         servers[index].result = "已断开。"
     }
 
-    /// 真实测试：完整握手后即断开，连接状态保持不变。
+    /// 真实测试：完整握手后即断开，连接状态保持不变。stdio 与 HTTP 同口径。
     func test(_ id: String) {
         guard let index = servers.firstIndex(where: { $0.id == id }) else { return }
         guard !servers[index].testing, servers[index].state != .connecting else { return }
-        if servers[index].transport == .http {
-            servers[index].result = "HTTP 展示项：配置已校验格式，不发送请求。"
-            return
-        }
-        servers[index].testing = true
-        servers[index].result = "正在测试固定配置…"
+        let transport = servers[index].transport
+        let endpoint = servers[index].endpoint
         let config = BrainMCPClient.ServerConfig(command: servers[index].command, args: servers[index].args)
         let key = servers[index].id
+        servers[index].testing = true
+        servers[index].result = "正在测试固定配置…"
         Task { [weak self] in
             guard let self else { return }
             defer { self.applyResult(key) { $0.testing = false } }
             do {
-                let client = try BrainMCPClient(serverName: key, config: config)
-                defer { client.terminate() }
-                try await client.initialize()
-                let tools = try await client.listTools()
+                let count: Int
+                switch transport {
+                case .stdio:
+                    let client = try BrainMCPClient(serverName: key, config: config)
+                    defer { client.terminate() }
+                    try await client.initialize()
+                    count = try await client.listTools().count
+                case .http:
+                    count = try await MCPHTTPClient.probeToolCount(url: endpoint)
+                }
                 self.applyResult(key) {
-                    $0.result = "配置测试通过：发现 \(tools.count) 个工具；连接状态保持不变。"
+                    $0.result = "配置测试通过：发现 \(count) 个工具；连接状态保持不变。"
                 }
             } catch {
                 self.applyResult(key) {
-                    $0.result = "测试失败：\(error.localizedDescription)。可编辑配置后重试。"
+                    $0.result = "测试失败：\(Self.describe(error))。可编辑配置后重试。"
                 }
             }
         }
+    }
+
+    // MARK: - Transports
+
+    /// 释放某服务器的连接（stdio 进程 / HTTP 会话）。
+    private func closeConnection(_ id: String) {
+        if let client = stdioConnections.removeValue(forKey: id) { client.terminate() }
+        if let session = httpConnections.removeValue(forKey: id) {
+            Task { await session.close() }
+        }
+    }
+
+    /// 错误文案：MCPClientError 的 message 比 localizedDescription 具体。
+    private static func describe(_ error: any Error) -> String {
+        MCPHTTPClient.describe(error)
+    }
+
+    private static func toolEntry(from tool: BrainMCPClient.ToolInfo) -> MCPServerEntry.ToolEntry {
+        .init(id: tool.name, name: tool.name,
+              skillDescription: tool.description,
+              schema: schemaSummary(tool.schema))
+    }
+
+    private static func toolEntry(from tool: MCPHTTPClient.ToolInfo) -> MCPServerEntry.ToolEntry {
+        .init(id: tool.name, name: tool.title ?? tool.name,
+              skillDescription: tool.description,
+              schema: tool.properties.isEmpty
+                  ? "{}"
+                  : "{ " + tool.properties.joined(separator: ", ") + " }")
     }
 
     private func applyResult(_ id: String, _ mutate: (inout MCPServerEntry) -> Void) {
@@ -472,9 +590,15 @@ final class MCPCapabilityCenter: ObservableObject {
         servers[index].result = "已连接（演示状态），发现 1 个工具。"
     }
 
-    /// BrainMCPClient.TooIInfo.schema 是 [String: Any]；管理页只显示形状摘要。
+    /// BrainMCPClient.ToolInfo.schema 是 [String: Any]；管理页只显示形状摘要。
     private static func schemaSummary(_ schema: [String: Any]) -> String {
         guard let props = schema["properties"] as? [String: Any], !props.isEmpty else { return "{}" }
         return "{ " + props.keys.sorted().map { "\($0)" }.joined(separator: ", ") + " }"
+    }
+
+    /// 探针（不触网）：确认 HTTP Streamable 传输已接入，且 HTTP 工具的
+    /// schema 摘要与 stdio 同口径。Smoke 用它守住「HTTP 只能保存」的回归。
+    static func debugHTTPTransportProbe() -> (transport: Bool, schema: String) {
+        MCPHTTPClient.debugTransportProbe()
     }
 }

@@ -841,6 +841,12 @@ private final class LoopbackCallbackListener: @unchecked Sendable {
                                 if let delta = event["delta"] as? String {
                                     continuation.yield(.textDelta(delta))
                                 }
+                            case "response.reasoning_summary_text.delta",
+                                 "response.reasoning_text.delta":
+                                // 思维链摘要：交给 UI 当「分析」，不进 history。
+                                if let delta = event["delta"] as? String {
+                                    continuation.yield(.reasoningDelta(delta))
+                                }
                             case "response.function_call_arguments.delta":
                                 arguments += (event["delta"] as? String) ?? ""
                             case "response.output_item.done":

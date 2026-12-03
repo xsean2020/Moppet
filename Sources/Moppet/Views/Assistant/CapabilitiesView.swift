@@ -17,7 +17,7 @@ private struct CapabilityNavigationButton<Label: View>: View {
 
 /// Skills 与 MCP 管理页（原型 capabilities 段的 Swift 版）：
 /// 双标签（Skills / MCP 服务器）+ 左列表右详情。Skills 真实持久化，
-/// 启停即时生效；MCP 读写真实配置文件，stdio 连接/测试为真实握手。
+/// 启停即时生效；MCP 读写真实配置文件，stdio 与 HTTP 连接/测试均为真实握手。
 /// `embedded` = 在助手窗口内展示（带「返回助手」）；主壳路由为普通页面。
 struct CapabilitiesView: View {
     var embedded = false
@@ -87,10 +87,10 @@ struct CapabilitiesView: View {
                 }
                 topline
                 Text(tab == "skills"
-                     ? PrototypeShell.text("Skills are reusable instructions; they never widen permissions. Normal chat can use writing and planning skills; project skills only work in an authorized Workspace.",
-                                           "Skills 是可复用指令，不会扩大权限。普通聊天可使用写作与规划技能；项目技能仅限已授权 Workspace。")
-                     : PrototypeShell.text("MCP is a tool connection. stdio connect/test performs a real handshake; task tool calls are simulated; normal chat never calls tools through the picker.",
-                                           "MCP 是工具连接。stdio 连接与测试为真实握手；任务中的调用为模拟；普通聊天不通过选择器调用 MCP 工具。"))
+                     ? PrototypeShell.text("Skills are reusable instructions; they never widen permissions. Every enabled chat skill is advertised to the assistant and loadable by name; project skills only work in an authorized Workspace.",
+                                           "Skills 是可复用指令，不会扩大权限。已启用的聊天技能会出现在助手的技能清单里、可按名字加载；项目技能仅限已授权 Workspace。")
+                     : PrototypeShell.text("MCP is a tool connection. stdio and HTTP connect/test perform real handshakes; connected tools are callable in normal chat and in Work tasks under the approval policy.",
+                                           "MCP 是工具连接。stdio 与 HTTP 连接/测试均为真实握手；已连接工具在普通聊天与 Work 任务中都可按审批策略真实调用。"))
                     .font(Airi.captionFont)
                     .foregroundStyle(PrototypeShell.muted)
                     .padding(.horizontal, 13)
@@ -383,7 +383,7 @@ struct CapabilitiesView: View {
                             Text(PrototypeShell.text("No MCP servers yet", "还没有 MCP 服务器"))
                                 .font(.system(size: 17, weight: .semibold))
                                 .foregroundStyle(PrototypeShell.ink)
-                            Text(PrototypeShell.text("Add a server to try the real stdio handshake.", "添加一个服务器以使用真实的 stdio 握手。"))
+                            Text(PrototypeShell.text("Add a server to try a real stdio or HTTP handshake.", "添加一个服务器以使用真实的 stdio 或 HTTP 握手。"))
                                 .font(Airi.captionFont)
                                 .foregroundStyle(PrototypeShell.muted)
                         }
@@ -540,6 +540,24 @@ struct CapabilitiesView: View {
             }
             .padding(.top, 12)
 
+            Toggle(isOn: Binding(
+                get: { mcp.isTrusted(server.id) },
+                set: { mcp.setTrusted(server.id, $0) }
+            )) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(PrototypeShell.text("Auto-approve this server's tools",
+                                             "自动批准此服务器的工具"))
+                        .font(Airi.captionFont.weight(.medium))
+                    Text(PrototypeShell.text("Skip the per-call dialog for this server. Turn off to ask again.",
+                                             "此服务器的工具调用不再逐一询问；关闭即恢复询问。"))
+                        .font(Airi.caption2Font)
+                        .foregroundStyle(PrototypeShell.muted)
+                }
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .padding(.top, 10)
+
             HStack(spacing: 8) {
                 prototypeButton(server.state == .connected || server.state == .connecting
                                 ? PrototypeShell.text("Disconnect", "断开")
@@ -579,8 +597,8 @@ struct CapabilitiesView: View {
             if server.tools.isEmpty {
                 Text(server.state == .connected
                      ? PrototypeShell.text("This server listed no tools.", "该服务器没有列出工具。")
-                     : PrototypeShell.text("Connect to discover tools (stdio performs a real handshake).",
-                                           "连接后发现工具（stdio 为真实握手）。"))
+                     : PrototypeShell.text("Connect to discover tools (stdio spawns a process, HTTP opens a real session).",
+                                           "连接后发现工具（stdio 启动子进程，HTTP 建立真实会话）。"))
                     .font(Airi.captionFont)
                     .foregroundStyle(PrototypeShell.muted)
             } else {
@@ -617,8 +635,8 @@ struct CapabilitiesView: View {
                 }
             }
 
-            Text(PrototypeShell.text("MCP provides external tools, managed separately from Skill instructions. stdio connections and tool discovery are real handshakes; calls inside tasks are simulated.",
-                                     "MCP 提供外部工具，与 Skill 指令分开管理。stdio 连接与工具发现为真实握手；任务中的调用为模拟。"))
+            Text(PrototypeShell.text("MCP provides external tools, managed separately from Skill instructions. Connections and tool discovery are real handshakes; Work tasks call connected tools for real, subject to approval.",
+                                     "MCP 提供外部工具，与 Skill 指令分开管理。连接与工具发现均为真实握手；Work 任务会真实调用已连接工具，并遵循审批策略。"))
                 .font(Airi.caption2Font)
                 .foregroundStyle(PrototypeShell.muted)
                 .padding(.top, 16)
@@ -660,8 +678,8 @@ struct CapabilitiesView: View {
                                        : PrototypeShell.text("Edit server", "编辑服务器"))
                     .font(.system(size: 17, weight: .semibold))
                     .foregroundStyle(PrototypeShell.ink)
-                Text(PrototypeShell.text("Stdio entries are saved to ~/.moppet/brain/mcp.json and connect for real; HTTP entries are display-only.",
-                                         "Stdio 配置写入 ~/.moppet/brain/mcp.json 并支持真实连接；HTTP 仅作展示保存。"))
+                Text(PrototypeShell.text("Stdio entries are saved to ~/.moppet/brain/mcp.json, HTTP entries to ~/.moppet/brain/mcp-http.json; both connect for real.",
+                                         "Stdio 配置写入 ~/.moppet/brain/mcp.json，HTTP 写入 ~/.moppet/brain/mcp-http.json；两者都支持真实连接。"))
                     .font(Airi.captionFont)
                     .foregroundStyle(PrototypeShell.muted)
 
@@ -691,8 +709,8 @@ struct CapabilitiesView: View {
                         get: { draft.endpoint }, set: { draft.endpoint = $0 }))
                 }
 
-                Text(PrototypeShell.text("Workspace-only · project authorization still required. Normal chat cannot call it. Do not enter real credentials — this page stores the address/command text only.",
-                                         "Workspace 专用 · 仍须项目目录授权。普通聊天不可调用。请勿输入真实凭据——本页只保存地址 / 命令文本。"))
+                Text(PrototypeShell.text("Workspace-only · project authorization still required. Normal chat has no per-tool picker — connected tools are offered to the assistant automatically. Do not enter real credentials — this page stores the address/command text only.",
+                                         "Workspace 专用 · 仍须项目目录授权。普通聊天没有逐工具选择器——已连接工具会自动提供给助手。请勿输入真实凭据——本页只保存地址 / 命令文本。"))
                     .font(Airi.caption2Font)
                     .foregroundStyle(PrototypeShell.muted)
 

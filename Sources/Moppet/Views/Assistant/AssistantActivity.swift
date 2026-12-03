@@ -232,6 +232,28 @@ struct AssistantActivityGroup: Identifiable, Equatable {
     }
 }
 
+extension AssistantActivityGroup {
+    /// Work 车道的工具记录 → 与 Chat 完全相同的活动分组。
+    ///
+    /// Work 的转录卡原先把每条调用的原始输出整段铺开：一次 ClickHouse 探测
+    /// 就是五张卡片、满屏 MCP JSON，而 Chat 里同一段过程只是一行「执行 N 条
+    /// 命令」。这里不新写一套样式，直接把记录投影成 Chat 的活动条目，让两条
+    /// 车道共用同一个折叠摘要、同一套工具行与同一套「输出」开关。
+    static func workTools(_ records: [AssistantWorkToolRecord],
+                          id: String) -> AssistantActivityGroup {
+        AssistantActivityGroup(id: id, entries: records.map { record in
+            AssistantActivityEntry(
+                id: "work-tool-\(record.id)",
+                kind: .tool(name: record.name, callID: record.id,
+                            arguments: record.argumentsJSON,
+                            // 空输出当作「没有结果」：Chat 的渲染据此决定是否
+                            // 给「输出」开关，空串会白给一个点不开的箭头。
+                            output: record.output.isEmpty ? nil : record.output,
+                            isError: record.isError))
+        })
+    }
+}
+
 // MARK: - Retrieval (RAG) steps
 
 /// 一次检索命中的最小单位：模型「查到了什么」。
@@ -959,6 +981,21 @@ struct AssistantActivityRow: View {
             }
         }
         return trimmed.replacingOccurrences(of: "\n", with: " ")
+    }
+}
+
+/// PERF: AssistantView 的 body 在每次敲键盘、每次 token 到达时都会重求值，
+/// 而活动分组在一次 turn 内是不变的。让 SwiftUI 用值比较短路，避免可见
+/// 活动卡（含展开态的条目列表）跟着无关状态一起重建。回调是动作不是状态，
+/// 不参与比较；`@Binding` 只比较本组输出 ID 的展开情况。
+extension AssistantActivityRow: Equatable {
+    static func == (lhs: AssistantActivityRow, rhs: AssistantActivityRow) -> Bool {
+        guard lhs.group == rhs.group,
+              lhs.isExpanded == rhs.isExpanded,
+              lhs.forceOpenResults == rhs.forceOpenResults else { return false }
+        return lhs.group.outputEntryIDs.allSatisfy { entryID in
+            lhs.openOutputs.contains(entryID) == rhs.openOutputs.contains(entryID)
+        }
     }
 }
 

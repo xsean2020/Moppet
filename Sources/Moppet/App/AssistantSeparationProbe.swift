@@ -96,7 +96,7 @@ enum AssistantSeparationProbe {
         let chatModel = ScriptedProbeModel()
         let workModel = ScriptedProbeModel()
         let workspace = AssistantPreviewFixtures.makeWorkspaceStore(in: root) {
-            WorkCodingRuntime(model: workModel)
+            WorkCodingRuntime(model: workModel, mcpEnabled: false)
         }
         defer {
             workspace.closeWork()

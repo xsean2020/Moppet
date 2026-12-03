@@ -14,7 +14,7 @@ enum RouteGroup {
     }
     static var insights: [(label: String, routes: [Route])] {
         // Network is a read-only diagnostic, not a cleanup action.
-        [(L("Insights"), [.status, .analyze, .network, .history])]
+        [(L("Insights"), [.status, .analyze, .network, .history, .tasks])]
     }
     static var bottom: [(label: String, routes: [Route])] {
         // 原型主壳侧栏顺序：操作历史 → Skills 与 MCP → 设置。
@@ -26,6 +26,14 @@ struct SidebarPanel: View {
     @Binding var route: Route
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
+
+    /// 用户是否正在用键盘操作这个窗口。窗口刚打开时系统会自动把 key focus
+    /// 交给侧栏第一行（`AppleKeyboardUIMode=2` 的全键盘控制下尤其明显），那一次
+    /// 并不是“用户在键盘导航”，不该画出焦点位置——否则没被选中的「智能助手」
+    /// 看起来就像选中了。鼠标点选行同样让行拿到焦点，但那是点击，所以行的
+    /// 点击动作会把标记清掉。
+    @State private var keyboardNavigating = false
+    @State private var keyMonitor: Any?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -55,7 +63,27 @@ struct SidebarPanel: View {
                 PrototypeShell.chrome.opacity(0.56)
             }
         }
+        .environment(\.sidebarKeyboardNavigating, keyboardNavigating)
+        .onAppear { installKeyMonitor() }
+        .onDisappear { removeKeyMonitor() }
         .navigationSplitViewColumnWidth(min: 208, ideal: 218, max: 270)
+    }
+
+    /// A real key press means the user is driving the app from the keyboard, so
+    /// from then on the focused row may show where the cursor is. The initial
+    /// focus the system parks on the first row never goes through here.
+    private func installKeyMonitor() {
+        guard keyMonitor == nil else { return }
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { event in
+            guard event.window != nil else { return event }
+            DispatchQueue.main.async { keyboardNavigating = true }
+            return event
+        }
+    }
+
+    private func removeKeyMonitor() {
+        if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
+        keyMonitor = nil
     }
 
     private var brandHeader: some View {
@@ -105,7 +133,8 @@ struct SidebarPanel: View {
             icon: "bubble.left.and.bubble.right",
             prototypeIcon: .chat,
             title: PrototypeShell.text("AI Assistant", "智能助手"),
-            isActive: false
+            isActive: false,
+            keyboardNavigating: $keyboardNavigating
         ) {
             guard !isProbe else { return }
             WindowRouter.shared.showChat()
@@ -117,7 +146,8 @@ struct SidebarPanel: View {
         let shortcut = RootView.routeShortcut(item).map { " · ⌘\($0.key.character)" } ?? ""
         return SidebarRowButton(icon: item.icon, prototypeIcon: item.prototypeIcon,
                                 title: item.shellTitle,
-                                isActive: route == item, shortcutHint: shortcut) {
+                                isActive: route == item, shortcutHint: shortcut,
+                                keyboardNavigating: $keyboardNavigating) {
             route = item
         }
     }
@@ -179,9 +209,25 @@ extension Route {
         case .analyze: .chart
         case .network: .wifi
         case .history: .clock
+        case .tasks: .box
+        case .tasks: .checkcircle
         case .skillsMcp: .box
         case .settings: .settings
         }
+    }
+}
+
+private struct SidebarKeyboardNavigationKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    /// True once the user has pressed a key while the sidebar's window was up,
+    /// i.e. the focused row is a real keyboard cursor rather than the focus the
+    /// system parks on the first key view when the window opens.
+    var sidebarKeyboardNavigating: Bool {
+        get { self[SidebarKeyboardNavigationKey.self] }
+        set { self[SidebarKeyboardNavigationKey.self] = newValue }
     }
 }
 
@@ -194,9 +240,16 @@ private struct SidebarRowButton: View {
     /// Trailing hint shown in the tooltip (e.g. " · ⌘3"); routes derive it
     /// in `rowView`, non-route rows (assistant) pass their own or none.
     var shortcutHint: String = ""
+    /// 面板级的“键盘正在导航”标记；点击行时清零（点击是选中，不是键盘位置）。
+    @Binding var keyboardNavigating: Bool
     let action: () -> Void
 
     @State private var hovering = false
+    /// 键盘焦点单独跟踪：系统焦点环（focusEffect）是一个和选中态几乎一样的
+    /// 圆角描边框，而侧栏第一行在窗口打开时就会自动拿到 key focus（全键盘控制
+    /// 开启时 AppleKeyboardUIMode=2），结果没被选中的「智能助手」看起来像选中。
+    /// 所以关掉系统环，改用左侧一条细竖线表示“键盘当前位置”——不会被误读成选中。
+    @FocusState private var keyboardFocused: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorSchemeContrast) private var contrast
 
@@ -211,7 +264,12 @@ private struct SidebarRowButton: View {
         let shape = RoundedRectangle(cornerRadius: Airi.sidebarRowRadius, style: .continuous)
         let shortcut = shortcutHint
 
-        Button(action: action) {
+        Button {
+            // 点击行 = 选中/跳转，不是键盘位置：清掉标记，避免点完「智能助手」
+            // 之后它因为留住焦点又画出一条焦点提示。
+            keyboardNavigating = false
+            action()
+        } label: {
             HStack(spacing: Airi.space2) {
                 Group {
                     if let prototypeIcon {
@@ -241,9 +299,23 @@ private struct SidebarRowButton: View {
                                    : .clear, lineWidth: 1)
                     .allowsHitTesting(false)
             }
+            .overlay(alignment: .leading) {
+                // 键盘焦点提示：只有真的在用键盘、且这一行没被选中时才画。
+                // 选中行本身已经有底色说明位置，不必两个指示器叠在一起。
+                if keyboardFocused && keyboardNavigating && !isActive {
+                    Capsule()
+                        .fill(Color.accentColor)
+                        .frame(width: 2.5, height: 12)
+                        .padding(.leading, 2)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
             .contentShape(shape)
         }
         .buttonStyle(.plain)
+        .focused($keyboardFocused)
+        .focusEffectDisabled()
         .accessibilityAddTraits(isActive ? .isSelected : [])
         .help(title + shortcut)
         .onHover { hovering = $0 }

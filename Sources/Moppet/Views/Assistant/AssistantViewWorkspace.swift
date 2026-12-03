@@ -246,7 +246,7 @@ extension AssistantView {
             "New session in \(project.name). Describe the task below and press Enter.",
             "已在 \(project.name) 中新建会话，在下方描述任务后按回车即可。"))
         captureNavigation()
-        DispatchQueue.main.async { inputFocused = true }
+        focusChatComposer()
     }
 
     /// Another turn in the current session: focus the composer instead of
@@ -255,7 +255,7 @@ extension AssistantView {
         wsStore.selectProject(project.id, in: wsStore.activeWorkspaceID)
         restoreWorkConfiguration(for: wsStore.activeConversation?.id)
         captureNavigation()
-        DispatchQueue.main.async { inputFocused = true }
+        focusChatComposer()
     }
 
     // MARK: Nav sidebar (原型 assistant-project-sidebar)
@@ -908,7 +908,7 @@ extension AssistantView {
                          PrototypeShell.text("Review the entry file", "检查项目入口文件")], id: \.self) { prompt in
                     Button {
                         setWorkDraft(prompt)
-                        inputFocused = true
+                        focusChatComposer()
                     } label: {
                         HStack(spacing: 14) {
                             Text(prompt)
@@ -1216,15 +1216,19 @@ extension AssistantView {
         }
     }
 
-    /// Work keeps the execution trail available but quiet: the row summarizes
-    /// how many steps/tool calls ran, and the raw trail opens only on click.
+    /// 执行过程：模型**怎么想的**（思维链）+ 计划 + 步骤。
+    ///
+    /// 这里曾经写的是模型的最终答案（`snapshot.text`），于是「执行过程」变成了
+    /// 结论的第二个副本，读者看不到推理。现在正文只进「结果」，这一行收的是
+    /// 思考；折叠态就把第一句思考摆在标题旁边，展开才铺全文。
+    /// 工具轨迹不在这里：它和 Chat 共用同一张活动卡（见 `WorkTranscriptTaskView`）。
     /// Chat never renders this — only the Work transcript does.
     @ViewBuilder
     private func workProcessDisclosure(_ task: AssistantWorkspaceStore.WorkTask) -> some View {
         let planSteps = task.plan.steps
         let steps = task.steps
-        let tools = task.toolRecords
-        if !planSteps.isEmpty || !steps.isEmpty || !tools.isEmpty {
+        let reasoning = task.reasoning
+        if !planSteps.isEmpty || !steps.isEmpty || !reasoning.isEmpty {
             let expanded = expandedWorkProcess.contains(task.id)
             VStack(alignment: .leading, spacing: 0) {
                 Button {
@@ -1235,13 +1239,24 @@ extension AssistantView {
                         Image(systemName: expanded ? "chevron.down" : "chevron.right")
                             .font(Airi.caption2Font.weight(.semibold))
                             .foregroundStyle(PrototypeShell.muted)
-                        Text(PrototypeShell.text("Execution log", "执行过程"))
-                            .font(Airi.captionFont.weight(.medium))
-                            .foregroundStyle(PrototypeShell.ink)
-                        Text(processSummary(steps: steps.count, tools: tools.count,
-                                            plan: planSteps.count))
-                            .font(Airi.caption2Font)
-                            .foregroundStyle(PrototypeShell.muted)
+                        VStack(alignment: .leading, spacing: 1) {
+                            HStack(spacing: 6) {
+                                Text(PrototypeShell.text("Execution log", "执行过程"))
+                                    .font(Airi.captionFont.weight(.medium))
+                                    .foregroundStyle(PrototypeShell.ink)
+                                Text(processSummary(steps: steps.count, plan: planSteps.count))
+                                    .font(Airi.caption2Font)
+                                    .foregroundStyle(PrototypeShell.muted)
+                            }
+                            // 折叠态也给一句「它在想什么」：标题行不能只报数字。
+                            if let preview = Self.reasoningPreview(reasoning) {
+                                Text(preview)
+                                    .font(Airi.caption2Font)
+                                    .foregroundStyle(PrototypeShell.muted)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                            }
+                        }
                         Spacer(minLength: 0)
                     }
                     .padding(.horizontal, 10)
@@ -1251,13 +1266,24 @@ extension AssistantView {
                 .buttonStyle(.plain)
                 .accessibilityLabel(Text(PrototypeShell.text("Execution log", "执行过程")))
                 .accessibilityHint(Text(PrototypeShell.text(
-                    "Show or hide the tool calls and step details for this task",
-                    "展开或收起此任务的工具调用与步骤详情")))
-                .accessibilityValue(Text(processSummary(steps: steps.count, tools: tools.count,
-                                                       plan: planSteps.count)))
+                    "Show or hide the step details for this task",
+                    "展开或收起此任务的步骤详情")))
+                .accessibilityValue(Text(processSummary(steps: steps.count, plan: planSteps.count)))
 
                 if expanded {
                     VStack(alignment: .leading, spacing: 8) {
+                        // 思考放在最前面：读者先看「为什么这么做」，再看步骤。
+                        if !reasoning.isEmpty {
+                            processGroupTitle(PrototypeShell.text("Reasoning", "思考"))
+                            Markdown(reasoning.joined(separator: "\n\n"))
+                                .markdownTheme(.airiChat)
+                                .markdownTextStyle {
+                                    FontSize(11)
+                                    ForegroundColor(PrototypeShell.ink.opacity(0.86))
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .textSelection(.enabled)
+                        }
                         if !planSteps.isEmpty {
                             processGroupTitle(PrototypeShell.text("Plan", "计划"))
                             ForEach(planSteps) { step in
@@ -1298,12 +1324,6 @@ extension AssistantView {
                                 }
                             }
                         }
-                        if !tools.isEmpty {
-                            processGroupTitle(PrototypeShell.text("Tool calls", "工具调用"))
-                            ForEach(tools) { record in
-                                toolRecordRow(record)
-                            }
-                        }
                     }
                     .padding(.horizontal, 10)
                     .padding(.bottom, 10)
@@ -1319,11 +1339,27 @@ extension AssistantView {
         }
     }
 
-    private func processSummary(steps: Int, tools: Int, plan: Int) -> String {
+    /// 折叠态的一句思考：取第一条非空思考的首行，去掉 markdown 记号。
+    static func reasoningPreview(_ reasoning: [String], limit: Int = 80) -> String? {
+        for note in reasoning {
+            let line = note
+                .split(separator: "\n", omittingEmptySubsequences: true)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .first { !$0.isEmpty && !$0.hasPrefix("```") }
+            guard var line else { continue }
+            line = line.replacingOccurrences(of: "**", with: "")
+                .replacingOccurrences(of: "`", with: "")
+                .trimmingCharacters(in: CharacterSet(charactersIn: "#>*-_ "))
+            guard !line.isEmpty else { continue }
+            return line.count > limit ? String(line.prefix(limit)) + "…" : line
+        }
+        return nil
+    }
+
+    private func processSummary(steps: Int, plan: Int) -> String {
         var parts: [String] = []
         if plan > 0 { parts.append(PrototypeShell.text("\(plan) planned", "\(plan) 项计划")) }
         if steps > 0 { parts.append(PrototypeShell.text("\(steps) steps", "\(steps) 步")) }
-        if tools > 0 { parts.append(PrototypeShell.text("\(tools) tool calls", "\(tools) 次工具调用")) }
         return parts.joined(separator: " · ")
     }
 
@@ -1368,38 +1404,6 @@ extension AssistantView {
         case "in_progress": Airi.warning
         default: PrototypeShell.muted
         }
-    }
-
-    private func toolRecordRow(_ record: AssistantWorkToolRecord) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 6) {
-                Image(systemName: record.isError ? "xmark.octagon.fill" : "checkmark.circle.fill")
-                    .font(Airi.caption2Font)
-                    .foregroundStyle(record.isError ? PrototypeShell.danger : Airi.success)
-                Text(record.command ?? record.name)
-                    .font(Airi.monoCaption2Font)
-                    .foregroundStyle(PrototypeShell.ink)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                if let exitCode = record.exitCode {
-                    Text("exit \(exitCode)")
-                        .font(Airi.caption2Font)
-                        .foregroundStyle(record.isError ? PrototypeShell.danger : PrototypeShell.muted)
-                }
-                Spacer(minLength: 0)
-            }
-            if !record.output.isEmpty {
-                Text(record.output)
-                    .font(Airi.monoCaption2Font)
-                    .foregroundStyle(record.isError ? PrototypeShell.danger : PrototypeShell.muted)
-                    .textSelection(.enabled)
-                    .lineLimit(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-        }
-        .padding(8)
-        .background(Color(nsColor: .textBackgroundColor),
-                    in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 
     // MARK: Work project access and attachments
@@ -2109,6 +2113,57 @@ extension AssistantView {
 
 }
 
+/// Tool history is immutable while answer text streams. An Equatable boundary
+/// prevents every 120 ms response delta from rebuilding all activity groups.
+private struct WorkToolsActivityCard: Equatable, View {
+    let taskID: String
+    let records: [AssistantWorkToolRecord]
+    let initiallyExpanded: Bool
+
+    @State private var expanded: Bool
+    @State private var openOutputs: Set<String> = []
+
+    init(taskID: String, records: [AssistantWorkToolRecord], initiallyExpanded: Bool) {
+        self.taskID = taskID
+        self.records = records
+        self.initiallyExpanded = initiallyExpanded
+        _expanded = State(initialValue: initiallyExpanded)
+    }
+
+    /// 只比不可变输入：`@State` 不参与（展开/输出开关是视图内部状态，
+    /// 不应让父视图的重建判定把一个已展开的卡片重置掉）。
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.taskID == rhs.taskID
+            && lhs.records == rhs.records
+            && lhs.initiallyExpanded == rhs.initiallyExpanded
+    }
+
+    var body: some View {
+        AssistantActivityRow(
+            group: AssistantActivityGroup.workTools(records, id: "work-tools-\(taskID)"),
+            isExpanded: expanded,
+            onToggle: { expanded.toggle() },
+            openOutputs: $openOutputs)
+    }
+}
+
+/// Markdown parsing is comparatively expensive. Do not reparse a stable result
+/// merely because a tool disclosure elsewhere in the parent card was toggled.
+private struct WorkResultMarkdown: Equatable, View {
+    let text: String
+
+    var body: some View {
+        Markdown(text)
+            .markdownTheme(.airiChat)
+            .markdownTextStyle {
+                FontSize(13)
+                ForegroundColor(PrototypeShell.ink)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .textSelection(.enabled)
+    }
+}
+
 /// Work 任务的 transcript 样式：正文段落 + 紧凑工具行 + 可展开 diff。
 /// 对照参考图：信息按时间线平铺，工具只占一行，变更以内联 diff 呈现。
 private struct WorkTranscriptTaskView<Footer: View>: View {
@@ -2117,33 +2172,6 @@ private struct WorkTranscriptTaskView<Footer: View>: View {
     let footer: Footer
 
     @State private var expanded: Set<String> = []
-
-    /// 思维链：模型动手前的判断。这里是「分析」，不是工具清单——
-    /// 工具轨迹在结果下方（执行区）和 footer 的执行过程里。
-    private var reasoningBlock: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 5) {
-                Image(systemName: "lightbulb")
-                    .font(Airi.caption2Font)
-                    .foregroundStyle(PrototypeShell.muted)
-                Text(PrototypeShell.text("Analysis", "分析"))
-                    .font(Airi.caption2Font.weight(.semibold))
-                    .foregroundStyle(PrototypeShell.muted)
-                Spacer(minLength: 0)
-            }
-            Markdown(task.reasoning.joined(separator: "\n\n"))
-                .markdownTheme(.airiChat)
-                .markdownTextStyle {
-                    FontSize(12)
-                    ForegroundColor(PrototypeShell.muted)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .padding(8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(PrototypeShell.muted.opacity(0.07),
-                    in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -2156,18 +2184,24 @@ private struct WorkTranscriptTaskView<Footer: View>: View {
                     .foregroundStyle(PrototypeShell.muted)
             }
 
-            // 顺序：分析（为什么）→ 变更 → 执行过程（怎么做的，收成一行）
-            // → 结果（最后给答案）。工具轨迹只保留一个入口：footer 的
-            // 执行过程折叠行，卡内不再重复列一遍工具和步骤。
-            if !task.reasoning.isEmpty {
-                reasoningBlock
-            }
-
+            // 顺序：变更 → 执行过程（思考 + 步骤，收成一行）→ 工具轨迹 → 结果。
+            // 思考只在执行过程里出现一次：卡顶再放一份同样的「分析」就是重复。
             ForEach(task.changedFiles, id: \.path) { diff in
                 diffRow(diff)
             }
 
+            // 大纲先于明细：执行过程（步骤）在上，具体命令在下，最后才是结果。
             footer
+
+            // 工具轨迹：与 Chat 共用同一张活动卡（一行摘要 → 命令行 → 输出）。
+            // 原先这里是把每条调用的原始输出整段铺在转录里，一次 MCP 探测就是
+            // 满屏 JSON；现在和 Chat 长得一样，读者按同一套手势往下看。
+            if !task.toolRecords.isEmpty {
+                WorkToolsActivityCard(
+                    taskID: task.id,
+                    records: task.toolRecords,
+                    initiallyExpanded: false)
+            }
 
             if !task.response.isEmpty {
                 // 模型给的是 markdown。按行塞进 Text 会原样吐出 `**…**`、
@@ -2308,24 +2342,15 @@ extension AssistantView {
                 modeIsWorkspace: true,
                 skill: SkillsStore.shared.skill("clear-writing"),
                 tools: []),
-            // 卡片要展示「为什么」在前：探针带上两段思考，验收分析区。
+            // 执行过程展示的是「怎么想的」：探针带两段思考，验收思考区与折叠预览。
             reasoning: [
                 "先把「搜索」在代码里的落点找出来，再决定改哪个函数。",
                 "断言是 3 条结果、实现只返回 2 条——差异在去重逻辑，改实现而不是改测试。",
             ])
         done.status = .success
-        // 结果是一段 markdown：验收卡片按 markdown 渲染，而不是原样吐出源码。
-        done.steps[3].detail = """
-        **实现完成，测试通过。**
-
-        通过 `shell` 执行 `npm test -- --runInBand` 后，得到以下结果：
-
-        - `src/search.js`：新增去重分支，命中 3 条
-        - `src/search.test.js`：4 个用例全部通过
-        - 退出码 `0`，耗时 1.8s
-
-        > 模糊匹配仍按原语义保留，未改变大小写行为。
-        """
+        // 步骤详情写的是「这一步做了什么」，不是最终答案：答案是 result。
+        // 正文 markdown 的渲染由 `response` 验收，步骤详情只验行内标记。
+        done.steps[3].detail = "复核 `src/search.js` 与 `src/search.test.js`，4 个用例全绿，**退出码 0**。"
         done.toolRecords = [
             AssistantWorkToolRecord(
                 id: "probe-tool-1", name: "shell",
@@ -2338,7 +2363,15 @@ extension AssistantView {
                 argumentsJSON: "{\"command\":\"npm test -- --runInBand\"}",
                 command: "npm test -- --runInBand",
                 output: "PASS src/search.test.js\n4 tests passed",
-                isError: false, exitCode: 0, execSessionID: nil)
+                isError: false, exitCode: 0, execSessionID: nil),
+            // MCP 调用：没有 shell 命令，名字即工具名。探针用它验收「Work 的
+            // MCP 结果也只挂一个『结果』开关」，而不是把整段 JSON 铺进转录。
+            AssistantWorkToolRecord(
+                id: "probe-tool-mcp", name: "mcp__clickhouse__run_select_query",
+                argumentsJSON: "{\"query\":\"SELECT count() FROM system.tables\"}",
+                command: nil,
+                output: "{\"columns\":[\"count()\"],\"rows\":[[42]]}",
+                isError: false, exitCode: nil, execSessionID: nil)
         ]
         var partial = AssistantWorkspaceStore.WorkTask(
             id: "task-probe-partial", title: "修复一个测试失败", prompt: "修复一个测试失败",

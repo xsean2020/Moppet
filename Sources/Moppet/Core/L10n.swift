@@ -208,6 +208,11 @@ private let zh: [String: String] = [
         "由测量决定：如果改动没有改善判定指标，上面的回滚命令会自动执行。",
     // one-click: findings → measured actions
     "One-click optimize": "一键优化", "Batch optimization": "批量优化",
+    "Applying optimization": "正在应用优化", "Reading current settings…": "正在读取当前设置…",
+    "Measuring baseline…": "正在测量基线…", "Applying: %@": "正在应用：%@",
+    "Applying…": "正在应用…", "Verifying: %@": "正在验证：%@", "Verifying…": "正在验证…",
+    "Measuring after the change…": "正在复测…", "Deciding what to keep…": "正在判定保留项…",
+    "Finished": "已完成",
     "Preparing…": "正在准备…", "No safe action matches these findings": "没有与检查结果匹配的安全动作",
     "Combined edits cannot be attributed to one action. Each is kept only if its own verdict metric improves; the rest are rolled back.":
         "多项改动无法精确归因到单个动作。只有判定指标改善的动作会被保留，其余自动回滚。",
@@ -981,4 +986,9 @@ private let zh: [String: String] = [
     "Authorization cancelled.": "已取消授权。",
     "Could not install the helper: %@": "无法安装助手：%@",
     "Could not remove the helper: %@": "无法移除助手：%@",
+    // Brain: MCP tool hint appended to the Chat developer channel.
+    "Connected MCP tools (call names are mcp__<server>__<tool>; call them directly):":
+        "已连接的 MCP 工具（工具名即 mcp__<服务器>__<工具名>，可直接调用）：",
+    "When the user names an MCP service, data source or database, call these tools — do not guess with the shell or hunt for local processes.":
+        "用户点名某个 MCP 服务、数据源或数据库时，直接调用这些工具；不要改用 shell 去猜本地进程或文件路径。",
 ]

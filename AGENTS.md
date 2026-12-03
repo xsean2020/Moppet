@@ -42,3 +42,14 @@ This project is indexed by GitNexus as **Moppet** (6431 symbols, 23422 relations
 | Index, status, clean, wiki CLI commands | `.claude/skills/gitnexus-cli/SKILL.md` |
 
 <!-- gitnexus:end -->
+
+<!-- Assistant 状态收敛规矩（2026-12-01 审计 P1-2 落地，勿删） -->
+# Assistant 状态规矩
+
+- **共享 Store 一律单例 + 按类型持有**：`@Observable` 类型（ChatSessionStore）用 `@State`；`ObservableObject` 类型（AssistantWorkspaceStore / SkillsStore / MCPCapabilityCenter）用 `@StateObject`。两者不可互换。
+- **同一份事实只在一处持有**：草稿的真相源是 Conversation.draft（Work）与当前会话草稿（Chat），View 层只做 Binding 透传；配置的读取走 `resolveWorkConfiguration(for:)`（会话记录 → 项目配置 → 内存当前值），切换会话时恢复走 `restoreWorkConfiguration(for:)`（末级是全新默认值，两处不要合并）。
+- **状态机进 Store，不进 View**：审批、任务步骤终态、会话切换、drain 取消，全部是 Store 的方法 + 可测试的状态转移；View 只渲染状态、不推导状态。
+- **View 不做 IO**：不直接调 `NSOpenPanel.runModal()` / `Data(contentsOf:)` / `NSWorkspace.open`，一律走 Service 的 async 方法。
+- **探针隔离**：`--probe-*` 启动参数、`debug*` 静态开关、`seed*` 演示数据只在 `#if DEBUG` 的调用点使用；声明本身不包 `#if DEBUG`，新使用点必须在用点包 `#if DEBUG`（见 AssistantView.swift 的探针收拢注释）。
+- **持久化三原则**：写盘前先备份（`.bak`）、解码失败保留损坏文件并禁写（`persistenceLoadFailed`）、关闭路径先落盘再置 `isClosed`（`persist(force: true)`）。
+- **审批纪律**：审批请求的唯一真相源是 `ApprovalCenter`（pending + 私有 queued 队列 + 15 分钟超时）；UI 只读 `ApprovalStore` 的派生视图，不自建第二份队列；`ApprovalRequest.respond` 单赢，不可二次调用。

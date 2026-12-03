@@ -58,14 +58,18 @@ struct ProbeSwitch: View {
 @MainActor
 enum PageRenderProbe {
 
-    static let supportedPages = "home|dashboard|chat|assistant|assistant-sidebar-check|assistant-separation-check|assistant-work-empty|assistant-workspace|assistant-directory|assistant-inspector|assistant-capabilities|skillsmcp|chat-conversation|assistant-conversation|assistant-thinking|assistant-stopped|analyze|analyze-deleting|clean|optimize|status|network|spacehogs|startup|settings"
+    static let supportedPages = "home|dashboard|chat|assistant|assistant-sidebar-check|assistant-separation-check|assistant-work-empty|assistant-workspace|assistant-directory|assistant-inspector|assistant-task-result|assistant-task-transcript|assistant-capabilities|skillsmcp|chat-conversation|assistant-conversation|assistant-thinking|assistant-stopped|chat-activity|chat-activity-results|chat-retrieval|assistant-tasks|analyze|analyze-deleting|clean|optimize|status|network|spacehogs|startup|settings|tasks"
 
     /// Chat is a separate 900pt window in MoppetApp, not a sidebar route.
     static func isAssistantPage(_ page: String) -> Bool {
         switch page {
         case "chat", "assistant", "chat-conversation", "assistant-conversation",
-             "assistant-thinking", "assistant-stopped", "assistant-work-empty", "assistant-workspace", "assistant-directory",
-             "assistant-inspector", "assistant-capabilities": true
+             "assistant-thinking", "assistant-stopped", "chat-activity", "chat-activity-results",
+             "chat-retrieval",
+             "assistant-tasks",
+             "assistant-work-empty", "assistant-workspace", "assistant-directory",
+             "assistant-inspector", "assistant-task-result", "assistant-task-transcript",
+             "assistant-capabilities": true
         default: false
         }
     }
@@ -111,13 +115,17 @@ enum PageRenderProbe {
             #else
             unavailableFixture(page)
             #endif
-        case "chat-conversation", "assistant-conversation", "assistant-thinking", "assistant-stopped":
+        case "chat-conversation", "assistant-conversation", "assistant-thinking", "assistant-stopped",
+             "chat-activity", "chat-activity-results", "chat-retrieval":
             #if DEBUG
             let root = AssistantPreviewFixtures.prepareIsolatedStores()
             let snapshot: AssistantPreviewSnapshot
+            AssistantView.debugExpandActivity = ["chat-activity", "chat-activity-results", "chat-retrieval"].contains(page)
+            AssistantView.debugExpandActivityResults = page == "chat-activity-results"
             switch page {
             case "assistant-thinking": snapshot = .thinking
             case "assistant-stopped": snapshot = .stopped
+            case "chat-retrieval": snapshot = .retrieval
             default: snapshot = .conversation
             }
             return AnyView(AssistantView(preview: snapshot,
@@ -128,16 +136,25 @@ enum PageRenderProbe {
         case "skillsmcp":
             return AnyView(CapabilitiesView())
         case "assistant-work-empty", "assistant-workspace", "assistant-directory", "assistant-inspector",
-             "assistant-capabilities":
+             "assistant-task-result", "assistant-task-transcript", "assistant-capabilities":
             #if DEBUG
             let root = AssistantPreviewFixtures.prepareIsolatedStores()
             let workspace = AssistantPreviewFixtures.makeWorkspaceStore(in: root)
             AssistantView.debugForceWorkspace = page != "assistant-capabilities"
             AssistantView.debugForceCapabilities = page == "assistant-capabilities"
-            AssistantView.debugSeedWorkspaceTasks = page == "assistant-inspector"
+            AssistantView.debugSeedWorkspaceTasks = ["assistant-inspector", "assistant-task-result",
+                "assistant-task-transcript"].contains(page)
+            AssistantView.debugSelectCompletedTask = ["assistant-task-result",
+                "assistant-task-transcript"].contains(page)
+            // 转录卡要看清就得让胶囊收起：展开的胶囊会把消息区顶到折叠线以下。
+            AssistantView.debugCollapsePlan = page == "assistant-task-transcript"
+            // `expanded` 参数才展开执行过程：默认渲染的是用户实际看到的折叠态。
+            AssistantView.debugExpandWorkProcess = expandFirst
+            AssistantView.debugExpandWorkTools = expandFirst
             AssistantView.debugOpenDirectoryManager = page == "assistant-directory"
             AssistantView.debugInspectorTabOverride = page == "assistant-inspector" ? "terminal" : nil
-            if ["assistant-workspace", "assistant-directory", "assistant-inspector"].contains(page) {
+            if ["assistant-workspace", "assistant-directory", "assistant-inspector",
+                "assistant-task-result", "assistant-task-transcript"].contains(page) {
                 do {
                     let directory = try AssistantPreviewFixtures.prepareProjectDirectory(named: "Offline-Work", in: root)
                     _ = try workspace.openProject(at: directory, named: "Offline Work")
@@ -162,6 +179,16 @@ enum PageRenderProbe {
             // The legacy progress seed alone still runs the real scan.
             // This fixture seeds the actual explorer and skips scan/SizeCache.
             return AnyView(AnalyzeView.debugFixture(scenario: scenario))
+            #else
+            unavailableFixture(page)
+            #endif
+        case "tasks":
+            // 任务记录页：隔离存储里种子两条会话 + 若干账本记录（含成功/失败/
+            // 未完成），只读渲染，不碰真实 ~/.moppet。
+            #if DEBUG
+            let root = AssistantPreviewFixtures.prepareIsolatedStores()
+            TaskRecordsView.debugSeed(in: root)
+            return AnyView(TaskRecordsView())
             #else
             unavailableFixture(page)
             #endif

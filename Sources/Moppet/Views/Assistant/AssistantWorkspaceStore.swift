@@ -20,6 +20,16 @@ final class AssistantWorkspaceStore: ObservableObject {
     private var drainingProjects: [String: Int] = [:]
     private var scopedURLsByPath: [String: URL] = [:]
     private var persistTask: Task<Void, Never>?
+    /// Encoding and atomic writes run serially off the main actor. Streaming
+    /// updates supersede one another instead of freezing the UI to rewrite all
+    /// history (which can be tens of megabytes).
+    private var persistWriteTask: Task<Void, Never>?
+    private var persistRevision = 0
+    /// P0-4：持久化文件损坏后置真——此后 persist()/schedulePersist() /
+    /// flushPersistence() 一律禁写，直到用户手动恢复或删除损坏文件。
+    /// 没有这道门，空库启动后的第一次写盘就会用空库覆盖损坏文件。
+    /// UI 层可据此向用户提示“工作区文件损坏，已保留副本，请手动恢复”。
+    @Published private(set) var persistenceLoadFailed = false
     /// Keeps scope leases alive until all earlier project cleanups have finished.
     private var runtimeDrainTask: Task<Void, Never>?
     private var runtimeDrainSerial = 0
@@ -217,6 +227,9 @@ final class AssistantWorkspaceStore: ObservableObject {
         }
     }
 
+    /// 「执行任务」这一步的占位说明：任务落定后由思考或空白取代。
+    static let workStepPlaceholder = "正在提交给 Work coding agent。"
+
     struct Step: Identifiable, Codable {
         let id: String
         let label: String
@@ -293,6 +306,8 @@ final class AssistantWorkspaceStore: ObservableObject {
         var attachmentRefs: [AssistantWorkAttachment] = []
         var toolRecords: [AssistantWorkToolRecord] = []
         var plan: BrainPlan = .empty
+        /// 本任务的思考（思维链），按顺序。卡片把它作为「分析」放在结果上方。
+        var reasoning: [String] = []
         var changeBaseline: [String: String] = [:]
         var changeBaselinePaths: Set<String> = []
         var changeBaselineComplete = false
@@ -315,6 +330,7 @@ final class AssistantWorkspaceStore: ObservableObject {
              changeSnapshotComplete: Bool = false,
              changeSnapshotNote: String? = nil,
              changedFiles: [WorkDiff] = [], runtimeSessionID: String? = nil, error: String? = nil,
+             reasoning: [String] = [],
              version: Int = 0, engineTask: Task<Void, Never>? = nil) {
             self.id = id
             self.title = title
@@ -341,6 +357,7 @@ final class AssistantWorkspaceStore: ObservableObject {
             self.changedFiles = changedFiles
             self.runtimeSessionID = runtimeSessionID
             self.error = error
+            self.reasoning = reasoning
             self.version = version
             self.engineTask = engineTask
         }
@@ -349,7 +366,7 @@ final class AssistantWorkspaceStore: ObservableObject {
             case id, title, prompt, status, steps, stepIndex, response, diff, terminal, followups
             case scopeRevoked, config, snapshotRoots, capabilitySnapshot, attachmentRefs, toolRecords
             case plan, changeBaseline, changeBaselinePaths, changeBaselineComplete, changeSnapshotComplete
-            case changeSnapshotNote, changedFiles, runtimeSessionID, error
+            case changeSnapshotNote, changedFiles, runtimeSessionID, error, reasoning
         }
 
         init(from decoder: Decoder) throws {
@@ -379,6 +396,7 @@ final class AssistantWorkspaceStore: ObservableObject {
             changedFiles = try c.decodeIfPresent([WorkDiff].self, forKey: .changedFiles) ?? []
             runtimeSessionID = try c.decodeIfPresent(String.self, forKey: .runtimeSessionID)
             error = try c.decodeIfPresent(String.self, forKey: .error)
+            reasoning = try c.decodeIfPresent([String].self, forKey: .reasoning) ?? []
             version = 0
             engineTask = nil
         }
@@ -410,6 +428,7 @@ final class AssistantWorkspaceStore: ObservableObject {
             try c.encode(changedFiles, forKey: .changedFiles)
             try c.encodeIfPresent(runtimeSessionID, forKey: .runtimeSessionID)
             try c.encodeIfPresent(error, forKey: .error)
+            try c.encode(reasoning, forKey: .reasoning)
         }
 
         struct Config: Codable {
@@ -503,6 +522,9 @@ final class AssistantWorkspaceStore: ObservableObject {
     private var serial = 0
 
     private struct PersistedState: Codable {
+        // P0-4：写盘格式版本。旧文件无此字段时解码默认 1；未来改格式
+        // 时先 bump 此值，再按版本迁移，不要静默按新结构硬解。
+        var schemaVersion: Int = 1
         var workspaces: [Workspace]
         var activeWorkspaceID: String
         var tasks: [WorkTask]
@@ -521,11 +543,12 @@ final class AssistantWorkspaceStore: ObservableObject {
         }
 
         private enum CodingKeys: String, CodingKey {
-            case workspaces, activeWorkspaceID, tasks, acknowledgedRows, drawerOpen, drawerAll
+            case schemaVersion, workspaces, activeWorkspaceID, tasks, acknowledgedRows, drawerOpen, drawerAll
         }
 
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
+            schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
             workspaces = try c.decode([Workspace].self, forKey: .workspaces)
             activeWorkspaceID = try c.decodeIfPresent(String.self, forKey: .activeWorkspaceID) ?? ""
             tasks = try c.decodeIfPresent([WorkTask].self, forKey: .tasks) ?? []
@@ -628,7 +651,7 @@ final class AssistantWorkspaceStore: ObservableObject {
             if let conversation = existing.conversations.first(where: { $0.id == existing.activeSessionID }) {
                 selectConversation(conversation.id)
             } else {
-                _ = newConversation(in: existing, titled: "新项目对话")
+                _ = newConversation(in: existing, titled: "新会话")
             }
             return workspace(targetWorkspaceID)?.projects.first(where: { $0.id == existing.id }) ?? existing
         }
@@ -645,7 +668,7 @@ final class AssistantWorkspaceStore: ObservableObject {
         }
         workspaces[wsIndex].projects.insert(project, at: 0)
         workspaces[wsIndex].activeProjectID = project.id
-        let conversation = newConversation(in: project, titled: "新项目对话", select: false)
+        let conversation = newConversation(in: project, titled: "新会话", select: false)
         mutateProject(project.id) { $0.activeSessionID = conversation.id }
         activeWorkspaceID = targetWorkspaceID
         persist()
@@ -724,6 +747,7 @@ final class AssistantWorkspaceStore: ObservableObject {
         workGeneration += 1
         persistTask?.cancel()
         persistTask = nil
+        persistRevision += 1
         for index in tasks.indices where tasks[index].status == .pending || tasks[index].status == .running {
             tasks[index].version += 1
             tasks[index].status = .interrupted
@@ -749,7 +773,9 @@ final class AssistantWorkspaceStore: ObservableObject {
         scopedURLsByPath.removeAll()
         retainRuntimeDrain(Dictionary(grouping: drainEntries, by: \.projectID),
                            scopedURLs: scopedURLs)
-        persist()
+        // P0-5：closeWork 开头已置 isClosed = true，普通 persist() 会因守卫
+        // 直接 return，中断状态本次不落盘。force 写盘先于 isClosed 生效。
+        persist(force: true)
     }
 
     private struct RuntimeDrainEntry {
@@ -827,6 +853,7 @@ final class AssistantWorkspaceStore: ObservableObject {
             if let leaseDrain { await leaseDrain.value }
             for projectDrain in projectDrains { await projectDrain.value }
         }
+        await flushPersistence()
     }
 
     /// Late evidence may update only the exact terminal version that stopped it.
@@ -905,11 +932,20 @@ final class AssistantWorkspaceStore: ObservableObject {
     }
 
     private func loadPersistedState() {
-        guard let data = try? Data(contentsOf: persistenceURL),
-              let state = try? JSONDecoder().decode(PersistedState.self, from: data) else { return }
+        // 文件不存在是全新安装：正常空启动，不置损坏标志。
+        guard let data = try? Data(contentsOf: persistenceURL) else { return }
+        // P0-4：解码失败不再静默空库启动——损坏文件改名保留，置损坏标志
+        // 禁写（见 persist()），否则下一次写盘即用空库覆盖损坏文件。
+        guard let state = try? JSONDecoder().decode(PersistedState.self, from: data) else {
+            Self.quarantineCorruptPersistedFile(at: persistenceURL)
+            persistenceLoadFailed = true
+            NSLog("Moppet work state corrupt, quarantined; persistence disabled until manual recovery.")
+            return
+        }
         workspaces = state.workspaces
         activeWorkspaceID = state.activeWorkspaceID
-        tasks = state.tasks
+        let repair = Self.clearingAnswerFromStepDetails(state.tasks)
+        tasks = repair.tasks
         drawerOpen = state.drawerOpen
         drawerAll = state.drawerAll
         let ack = state.acknowledgedRows
@@ -932,17 +968,66 @@ final class AssistantWorkspaceStore: ObservableObject {
                      detail: task.response, metadata: task.metadata,
                      status: task.status, ack: ack.contains("outcome-" + task.id))
         }.sorted { $0.id > $1.id }
-        if wasRecoverable { persist() }
+        if wasRecoverable || repair.repaired { persist() }
     }
 
-    private func persist() {
-        guard mode == .live else { return }
+    /// 旧版本把最终答案抄进了步骤详情（执行过程贴了结论而不是过程）。只清
+    /// 「与 response 完全相同」的详情：那是旧 bug 的确定指纹，不会误伤真的
+    /// 写过同样文本的步骤。
+    static func clearingAnswerFromStepDetails(_ tasks: [WorkTask]) -> (tasks: [WorkTask], repaired: Bool) {
+        var tasks = tasks
+        var repaired = false
+        for index in tasks.indices {
+            let answer = tasks[index].response.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !answer.isEmpty else { continue }
+            for step in tasks[index].steps.indices
+                where tasks[index].steps[step].detail.trimmingCharacters(in: .whitespacesAndNewlines) == answer {
+                tasks[index].steps[step].detail = ""
+                repaired = true
+            }
+        }
+        return (tasks, repaired)
+    }
+
+    /// 把损坏的持久化文件改名保留（assistant-work.json.corrupt-<时间戳>），
+    /// 供用户手动恢复；改名失败也只记日志，不丢原文件。
+    /// nonisolated：只碰 FileManager 与传入的 URL，后台写盘路径也能调。
+    private nonisolated static func quarantineCorruptPersistedFile(at url: URL) {
+        let stamp = ISO8601DateFormatter().string(from: Date())
+            .replacingOccurrences(of: ":", with: "-")
+        let dest = url.deletingLastPathComponent()
+            .appendingPathComponent("assistant-work.json.corrupt-\(stamp)")
+        do {
+            try FileManager.default.moveItem(at: url, to: dest)
+        } catch {
+            NSLog("Moppet work state quarantine failed: %@", error.localizedDescription)
+        }
+    }
+
+    /// 写盘前把上一份保留为 assistant-work.json.bak（P0-4）。
+    /// nonisolated：只碰 FileManager 与传入的 URL，后台写盘的
+    /// Task.detached 内也能调用（不触 MainActor 隔离）。
+    private nonisolated static func backupPersistedFileIfPresent(at url: URL) {
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        let bak = url.appendingPathExtension("bak")
+        try? FileManager.default.removeItem(at: bak)
+        try? FileManager.default.copyItem(at: url, to: bak)
+    }
+
+    /// 同步写盘。force 仅供 closeWork() 使用（P0-5）：关闭时 isClosed 已置
+    /// 真，普通 persist() 会直接 return，中断状态本次不落盘。
+    private func persist(force: Bool = false) {
+        guard mode == .live, (!isClosed || force), !persistenceLoadFailed else { return }
+        persistRevision += 1
         let state = PersistedState(workspaces: workspaces, activeWorkspaceID: activeWorkspaceID,
                                    tasks: tasks, acknowledgedRows: Set(inbox.filter(\.ack).map(\.id)),
                                    drawerOpen: drawerOpen, drawerAll: drawerAll)
+        // Discrete actions (create/rename/delete/close) retain synchronous
+        // durability; only the high-frequency streaming path is debounced.
         guard let data = try? JSONEncoder().encode(state) else { return }
         try? FileManager.default.createDirectory(at: persistenceURL.deletingLastPathComponent(),
                                                  withIntermediateDirectories: true)
+        Self.backupPersistedFileIfPresent(at: persistenceURL)
         try? data.write(to: persistenceURL, options: .atomic)
     }
 
@@ -1038,6 +1123,78 @@ final class AssistantWorkspaceStore: ObservableObject {
         return conversation
     }
 
+    /// 会话管理：重命名不触碰该会话下的任务与消息。
+    func renameConversation(_ conversationID: String, in projectID: String, title: String) {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        mutateConversation(conversationID, in: projectID) { $0.title = trimmed }
+        persist()
+    }
+
+    /// 会话管理：删除会话及其全部任务。运行中的运行时先停再删（异步 drain），
+    /// 避免被删任务在停止后仍把证据写回已消失的行。
+    func deleteConversation(_ conversationID: String, in projectID: String) {
+        guard let project = workspaces.flatMap(\.projects).first(where: { $0.id == projectID }),
+              project.conversations.contains(where: { $0.id == conversationID }) else { return }
+        var doomedIDs: Set<String> = []
+        var drainEntries: [RuntimeDrainEntry] = []
+        for index in tasks.indices where tasks[index].config.projectID == projectID
+            && tasks[index].config.sessionID == conversationID {
+            doomedIDs.insert(tasks[index].id)
+            if tasks[index].status == .pending || tasks[index].status == .running
+                || tasks[index].status == .paused {
+                tasks[index].version += 1
+                tasks[index].engineTask?.cancel()
+                tasks[index].engineTask = nil
+                tasks[index].status = .cancelled
+                tasks[index].error = "会话已删除；任务已停止。"
+                tasks[index].response = tasks[index].error ?? "任务已取消。"
+                for step in tasks[index].steps.indices where tasks[index].steps[step].status == .pending
+                    || tasks[index].steps[step].status == .running
+                    || tasks[index].steps[step].status == .paused {
+                    tasks[index].steps[step].status = .cancelled
+                }
+                recordOutcome(tasks[index])
+            }
+            if let runtime = runtimes.removeValue(forKey: tasks[index].id) {
+                drainEntries.append(RuntimeDrainEntry(task: tasks[index], runtime: runtime))
+            }
+        }
+        tasks.removeAll { doomedIDs.contains($0.id) }
+        projectQueues[projectID]?.removeAll { doomedIDs.contains($0) }
+        inbox.removeAll { row in
+            row.id.hasPrefix("outcome-") && doomedIDs.contains(String(row.id.dropFirst("outcome-".count)))
+        }
+        mutateProject(projectID) { project in
+            project.conversations.removeAll { $0.id == conversationID }
+            if project.activeSessionID == conversationID {
+                project.activeSessionID = project.conversations.first?.id ?? ""
+            }
+        }
+        // A project always keeps one session so the composer never loses its
+        // target after deleting the last one.
+        if workspaces.flatMap(\.projects).first(where: { $0.id == projectID })?.conversations.isEmpty == true {
+            let fresh = Conversation(id: next("session"), title: "新对话")
+            mutateProject(projectID) {
+                $0.conversations = [fresh]
+                $0.activeSessionID = fresh.id
+            }
+        }
+        retainRuntimeDrain(drainEntries.isEmpty ? [:] : [projectID: drainEntries])
+        persist()
+    }
+
+    /// Moves a session to the top of its project list — the sidebar orders
+    /// sessions by recency, so a new turn must surface the session it landed in.
+    func promoteConversation(_ conversationID: String, in projectID: String) {
+        mutateProject(projectID) { project in
+            guard let index = project.conversations.firstIndex(where: { $0.id == conversationID }),
+                  index != 0 else { return }
+            let conversation = project.conversations.remove(at: index)
+            project.conversations.insert(conversation, at: 0)
+        }
+    }
+
     func newProject(named name: String?, root: String, in workspaceID: String) {
         let trimmed = (name ?? "").trimmingCharacters(in: .whitespaces)
         let title = trimmed.isEmpty ? URL(fileURLWithPath: root).lastPathComponent : trimmed
@@ -1046,7 +1203,7 @@ final class AssistantWorkspaceStore: ObservableObject {
                               conversations: [], activeSessionID: "", demoGrant: false)
         guard workspaces.contains(where: { $0.id == workspaceID }) else { return }
         workspaces[firstWorkspaceIndex(workspaceID)].projects.insert(project, at: 0)
-        let conversation = newConversation(in: project, titled: "新项目对话", select: false)
+        let conversation = newConversation(in: project, titled: "新会话", select: false)
         mutateProject(project.id) { $0.activeSessionID = conversation.id }
         selectProject(project.id, in: workspaceID)
     }
@@ -1057,7 +1214,7 @@ final class AssistantWorkspaceStore: ObservableObject {
                               conversations: [], activeSessionID: "", demoGrant: false)
         let ws = Workspace(id: next("workspace"), name: name, projects: [project], activeProjectID: project.id)
         workspaces.append(ws)
-        let conversation = newConversation(in: project, titled: "新项目对话", select: false)
+        let conversation = newConversation(in: project, titled: "新会话", select: false)
         mutateProject(project.id) { $0.activeSessionID = conversation.id }
         selectWorkspace(ws.id)
     }
@@ -1190,11 +1347,13 @@ final class AssistantWorkspaceStore: ObservableObject {
                           workingDirectory: cwd.path),
             snapshotRoots: roots.map(\.path), capabilitySnapshot: nil,
             attachmentRefs: attachments)
+        // 同一会话里的后续任务默认**接着上次的 runtime session 跑**：用户说
+        // 「继续」时应当复用已经拿到的结果，而不是换模型/换配置后从头再跑。
+        // 目录快照仍必须一致（安全边界）；配置差异不再阻断续跑。
         let resumeID = tasks.last(where: {
             $0.config.projectID == projectID && $0.config.sessionID == conversationID
                 && $0.runtimeSessionID != nil && !$0.scopeRevoked
                 && $0.snapshotRoots == roots.map(\.path)
-                && $0.config.workConfiguration == frozenConfiguration
         })?.runtimeSessionID
         task.runtimeSessionID = resumeID
         task.version = 1
@@ -1217,8 +1376,11 @@ final class AssistantWorkspaceStore: ObservableObject {
             $0.selectedTaskID = task.id
             $0.planExpanded = false
             $0.sendKind = "new"
-            if ["新对话", "新项目对话"].contains($0.title) { $0.title = title }
+            if ["新对话", "新会话", "新项目对话"].contains($0.title) { $0.title = title }
         }
+        // Sessions are the navigation unit: the one that just ran moves to the
+        // top of the project's session list.
+        promoteConversation(conversationID, in: projectID)
         recordOutcome(task)
         persist()
         let generation = workGeneration
@@ -1328,7 +1490,7 @@ final class AssistantWorkspaceStore: ObservableObject {
                 ? nil : "任务前快照不完整；仅展示可确认的新增或修改，不推断删除。"
             tasks[currentIndex].status = .running
             tasks[currentIndex].error = nil
-            tasks[currentIndex].steps = [Step(id: "execute", label: "执行任务", detail: "正在提交给 Work coding agent。")]
+            tasks[currentIndex].steps = [Step(id: "execute", label: "执行任务", detail: Self.workStepPlaceholder)]
             tasks[currentIndex].stepIndex = 0
             tasks[currentIndex].steps[0].status = .running
             tasks[currentIndex].response = "正在执行 · \(task.config.model)"
@@ -1368,6 +1530,7 @@ final class AssistantWorkspaceStore: ObservableObject {
             recordFileSnapshot(Self.captureTextFiles(under: roots), at: finalIndex, roots: roots)
             tasks[finalIndex].runtimeSessionID = snapshot.sessionID
             tasks[finalIndex].plan = snapshot.plan
+            if !snapshot.reasoning.isEmpty { tasks[finalIndex].reasoning = snapshot.reasoning }
             tasks[finalIndex].toolRecords = snapshot.tools.map {
                 AssistantWorkToolRecord(id: $0.id, name: $0.name,
                     argumentsJSON: $0.argumentsJSON, command: $0.command, output: $0.output,
@@ -1389,6 +1552,11 @@ final class AssistantWorkspaceStore: ObservableObject {
             let answer = snapshot.text.trimmingCharacters(in: .whitespacesAndNewlines)
             tasks[finalIndex].response = answer.isEmpty
                 ? (snapshot.error ?? (snapshot.cancelled ? "任务已停止。" : "任务已完成。")) : answer
+            // 占位说明只属于「还在跑」：任务落定后不要留一句「正在提交…」。
+            for step in tasks[finalIndex].steps.indices
+                where tasks[finalIndex].steps[step].detail == Self.workStepPlaceholder {
+                tasks[finalIndex].steps[step].detail = ""
+            }
             tasks[finalIndex].engineTask = nil
             recordOutcome(tasks[finalIndex])
             mutateConversation(tasks[finalIndex].config.sessionID, in: projectID) { conversation in
@@ -1418,10 +1586,10 @@ final class AssistantWorkspaceStore: ObservableObject {
         }
         if !snapshot.text.isEmpty { tasks[index].response = snapshot.text }
         tasks[index].error = snapshot.error
-        if let current = tasks[index].steps.firstIndex(where: { $0.status == .running }) {
-            tasks[index].steps[current].detail = snapshot.text.isEmpty
-                ? tasks[index].steps[current].detail : snapshot.text
-        }
+        // 思考是累积的：本回合还没写出新的思考时不要清掉上一段。
+        if !snapshot.reasoning.isEmpty { tasks[index].reasoning = snapshot.reasoning }
+        // 步骤详情不再写模型正文：执行过程要回答「它怎么想的」，而 snapshot.text
+        // 是最终答案。把答案抄进步骤，等于在过程区里再贴一遍结果（历史 bug）。
         recordOutcome(tasks[index])
         schedulePersist()
     }
@@ -1604,10 +1772,68 @@ final class AssistantWorkspaceStore: ObservableObject {
 
     private func schedulePersist() {
         persistTask?.cancel()
-        persistTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 250_000_000)
-            guard !Task.isCancelled else { return }
-            self?.persist()
+        persistRevision += 1
+        let revision = persistRevision
+        persistTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 750_000_000)
+            guard !Task.isCancelled, let self, revision == self.persistRevision,
+                  self.mode == .live, !self.isClosed, !self.persistenceLoadFailed else { return }
+            let state = PersistedState(workspaces: self.workspaces,
+                activeWorkspaceID: self.activeWorkspaceID, tasks: self.tasks,
+                acknowledgedRows: Set(self.inbox.filter(\.ack).map(\.id)),
+                drawerOpen: self.drawerOpen, drawerAll: self.drawerAll)
+            let url = self.persistenceURL
+            let previousWrite = self.persistWriteTask
+            let write = Task { @MainActor [weak self] in
+                await previousWrite?.value
+                guard !Task.isCancelled, let self, revision == self.persistRevision else { return }
+                do {
+                    let data = try await Task.detached(priority: .utility) {
+                        try JSONEncoder().encode(state)
+                    }.value
+                    guard revision == self.persistRevision else { return }
+                    try await Task.detached(priority: .utility) {
+                        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
+                                                                 withIntermediateDirectories: true)
+                        Self.backupPersistedFileIfPresent(at: url)
+                        try data.write(to: url, options: .atomic)
+                    }.value
+                } catch {
+                    NSLog("Work checkpoint failed: %@", error.localizedDescription)
+                }
+            }
+            self.persistWriteTask = write
+            await write.value
+        }
+    }
+
+    /// Test/lifecycle hook: wait for the latest coalesced checkpoint. Normal UI
+    /// code does not await this and therefore never blocks on disk I/O.
+    /// P0-3：旧实现只取消去抖 Task、等一个可能尚未创建的写盘 Task——
+    /// 750ms 去抖窗口内调用会直接丢弃待写状态。现在改为：先提升 revision
+    /// （使在途旧写盘因 revision 失配而放弃），取消去抖，等在途写盘落定，
+    /// 再立即写一次最新状态。调用方是 awaitRuntimeDrain()，写盘顺序即
+    /// 新鲜度顺序：flush 写完后磁盘即最新，不存在“flush 后仍丢数据”。
+    func flushPersistence() async {
+        persistTask?.cancel()
+        persistTask = nil
+        persistRevision += 1
+        await persistWriteTask?.value
+        guard mode == .live, !isClosed, !persistenceLoadFailed else { return }
+        let state = PersistedState(workspaces: workspaces, activeWorkspaceID: activeWorkspaceID,
+                                   tasks: tasks, acknowledgedRows: Set(inbox.filter(\.ack).map(\.id)),
+                                   drawerOpen: drawerOpen, drawerAll: drawerAll)
+        do {
+            let data = try JSONEncoder().encode(state)
+            let url = persistenceURL
+            try await Task.detached(priority: .utility) {
+                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
+                                                         withIntermediateDirectories: true)
+                Self.backupPersistedFileIfPresent(at: url)
+                try data.write(to: url, options: .atomic)
+            }.value
+        } catch {
+            NSLog("Work checkpoint flush failed: %@", error.localizedDescription)
         }
     }
 
@@ -1660,8 +1886,9 @@ final class AssistantWorkspaceStore: ObservableObject {
             $0.selectedTaskID = task.id
             $0.planExpanded = false
             $0.sendKind = "new"
-            if ["新对话", "新项目对话"].contains($0.title) { $0.title = title }
+            if ["新对话", "新会话", "新项目对话"].contains($0.title) { $0.title = title }
         }
+        promoteConversation(conversation.id, in: project.id)
         recordOutcome(task)
         return task
     }
@@ -1873,6 +2100,23 @@ final class AssistantWorkspaceStore: ObservableObject {
         }
     }
 
+    /// 计划胶囊的展开/折叠。两件事必须同时做：
+    /// 1) 按会话**实际**所属项目定位——只认传入的 projectID 时，一旦活动项目
+    ///    与会话不同步，toggle 会静默失效（点了没反应，胶囊像卡住）。
+    /// 2) 落盘——mutateConversation 不触发持久化，下次读盘会把折叠状态还原，
+    ///    用户看到的是「刚折叠又自己展开了」。
+    func togglePlanExpanded(_ conversationID: String) {
+        for wIndex in workspaces.indices {
+            for pIndex in workspaces[wIndex].projects.indices {
+                guard let cIndex = workspaces[wIndex].projects[pIndex].conversations
+                    .firstIndex(where: { $0.id == conversationID }) else { continue }
+                workspaces[wIndex].projects[pIndex].conversations[cIndex].planExpanded.toggle()
+                schedulePersist()
+                return
+            }
+        }
+    }
+
     private func mutateTask(_ taskID: String, _ mutate: (inout WorkTask) -> Void) {
         guard let index = tasks.firstIndex(where: { $0.id == taskID }) else { return }
         mutate(&tasks[index])
@@ -1888,6 +2132,27 @@ final class AssistantWorkspaceStore: ObservableObject {
     /// 会话内任务（原型 sessionTasks）。
     func sessionTasks(for conversation: Conversation, in projectID: String) -> [WorkTask] {
         tasks.filter { $0.config.projectID == projectID && $0.config.sessionID == conversation.id }
+    }
+
+    /// 会话是 Work 的导航单元：侧栏与标题都读这一份聚合状态。
+    /// 枚举本身不带文案，标签由视图按当前语言渲染。
+    enum SessionPhase {
+        case draft, running, done, attention, stopped
+    }
+
+    func sessionPhase(for conversationID: String, in projectID: String) -> SessionPhase {
+        let sessionTasks = tasks.filter {
+            $0.config.projectID == projectID && $0.config.sessionID == conversationID
+        }
+        guard !sessionTasks.isEmpty else { return .draft }
+        if sessionTasks.contains(where: {
+            $0.status == .running || $0.status == .pending || $0.status == .paused
+        }) { return .running }
+        if sessionTasks.contains(where: { $0.status == .partial }) { return .attention }
+        if sessionTasks.contains(where: { $0.status == .cancelled || $0.status == .interrupted }) {
+            return .stopped
+        }
+        return .done
     }
 
     /// 同项目的全部任务（任务记录按项目聚合；原型 renderInbox）。

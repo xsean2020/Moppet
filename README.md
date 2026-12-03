@@ -133,6 +133,7 @@ swift run Moppet --brain-smoke         # 226 项 agent 断言，约 3s
 # ── 作为 MCP 服务器 ────────────────────────────────────
 swift run Moppet --mcp                 # stdio（Claude Code / Cursor 常用）
 swift run Moppet --mcp-http 8765       # 回环 HTTP（只绑 127.0.0.1）
+swift run Moppet --mcp-client http://host:port/mcp  # 反向：连一个 HTTP MCP 服务器，列出工具
 
 # ── 无头 agent（codex exec 等价）───────────────────────
 swift run Moppet --brain-exec "清理浏览器缓存并报告"        # 删除操作→拒绝
@@ -405,7 +406,8 @@ flowchart LR
 | `~/.moppet/ai-keys.json` | 各厂商 / 各 profile 的 API key 与订阅 token | 0600 |
 | `~/.moppet/ai-providers.json` | 自定义 Provider（可手编） | 0600 |
 | `~/.moppet/brain/sessions/*.jsonl` | 会话 rollout（可 resume） | 0600 |
-| `~/.moppet/brain/mcp.json` | Brain 接的外部 MCP 服务器 | 0600 |
+| `~/.moppet/brain/mcp.json` | Brain 接的外部 stdio MCP 服务器 | 0600 |
+| `~/.moppet/brain/mcp-http.json` | 能力页的 HTTP MCP 服务器（`{ "name": { "url": "…" } }`） | 0600 |
 | `~/.moppet/brain/persona.md` | 宠物人格（系统提示词第一段） | — |
 | `~/.moppet/brain/size-cache.json` | 测量缓存（5000 条 / 3 天 TTL） | — |
 | `~/.config/moppet/whitelist` | 永不删除的 glob（每行一条） | — |
@@ -425,6 +427,18 @@ flowchart LR
 ```
 
 裸命令名（`npx` / `uvx`）会按 PATH 解析；命令写错或服务器崩溃不会拖住整轮对话（请求有超时，进程退出即失败未决调用）。
+</details>
+
+<details>
+<summary><b>示例：<code>mcp-http.json</code>（能力页连的 HTTP MCP 服务器）</b></summary>
+
+```json
+{
+  "clickhouse": { "url": "http://192.168.0.18:38080/mcp" }
+}
+```
+
+助手 → MCP 服务器页的「连接 / 测试配置」会走真实的 Streamable HTTP 握手（`initialize` + `tools/list`），支持 SSE 与协议修订协商；命令行可用 `Moppet --mcp-client <url>` 先验证地址与服务端。
 </details>
 
 <details>
@@ -642,6 +656,7 @@ swift run Moppet --smoke          # 237 assertions, no files touched
 swift run Moppet --brain-smoke    # 226 assertions
 swift run Moppet --mcp            # MCP over stdio
 swift run Moppet --mcp-http 8765  # MCP over loopback HTTP
+swift run Moppet --mcp-client http://host:port/mcp   # connect to an HTTP MCP server, list its tools
 swift run Moppet --brain-exec "clean my browser caches" --yes   # headless agent
 ```
 

@@ -2433,6 +2433,20 @@ enum SmokeTest {
                    && dryBatch.notes.count == 1 && !dryBatch.notes[0].isEmpty
                    && dryBatch.appliedCount == 0,
                    "steps=\(dryBatch.steps.count) notes=\(dryBatch.notes)")
+            let stages: [NetworkOptimizer.BatchProgress] = [
+                .init(phase: .preparing, total: 3),
+                .init(phase: .baseline, completed: 3, total: 3),
+                .init(phase: .applying, completed: 1, total: 3),
+                .init(phase: .verifying, completed: 1, total: 3),
+                .init(phase: .measuring, completed: 4, total: 4),
+                .init(phase: .deciding, completed: 3, total: 3),
+                .init(phase: .done, total: 3),
+            ]
+            let fractions = stages.map(\.fraction)
+            expect("net one-click: progress bar advances monotonically to 100%",
+                   zip(fractions, fractions.dropFirst()).allSatisfy { $0 < $1 }
+                   && fractions.last == 1,
+                   "\(fractions)")
 
             // 16. P3 — nettop CSV parsing. macOS 26 emits CSV, not the JSON
             //     the design doc assumed; the sample below is a captured real
@@ -5548,10 +5562,12 @@ enum SmokeTest {
                        navigation.notified,
                        "showChat did not publish .moppetNavigateChat")
 
+#if DEBUG
                 for (name, passed) in runAssistantNavigationDrive() {
                     expect("capabilities: mounted \(name)", passed,
                            "hosted Back/Use navigation did not reach the expected page/selection")
                 }
+#endif
 
                 let toggled = skills.setEnabled("release-notes", true)
                 let persisted = (try? Data(contentsOf: skillsFile))
@@ -5588,6 +5604,11 @@ enum SmokeTest {
                        stdioKey == "demo-stdio"
                            && mcp.servers.contains { $0.id == "demo-http" && $0.state == .disconnected },
                        "key=\(stdioKey), entries=\(mcp.servers.map(\.id).joined(separator: ","))")
+                // HTTP 不再是「仅展示」：传输已接入，工具 schema 摘要与 stdio 同口径。
+                let httpProbe = MCPCapabilityCenter.debugHTTPTransportProbe()
+                expect("capabilities: HTTP MCP transport is wired and shares the tool schema summary",
+                       httpProbe.transport && httpProbe.schema == "{ database }",
+                       "transport=\(httpProbe.transport), schema=\(httpProbe.schema)")
                 mcp.remove(id: httpKey)
                 let httpAfterRemove = (try? Data(contentsOf: httpFile))
                     .flatMap { try? JSONDecoder().decode([String: MCPCapabilityCenter.HTTPEndpoint].self, from: $0) }
@@ -5668,6 +5689,7 @@ enum SmokeTest {
 
     /// Drive the closures registered by real mounted Back/Use buttons. Ordinary
     /// previews remain inert; this opt-in host never starts chat services.
+#if DEBUG
     @MainActor
     private static func runAssistantNavigationDrive() -> [(String, Bool)] {
         let overrides = (
@@ -5792,6 +5814,7 @@ enum SmokeTest {
                         && probe.selectedSkillID == "daily-plan" && skills.pendingSkillID.isEmpty))
         return results
     }
+#endif
 
     /// Orphan candidates for the trash drives: both sit in .pet-protected
     /// home categories, so the safety guard refuses them with NO filesystem

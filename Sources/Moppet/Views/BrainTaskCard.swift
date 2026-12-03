@@ -117,3 +117,11 @@ struct BrainTaskCard: View {
         }
     }
 }
+
+/// PERF: 任务卡只在任务/阶段迁移时变化；父视图（Composer 每次按键、
+/// 流式每帧）重求值时用值比较短路，避免整行重建。onCancel 是动作不是状态。
+extension BrainTaskCard: Equatable {
+    static func == (lhs: BrainTaskCard, rhs: BrainTaskCard) -> Bool {
+        lhs.task == rhs.task && lhs.stage == rhs.stage
+    }
+}

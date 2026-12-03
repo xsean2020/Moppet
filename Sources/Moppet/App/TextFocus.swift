@@ -21,23 +21,77 @@ import AppKit
 @MainActor
 enum TextFocus {
 
+    /// Requests that were dropped because foreground/key status changed
+    /// between scheduling and delivery. Useful for the `--probe-imk` check.
+    private(set) static var deferredCount = 0
+
+    /// Latest request wins. Without this, a slow 3 s poll from an earlier
+    /// `onAppear` could still fire long after a newer focus target appeared
+    /// (or after the user switched apps), opening an IMK session in the
+    /// background — exactly the two diagnostics above.
+    private static var token: UInt64 = 0
+
     /// Calls `focus` as soon as `isReady()` is true, polling every 50ms for
     /// ~3s. Gives up silently after that: a user who switched away mid-open
     /// will click the field themselves, and stealing focus later would be
     /// worse than not focusing at all.
+    ///
+    /// Returns a cancellation closure so callers can retire a pending request
+    /// when their window closes.
+    @discardableResult
     static func whenReady(_ isReady: @escaping () -> Bool,
                           attempts: Int = 60,
-                          _ focus: @escaping () -> Void) {
-        func attempt(_ remaining: Int) {
-            if isReady() {
-                focus()
+                          _ focus: @escaping () -> Void) -> () -> Void {
+        token &+= 1
+        let mine = token
+        let center = NotificationCenter.default
+        var cancelled = false
+        var observer: NSObjectProtocol?
+
+        func cancel() {
+            guard !cancelled else { return }
+            cancelled = true
+            if let observer { center.removeObserver(observer) }
+        }
+
+        // Losing foreground invalidates every pending focus request: firing
+        // after that point is what produces the IMK mach-port error.
+        observer = center.addObserver(
+            forName: NSApplication.didResignActiveNotification,
+            object: nil, queue: .main
+        ) { _ in
+            Task { @MainActor in cancel() }
+        }
+
+        func deliver() {
+            guard !cancelled, mine == token, isReady() else {
+                deferredCount += 1
+                cancel()
                 return
             }
-            guard remaining > 0 else { return }
+            cancel()
+            focus()
+        }
+
+        func attempt(_ remaining: Int) {
+            guard !cancelled, mine == token else { cancel(); return }
+            if isReady() {
+                // One extra turn: AppKit installs the key window's responder
+                // chain in the transaction that makes it key. Focusing in
+                // that same transaction is "too early" for IMK even though
+                // `isActive` and `isKeyWindow` already read true.
+                DispatchQueue.main.async {
+                    deliver()
+                }
+                return
+            }
+            guard remaining > 0 else { cancel(); return }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
                 attempt(remaining - 1)
             }
         }
+
         attempt(attempts)
+        return cancel
     }
 }

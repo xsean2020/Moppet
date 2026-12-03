@@ -9,7 +9,7 @@ struct MoppetApp: App {
     // restore background services before their offscreen window has rendered.
     static let isOffscreenRenderProbe: Bool = {
         let flags: Set<String> = ["--probe-render", "--probe-window", "--probe-home",
-                                  "--probe-sidebar", "--probe-analyze-render"]
+                                  "--probe-sidebar", "--probe-analyze-render", "--probe-a2ui"]
         return !flags.isDisjoint(with: CommandLine.arguments)
     }()
 
@@ -21,12 +21,13 @@ struct MoppetApp: App {
 
         // Flag hardening: a typo'd headless flag used to fall through to a
         // FULL GUI launch (pet panel + persisted MCP HTTP listener).
-        let knownFlags: Set<String> = ["--smoke", "--brain-smoke", "--mcp", "--mcp-http",
+        let knownFlags: Set<String> = ["--smoke", "--brain-smoke", "--mcp", "--mcp-http", "--mcp-client",
                                        "--brain-exec", "--yes", "--probe-floater",
                                        "--probe-models", "--probe-pet-bubble",
                                        "--probe-pet-panel", "--probe-pet-scale",
                                        "--probe-imk", "--probe-analyze",
                                        "--probe-analyze-render", "--probe-render", "--probe-sidebar", "--probe-home",
+                                       "--probe-a2ui",
                                        "--net-probe",
                                        "--samples", "--hosts", "--json", "--throughput", "--jobs",
                                        "--compare", "--run", "--rounds", "--control-ip", "--no-record",
@@ -35,6 +36,7 @@ struct MoppetApp: App {
                                        "--processes", "--interval", "--app-path",
                                        "--weekday", "--hour",
                                        "--route-perf", "--win-debug", "--scheduled-clean",
+                                       "--probe-imk", "--probe-chat-send",
                                        "--probe-pet-shot", "--probe-window", "--spin"]
         let args = CommandLine.arguments
         // A bare "--" is the conventional separator (`swift run Moppet -- --smoke`)
@@ -145,6 +147,15 @@ struct MoppetApp: App {
         }
         // LaunchAgent entry: the scheduled safe clean. Runs headless, records
         // to history with source .scheduled, exits.
+        // A2UI 卡片按钮样式验收：`--probe-a2ui <png> [light|dark] [width]`
+        if let index = args.firstIndex(of: "--probe-a2ui") {
+            let output = args.count > index + 1 ? args[index + 1] : "/tmp/moppet-a2ui.png"
+            let appearance = args.count > index + 2 ? args[index + 2] : "light"
+            let width = args.count > index + 3 ? (Double(args[index + 3]) ?? 640) : 640
+            Task { @MainActor in
+                A2UIRenderProbe.run(outputPath: output, appearance: appearance, width: width)
+            }
+        }
         if args.contains("--scheduled-clean") {
             Scheduler.runScheduledClean()
         }
@@ -157,6 +168,17 @@ struct MoppetApp: App {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
                     WindowRouter.shared.showChat()
                 }
+            }
+            // Observable evidence for the IMK/TSM focus race: any focus
+            // request that arrived after foreground/key state changed is
+            // dropped by TextFocus instead of opening an IMK session from
+            // a background context.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) {
+                let responder = NSApp.keyWindow?.firstResponder
+                    .map { String(describing: type(of: $0)) } ?? "none"
+                print("probe-imk: deferredFocus=\(TextFocus.deferredCount) "
+                      + "keyWindow=\(NSApp.keyWindow?.identifier?.rawValue ?? "none") "
+                      + "firstResponder=\(responder)")
             }
         }
         // Pet bubble sizing probe: measures real laid-out heights.
@@ -339,6 +361,23 @@ struct MoppetApp: App {
             }
             BrainExec.run(prompt: args[index + 1])
         }
+        // Foreground HTTP MCP client: `Moppet --mcp-client <url>` runs the same
+        // Streamable HTTP handshake the capabilities page uses, prints the tool
+        // list and exits — the quickest way to tell a bad address from a bad
+        // server without opening the UI.
+        if let index = args.firstIndex(of: "--mcp-client") {
+            guard index + 1 < args.count, !args[index + 1].hasPrefix("--") else {
+                FileHandle.standardError.write(Data("error: --mcp-client needs a URL\n".utf8))
+                exit(2)
+            }
+            let url = args[index + 1]
+            // Same shape as the server flags below: park on the dispatch loop
+            // instead of blocking the main thread, or the client task can't run.
+            Task {
+                exit(await MCPHTTPClient.runCLI(url: url))
+            }
+            dispatchMain()
+        }
         // Foreground HTTP MCP server: `Moppet --mcp-http [port]`
         if let index = args.firstIndex(of: "--mcp-http") {
             var port = MCPHTTPServer.defaultPort
@@ -491,7 +530,7 @@ extension Notification.Name {
 
 enum Route: String, Hashable, CaseIterable, Identifiable {
     case dashboard, clean, orphans, uninstall, optimize, startup, analyze, status,
-         purge, slim, hogs, largeFiles, history, skillsMcp, network, settings
+         purge, slim, hogs, largeFiles, history, tasks, skillsMcp, network, settings
 
     var id: String { rawValue }
 
@@ -512,6 +551,7 @@ enum Route: String, Hashable, CaseIterable, Identifiable {
         case .largeFiles: L("Large Files")
         case .orphans: L("Orphans")
         case .history: L("History")
+        case .tasks: PrototypeShell.text("Task Records", "任务记录")
         case .skillsMcp: PrototypeShell.text("Skills & MCP", "Skills 与 MCP")
         case .network: L("Network")
         case .settings: L("Settings")
@@ -537,6 +577,8 @@ enum Route: String, Hashable, CaseIterable, Identifiable {
         case .largeFiles: "doc.text.magnifyingglass"
         case .orphans: "tray"
         case .history: "clock.arrow.circlepath"
+        case .tasks: "list.bullet.rectangle"
+        case .tasks: "doc.badge.clock"
         case .network: "wifi"
         case .skillsMcp: "puzzlepiece.extension"
         case .settings: "gearshape"
@@ -553,6 +595,7 @@ enum Route: String, Hashable, CaseIterable, Identifiable {
         case .analyze: PrototypeShell.text("Disk Analysis", "磁盘分析")
         case .slim: PrototypeShell.text("App Slimming", "应用瘦身")
         case .history: PrototypeShell.text("Operation History", "操作历史")
+        case .tasks: PrototypeShell.text("Task Records", "任务记录")
         case .network: PrototypeShell.text("Network Diagnostics", "网络诊断")
         default: title
         }
@@ -731,6 +774,10 @@ struct RootView: View {
             LargeFilesView(onClose: backToDashboard)
         case .history:
             HistoryView(onClose: backToDashboard)
+        case .tasks:
+            TaskRecordsView(onClose: backToDashboard)
+        case .tasks:
+            TaskRecordsView(onClose: backToDashboard)
         case .network:
             NetworkView(onClose: backToDashboard)
         case .skillsMcp:

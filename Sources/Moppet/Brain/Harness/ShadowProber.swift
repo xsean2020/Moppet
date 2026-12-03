@@ -100,6 +100,8 @@ enum ShadowProber {
                     return ""
                 case .textDelta:
                     continue
+                case .reasoningDelta:
+                    continue
                 }
             }
         } catch {

@@ -9,37 +9,43 @@ extension AssistantView {
 
     var displayItems: [BrainResponseItem] { preview?.items ?? brain.displayItems() }
     var displayIsWorking: Bool { preview?.isWorking ?? brain.isRunning }
-    var displayStreamingText: String { preview?.streamingText ?? brain.streamingText }
     var displayError: String? { preview.map(\.lastError) ?? brain.lastError }
 
     var transcript: some View {
         ScrollViewReader { proxy in
             ZStack(alignment: .bottomTrailing) {
-                GeometryReader { geometry in
-                    ScrollView {
-                        // LazyVStack（A5）：长会话恢复（60+ rollout）时全部
-                        // 气泡一次性实例化+布局是主要卡顿源。前置条件已齐：
-                        // A2 稳定行 id（视图复用与 scrollTo 锚点）、A3 气泡
-                        // Equatable 隔离（非可视区行身份比较 O(1)）。
-                        // 保留 spacing/align 与原 VStack 一致。
-                        LazyVStack(spacing: 14) {
-                            if showsWelcome {
-                                assistantWelcome
-                            } else {
-                                brainTranscript
-                            }
-                            Color.clear.frame(height: 1)
-                                .id("brain-bottom")
-                                .onAppear { autoFollow = true }
-                                .onDisappear { autoFollow = false }
+                ScrollView {
+                    // LazyVStack（A5）：长会话恢复（60+ rollout）时全部
+                    // 气泡一次性实例化+布局是主要卡顿源。前置条件已齐：
+                    // A2 稳定行 id（视图复用与 scrollTo 锚点）、A3 气泡
+                    // Equatable 隔离（非可视区行身份比较 O(1)）。
+                    // 保留 spacing/align 与原 VStack 一致。
+                    LazyVStack(spacing: 14) {
+                        if showsWelcome {
+                            assistantWelcome
+                        } else {
+                            brainTranscript
                         }
-                        .frame(maxWidth: assistantColumnWidth)
-                        .frame(minHeight: max(0, geometry.size.height - 40),
-                               alignment: showsWelcome ? .center : .top)
-                        .frame(maxWidth: .infinity)
-                        .padding(.horizontal, 20)
-                        .padding(.vertical, 16)
+                        Color.clear.frame(height: 1)
+                            .id("brain-bottom")
+                            .onAppear { autoFollow = true }
+                            .onDisappear { autoFollow = false }
                     }
+                    .frame(maxWidth: assistantColumnWidth)
+                    // PERF: no ancestor GeometryReader. `onGeometryChange`
+                    // below reads the ScrollView's own viewport once per
+                    // actual size change, so the scrolling subtree is laid
+                    // out once instead of twice per body evaluation.
+                    .frame(minHeight: max(0, transcriptViewportHeight - 40),
+                           alignment: showsWelcome ? .center : .top)
+                    .frame(maxWidth: .infinity)
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 16)
+                }
+                .onGeometryChange(for: CGFloat.self) { proxy in
+                    proxy.size.height
+                } action: { height in
+                    transcriptViewportHeight = height
                 }
                 if !autoFollow {
                     Button {
@@ -75,10 +81,6 @@ extension AssistantView {
                 }
             }
             .onChange(of: displayItems.count) { _, _ in scrollToLatest(proxy) }
-            .onChange(of: displayStreamingText) { _, newValue in
-                guard !newValue.isEmpty else { return }
-                if autoFollow { proxy.scrollTo("brain-streaming", anchor: .bottom) }
-            }
         }
     }
 
@@ -138,8 +140,27 @@ extension AssistantView {
         }
     }
 
+    /// PERF: 流式期间每个 token 都调 scrollTo 会强制整个 LazyVStack 重新布局，
+    /// 是长回答掉帧/滚动抖动的直接原因。限速到 ~8 Hz，外加一次 trailing
+    /// 补位——token 停下来后仍能精确落到最新文本的底端。
+    private func throttledStreamFollow(_ proxy: ScrollViewProxy) {
+        guard autoFollow else { return }
+        let now = Date()
+        if now.timeIntervalSince(lastStreamFollow) >= 0.12 {
+            lastStreamFollow = now
+            proxy.scrollTo("brain-streaming", anchor: .bottom)
+        }
+        streamFollowTask?.cancel()
+        streamFollowTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 140_000_000)
+            guard !Task.isCancelled, autoFollow else { return }
+            proxy.scrollTo("brain-streaming", anchor: .bottom)
+            lastStreamFollow = Date()
+        }
+    }
+
     private var showsWelcome: Bool {
-        displayItems.isEmpty && displayStreamingText.isEmpty && displayError == nil && notices.isEmpty
+        displayItems.isEmpty && !hasStreamingText && displayError == nil && notices.isEmpty
             && !displayIsWorking && !store.scheduler.hasActive && store.scheduler.tasks.isEmpty
             && store.scheduler.pendingPerson.isEmpty
             && (preview != nil || TaskLedger.shared.unacknowledgedCount == 0)
@@ -153,8 +174,14 @@ extension AssistantView {
         if activityGroups.count > 1 {
             activityBulkBar
         }
-        ForEach(displayRows) { row in
-            transcriptRow(row)
+        // 一次快照、一次投影：`isConsecutiveAssistantMessage` 原先每一行
+        // 气泡都重新调用 `displayItems`（itemsLock + @Observable 读 + 全量
+        // 缓冲比较），布局期间每行重入一次会把主线程拖进反复重算（实测
+        // 94% CPU / 转圈）。行内容只依赖这两份局部快照。
+        let items = displayItems
+        let rows = projectionStore.rows(for: items)
+        ForEach(rows) { row in
+            transcriptRow(row, items: items)
                 .id(row.id)
         }
         if !store.scheduler.tasks.isEmpty {
@@ -169,42 +196,20 @@ extension AssistantView {
                 stage: store.scheduler.stage(of: task),
                 onCancel: { store.scheduler.cancelTask(id: task.id) }
             )
+            .equatable()
         }
         ForEach(store.scheduler.pendingPerson) { message in
             pendingPersonRow(message)
         }
-        if !displayStreamingText.isEmpty {
-            if displayIsWorking {
-                streamingBubble(displayStreamingText)
-                    .id("brain-streaming")
-            } else {
-                // D2：流式→完成切换加过渡——虚线流式卡被成品气泡替换时
-                // 直接跳变，动画让「回答完成」有落定的视觉句点。
-                markdownBubble(displayStreamingText)
-                    .transition(.opacity)
+        AssistantStreamingSection(
+            brain: brain,
+            preview: preview,
+            thinkingStartedAt: thinkingStartedAt,
+            onTextPresenceChange: { hasStreamingText = $0 },
+            onStreamingUpdate: {
+                if let proxy = scrollProxy { throttledStreamFollow(proxy) }
             }
-        } else if displayIsWorking {
-            HStack(spacing: 8) {
-                ProgressView().controlSize(.small)
-                Text(PrototypeShell.text("Thinking…", "正在思考…"))
-                    .font(Airi.footnoteFont)
-                    .foregroundStyle(PrototypeShell.muted)
-                // R3：等待超过 5s 显示耗时——长思考不再像卡死。
-                if let started = thinkingStartedAt {
-                    TimelineView(.periodic(from: .now, by: 1)) { context in
-                        let elapsed = Int(context.date.timeIntervalSince(started))
-                        if elapsed >= 5 {
-                            Text("· \(elapsed)s")
-                                .font(Airi.caption2Font.monospacedDigit())
-                                .foregroundStyle(PrototypeShell.muted.opacity(0.8))
-                        }
-                    }
-                }
-                Spacer(minLength: 0)
-            }
-            .padding(12)
-            .id("brain-streaming")
-        }
+        )
         if let error = displayError {
             let cancelled = error == BrainAgent.cancelledError
             Label(cancelled ? L("Turn cancelled") : error,
@@ -213,13 +218,41 @@ extension AssistantView {
                 .foregroundStyle(cancelled ? Airi.neutral500 : Airi.danger)
                 .id("brain-error")
         }
+        // 审批内联在对话流里（不弹窗）：做出选择后 ApprovalCenter.pending
+        // 清空，卡片自动消失，队列里被阻塞的回合继续。
+        if let request = ApprovalCenter.shared.pending {
+            ApprovalSheet(request: request,
+                          sourceLabel: assistantSourceLabel(request.source))
+                .background(Airi.cardBackground,
+                            in: RoundedRectangle(cornerRadius: Airi.radiusCard,
+                                                 style: .continuous))
+                .id("brain-approval")
+            // P0-7：排队可见性——之前只看得到当前这一张，“还有 N 个”无从得知。
+            if ApprovalStore.shared.queuedCount > 0 {
+                Text(String(format: L("还有 %lld 个待审批"), ApprovalStore.shared.queuedCount))
+                    .font(Airi.caption2Font)
+                    .foregroundStyle(Airi.neutral500)
+            }
+            // P0-7：切会话后旧审批仍在队列里等回答——若它属于别的会话，
+            // 明确标出，避免在新会话里误批旧会话的破坏性动作。
+            // （dismiss 落地后主 agent 的旧审批在切会话时即被否决，这条
+            // 警告退化为安全网，只针对跨会话继续跑的任务子 agent 审批。）
+            if let requestSessionID = ApprovalStore.shared.sessionID(for: request),
+               requestSessionID != store.currentSessionID {
+                Label(L("该审批属于另一个会话，批准前请确认。"),
+                      systemImage: "exclamationmark.triangle.fill")
+                    .font(Airi.caption2Font)
+                    .foregroundStyle(Airi.warning)
+            }
+        }
         ForEach(notices) { item in
             noticeCard(item)
         }
     }
 
     @ViewBuilder
-    private func transcriptRow(_ row: AssistantTranscriptRow) -> some View {
+    private func transcriptRow(_ row: AssistantTranscriptRow,
+                               items: [BrainResponseItem]) -> some View {
         switch row.content {
         case .activity(let group):
             AssistantActivityRow(
@@ -234,8 +267,10 @@ extension AssistantView {
                 },
                 openOutputs: $expandedActivityResults,
                 forceOpenResults: assistantActivityResultsForcedOpen)
+                // PERF: 活动组数据在流式期间不变；父 body 重求值时直接短路。
+            .equatable()
         case .item(let index, let item):
-            brainBubble(item, index: index)
+            brainBubble(item, index: index, items: items)
                 .overlay {
                     // 定位落点：短暂描一圈主色，长会话里一眼认出跳到了哪。
                     if highlightedAnchor == row.id {
@@ -267,13 +302,14 @@ extension AssistantView {
     }
 
     @ViewBuilder
-    private func brainBubble(_ item: BrainResponseItem, index: Int) -> some View {
+    private func brainBubble(_ item: BrainResponseItem, index: Int,
+                             items: [BrainResponseItem]) -> some View {
         switch item {
         case .message(let role, let content):
             if role == "user" {
                 userBubble(content, provenance: nil)
             } else {
-                markdownBubble(content, showHeader: !isConsecutiveAssistantMessage(at: index))
+                markdownBubble(content, showHeader: !isConsecutiveAssistantMessage(at: index, in: items))
             }
         case .reasoning:
             // 连续活动已被投影折叠成 AssistantActivityRow；这两条分支只在
@@ -339,38 +375,16 @@ extension AssistantView {
 
     /// R2 连续助手消息：上一条 item 也是助手正文 ⇒ 本气泡省略作者头部。
     /// 中间夹了活动分组（工具调用）时不算连续——分组本身就是视觉分隔。
-    private func isConsecutiveAssistantMessage(at index: Int) -> Bool {
-        guard index > 0, index < displayItems.count + 1 else { return false }
-        if case .message(let prevRole, _) = displayItems[index - 1], prevRole != "user" {
+    ///
+    /// 传入调用方已经取好的快照：这个方法在布局期间按行调用，之前每行
+    /// 重新读 `displayItems`（锁 + @Observable + 全量比较）会被布局循环放大。
+    private func isConsecutiveAssistantMessage(at index: Int,
+                                               in items: [BrainResponseItem]) -> Bool {
+        guard index > 0, index < items.count + 1 else { return false }
+        if case .message(let prevRole, _) = items[index - 1], prevRole != "user" {
             return true
         }
         return false
-    }
-
-    private func streamingBubble(_ text: String) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            PacedStreamingText(text: text)
-            HStack(spacing: 3) {
-                ForEach(0..<3, id: \.self) { _ in
-                    Circle()
-                        .fill(Airi.neutral400)
-                        .frame(width: 4, height: 4)
-                        .opacity(0.5)
-                }
-                Text(L("writing"))
-                    .font(Airi.caption2Font)
-                    .foregroundStyle(Airi.neutral500)
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(PrototypeShell.surface.opacity(0.8))
-                .strokeBorder(Airi.primary.opacity(0.3), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
-        )
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func planCard(_ steps: [BrainPlanStep]) -> some View {
@@ -710,7 +724,7 @@ extension AssistantView {
                 ForEach(welcomeSuggestions, id: \.self) { prompt in
                     Button {
                         draft = prompt
-                        inputFocused = true
+                        focusChatComposer()
                     } label: {
                         HStack(spacing: 14) {
                             Text(prompt)
@@ -911,14 +925,20 @@ extension AssistantView {
             }
             return previewWorkConfigurations[conversationID] ?? AssistantWorkConfiguration()
         }
-        // Conversation-scoped settings win. A project's last-used configuration
-        // is the fallback for conversations that have no stored presentation
-        // yet (new conversations, upgrades, restarts). Finally, use the
-        // in-memory selection: Work settings can be edited before a project or
-        // conversation exists, and returning a fresh default here discarded
-        // that edit — the picker then snapped back on the next render.
-        if let conversation = wsStore.activeConversation,
-           let saved = AssistantWorkPresentationStore.load(conversationID: conversation.id) {
+        return resolveWorkConfiguration(for: wsStore.activeConversation?.id)
+    }
+
+    /// 配置读取的唯一真相源解析（P1-2 状态收敛）：原来散在各处的四级回退
+    /// 收进这一个函数，顺序固定——会话级呈示记录 → 项目级上次配置 →
+    /// 内存中的当前选择。注意末级返回 workConfiguration 而不是全新默认
+    /// 值：Work 设置可能在项目/会话出现前就被改过，返回全新默认值会把
+    /// 刚改的值弹回（旧 bug）。
+    /// 与 restoreWorkConfiguration(for:) 的区别是末级：切换会话时恢复用
+    /// 全新默认值（不把上个会话的配置漏进新会话），读取时用内存当前值。
+    /// 两处不要合并。本函数在 body 求值里被反复调用，不得记日志/做 IO。
+    func resolveWorkConfiguration(for conversationID: String?) -> AssistantWorkConfiguration {
+        if let conversationID,
+           let saved = AssistantWorkPresentationStore.load(conversationID: conversationID) {
             return saved
         }
         if let saved = wsStore.activeProject?.modelConfiguration {
@@ -1293,7 +1313,7 @@ extension AssistantView {
                 "Unknown Work command: \(command). Available: /new, /cd, /pwd, /diff, /skill.",
                 "未知 Work 命令：\(command)。可用命令：/new、/cd、/pwd、/diff、/skill。"))
         }
-        inputFocused = true
+        focusChatComposer()
     }
 
     private func changeWorkDirectory(_ argument: String) {
@@ -1362,7 +1382,7 @@ extension AssistantView {
                 "Selected \(skill.name) for this Work conversation. Selection is saved only; the live Work runtime does not apply skill instructions yet.",
                 "已为当前 Work 对话选择 \(skill.name)。仅保存选择，真实 Work 运行时暂不应用 Skill 指令。"))
         }
-        inputFocused = true
+        focusChatComposer()
     }
 
     func slashPalette(workspaceMode: Bool) -> some View {
@@ -1379,7 +1399,7 @@ extension AssistantView {
                     } else {
                         draft = command.name + " "
                     }
-                    inputFocused = true
+                    focusChatComposer()
                 } label: {
                     HStack(spacing: 8) {
                         PrototypeIcon(name: .code, size: 13)

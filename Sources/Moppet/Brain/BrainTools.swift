@@ -13,6 +13,116 @@ enum BrainTools {
         let risk: BrainToolRisk
     }
 
+    // MARK: - Execution policy (codex tools/registry.rs + parallel.rs)
+
+    /// Codex's `supports_parallel_tool_calls()` defaults to false and only
+    /// read-only handlers opt in; mutating calls take the write gate and run
+    /// in model order. Moppet follows the same rule instead of firing every
+    /// call in a turn concurrently: shell/apply_patch/plan and every external
+    /// MCP tool stay serial, while safe reads may overlap.
+    private static let parallelSafeToolNames: Set<String> = [
+        "read_file", "view_image", "exec_command", "write_stdin",
+        "list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource",
+    ]
+
+    static func supportsParallel(_ name: String) -> Bool {
+        if parallelSafeToolNames.contains(name) { return true }
+        if ToolRegistry.tools.contains(where: { $0.name == name && !$0.destructive }) { return true }
+        return false
+    }
+
+    /// MCP servers rarely publish `annotations.readOnlyHint` (ClickHouse's
+    /// list_tables/run_select_query do not), so classify obvious read verbs
+    /// by name as well. Anything unrecognized stays gated.
+    private static let readOnlyMCPVerbs = [
+        "list_", "describe_", "get_", "show_", "read_", "search_",
+        "query_", "select_", "explain_", "count_", "fetch_",
+    ]
+
+    static func isReadOnlyMCPTool(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        if readOnlyMCPVerbs.contains(where: { lower.hasPrefix($0) }) { return true }
+        return lower.contains("select_query") || lower.hasSuffix("_list")
+    }
+
+    /// Plan mode is read-only until the user switches to another approval
+    /// mode. Shell/exec are allowed for inspection but not for writes.
+    private static func isMutatingCall(_ call: BrainToolCall) -> Bool {
+        switch call.name {
+        case "apply_patch", "write_stdin":
+            return true
+        case "shell", "exec_command":
+            let args = BrainAgent.parseArgs(call.argumentsJSON) ?? [:]
+            let command = (args["command"] as? String) ?? (args["cmd"] as? String) ?? ""
+            return BrainSandbox.involvesDeletion(command)
+                || command.contains(">") || command.contains("tee ")
+                || command.contains("mkdir") || command.contains("touch")
+        default:
+            if call.name.hasPrefix("mcp__") {
+                let parts = call.name.components(separatedBy: "__")
+                return !isReadOnlyMCPTool(parts.dropFirst(2).joined(separator: "__"))
+            }
+            return ToolRegistry.tool(named: call.name)?.destructive == true
+        }
+    }
+
+    /// Codex budgets model-facing tool output at 10k tokens (4 bytes/token)
+    /// with a 1.2x allowance for the truncation markup. Keep that discipline
+    /// here so an unbounded MCP result cannot crowd the context window; the
+    /// raw output is still emitted to the UI/rollout by BrainAgent.
+    static let modelOutputByteBudget = 10_000 * 4
+
+    static func budgetedModelOutput(_ output: String) -> String {
+        // Image results are re-encoded as image items; a truncated base64
+        // data URL would be corrupt, so they are exempt from the text budget.
+        if output.hasPrefix("image:data:image/") { return output }
+        let budget = modelOutputByteBudget
+        let bytes = output.utf8.count
+        guard bytes > budget else { return output }
+
+        // 只留开头会把最关键的失败原因（错误行、退出码、汇总）砍掉，所以首尾
+        // 各留一段；中间省略多少字节写清楚，模型才知道「还有内容」。
+        // 真正无损的压缩由 BrainOutputCompactor 异步完成。
+        let tailBudget = budget / 3
+        let head = utf8Prefix(output, bytes: budget - tailBudget)
+        let tail = utf8Suffix(output, bytes: tailBudget)
+        let omitted = bytes - head.utf8.count - tail.utf8.count
+        return """
+        Warning: truncated tool output (original bytes: \(bytes), omitted middle: \(omitted) bytes)
+        \(head)
+        … [truncated] …
+        \(tail)
+        """
+    }
+
+    /// 按 UTF-8 字节取开头，不切断标量。
+    static func utf8Prefix(_ text: String, bytes: Int) -> String {
+        guard bytes > 0 else { return "" }
+        var used = 0
+        var end = text.startIndex
+        for index in text.indices {
+            let width = String(text[index]).utf8.count
+            if used + width > bytes { break }
+            used += width
+            end = text.index(after: index)
+        }
+        return String(text[text.startIndex..<end])
+    }
+
+    /// 按 UTF-8 字节取结尾，不切断标量。
+    static func utf8Suffix(_ text: String, bytes: Int) -> String {
+        guard bytes > 0 else { return "" }
+        var used = 0
+        var start = text.endIndex
+        for index in text.indices.reversed() {
+            let width = String(text[index]).utf8.count
+            if used + width > bytes { break }
+            used += width
+            start = index
+        }
+        return String(text[start..<text.endIndex])
+    }
+
     // MARK: - Specs (Codex tool surface)
 
     static let shellSpec = Spec(
@@ -331,7 +441,7 @@ enum BrainTools {
             ))
         }
         if let workScope {
-            specs.removeAll { !WorkCodingScope.allowedToolNames.contains($0.name) }
+            specs.removeAll { !workScope.allowsTool($0.name) }
         }
         return specs
     }
@@ -341,7 +451,7 @@ enum BrainTools {
     struct Context {
         var turn: BrainTurnContext
         var workspaceRoot: URL
-        var mcpClients: [String: BrainMCPClient] = [:]
+        var mcpClients: [String: any BrainMCPTransport] = [:]
         var plan: BrainPlan = .empty
         var execSessions: BrainExecSessionRegistry?
         var networkAccess: Bool = false
@@ -390,7 +500,13 @@ enum BrainTools {
             pathValue = nil
             pathDescription = ""
         default:
-            throw BrainError("tool is not available in Work coding: \(call.name)")
+            // External MCP tools are arbitrary and cannot be path-checked
+            // here. They stay in Work only behind the per-call approval gate
+            // in runMCP (and the project's approval policy).
+            guard call.name.hasPrefix("mcp__") else {
+                throw BrainError("tool is not available in Work coding: \(call.name)")
+            }
+            return
         }
         if let pathValue {
             let url = URL(fileURLWithPath: pathValue.hasPrefix("/") ? pathValue :
@@ -413,8 +529,11 @@ enum BrainTools {
                          emit: @escaping (BrainEvent) -> Void) async -> String {
         do {
             try Task.checkCancellation()
+            if context.turn.approvalPolicy.isPlanMode && Self.isMutatingCall(call) {
+                return "error: plan mode is read-only; present a plan and switch approval mode before making changes"
+            }
             if let scope = context.workScope {
-                guard WorkCodingScope.allowedToolNames.contains(call.name) else {
+                guard scope.allowsTool(call.name) else {
                     throw BrainError("tool is not available in Work coding: \(call.name)")
                 }
                 guard context.turn.sandboxMode != .dangerFullAccess else {
@@ -460,7 +579,9 @@ enum BrainTools {
                 if ToolRegistry.tool(named: call.name) != nil {
                     return try await runCleaningTool(call, context: context, emit: emit)
                 }
-                throw BrainError("unknown tool: \(call.name)")
+                // codex-rs registry.rs: an unsupported name is a normal
+                // failed function output, not a hard turn failure.
+                throw BrainError("unsupported call: \(call.name)")
             }
         } catch let patchError as ApplyPatch.PatchError {
             return "error: \(patchError.localizedDescription)"
@@ -700,11 +821,17 @@ enum BrainTools {
         guard context.turn.sandboxMode != .readOnly else {
             throw BrainError("apply_patch blocked: sandbox mode is read-only")
         }
+        // 变更前确认：普通编辑也要问一次；只读/自主模式仍按既有规则执行。
+        if context.turn.approvalPolicy == .onChange {
+            let approved = await requestApproval("apply_patch", String(patch.prefix(2_000)),
+                                                 call: call, context: context, emit: emit)
+            guard approved else { return "error: user declined apply_patch" }
+        }
         // Deletions and renames go through the SAME approval gate as shell
         // deletes — without this, "*** Delete File:" removed files with zero
         // prompts under every approval policy (including untrusted).
         let deletionTargets = ApplyPatch.deletionTargets(in: patch)
-        if !deletionTargets.isEmpty {
+        if !deletionTargets.isEmpty, context.turn.approvalPolicy.asksBeforeChanges {
             let approved = await requestApproval(
                 "apply_patch deletes \(deletionTargets.count) file\(deletionTargets.count == 1 ? "" : "s")",
                 deletionTargets.prefix(20).joined(separator: "\n"),
@@ -759,7 +886,7 @@ enum BrainTools {
         guard let spec = ToolRegistry.tool(named: call.name) else {
             throw BrainError("unknown cleaning tool")
         }
-        if spec.destructive {
+        if spec.destructive, context.turn.approvalPolicy.asksBeforeChanges {
             let approved = await requestApproval(
                 "cleaning tool \(call.name)",
                 prettyArgs(args), call: call, context: context, emit: emit)
@@ -1035,7 +1162,7 @@ enum BrainTools {
         guard !context.mcpClients.isEmpty else {
             throw BrainError("no MCP servers are connected")
         }
-        func resolveServer(_ name: String?) throws -> (String, BrainMCPClient) {
+        func resolveServer(_ name: String?) throws -> (String, any BrainMCPTransport) {
             if let name, let client = context.mcpClients[name] {
                 return (name, client)
             }
@@ -1086,10 +1213,25 @@ enum BrainTools {
             throw BrainError("MCP server not connected: \(server)")
         }
         let args = BrainAgent.parseArgs(call.argumentsJSON) ?? [:]
-        // External MCP tools carry capabilities we cannot classify — under
-        // the interactive approval policies they pass the same gate shell
-        // does (they used to run with NO prompt under every policy).
-        if context.turn.approvalPolicy == .untrusted || context.turn.approvalPolicy == .onRequest {
+        // Three ways to avoid the per-call dialog (all explicit):
+        // 1) 完全访问 never; 2) the user trusted this server in Capabilities;
+        // 3) an obvious read-only tool under 自主/变更前确认. Everything else
+        // still asks, so a trusted connection never silently grants writes.
+        let policy = context.turn.approvalPolicy
+        let trusted = MCPToolTrust.shared.isTrusted(server)
+        let readOnly = Self.isReadOnlyMCPTool(tool)
+        let needsApproval: Bool
+        switch policy {
+        case .never:
+            needsApproval = false
+        case .onRequest, .onChange:
+            needsApproval = !trusted && !readOnly
+        case .plan:
+            needsApproval = !trusted && !readOnly // mutating calls are blocked in dispatch
+        case .untrusted:
+            needsApproval = !trusted
+        }
+        if needsApproval {
             let approved = await requestApproval("MCP tool \(call.name)", prettyArgs(args),
                                                  call: call, context: context, emit: emit)
             guard approved else { return "error: user declined \(call.name)" }

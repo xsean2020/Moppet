@@ -12,33 +12,51 @@ import Foundation
 // MARK: - Approval policy (protocol.rs AskForApproval)
 
 enum BrainApprovalPolicy: String, Codable, CaseIterable, Identifiable {
-    /// codex `untrusted`: every command needs approval unless explicitly allowed.
+    /// Legacy codex `untrusted`: every command needs approval. Kept decodable
+    /// for old rollouts/configs but hidden from the new four-mode menu.
     case untrusted
-    /// codex `on-request` (alias on-failure, the default): the model decides
-    /// when to escalate; failures can be retried after user approval.
+    /// 计划模式：只读，先出计划；切换模式后才允许写操作。
+    case plan
+    /// 变更前确认：读取与 MCP 只读工具直接运行，改文件/删除前询问。
+    case onChange = "on-change"
+    /// 自主模式（codex on-request）：只在有风险时询问。
     case onRequest = "on-request"
-    /// codex `never`: never ask; failures return straight to the model.
+    /// 完全访问（codex never）：减少确认次数，失败直接回模型。
     case never
 
     var id: String { rawValue }
+
+    /// The four modes shown in the approval menu, in the same order as the
+    /// reference UI. `.untrusted` stays valid on disk but is legacy-only.
+    static var menuCases: [BrainApprovalPolicy] { [.plan, .onChange, .onRequest, .never] }
+
     var displayName: String {
         switch self {
-        case .untrusted: "Untrusted (ask for every command)"
-        case .onRequest: "On request (model decides)"
-        case .never: "Never (auto-run)"
+        case .untrusted: "Untrusted (legacy: ask for every command)"
+        case .plan: "Plan (present a plan before edits)"
+        case .onChange: "Confirm changes (ask before file changes)"
+        case .onRequest: "Autonomous (ask when risky)"
+        case .never: "Full access (fewer confirmations)"
         }
     }
 
     /// Compact label for space-constrained menus — the full semantics live
-    /// in the menu's tooltip (fixed-width pickers truncated displayName to
-    /// "On request (model…").
+    /// in the menu's tooltip (fixed-width pickers truncated displayName).
     var shortName: String {
         switch self {
         case .untrusted: "Ask always"
-        case .onRequest: "On request"
-        case .never: "Never ask"
+        case .plan: "Plan mode"
+        case .onChange: "Confirm changes"
+        case .onRequest: "Autonomous"
+        case .never: "Full access"
         }
     }
+
+    /// Plan mode keeps the session read-only until the user switches mode.
+    var isPlanMode: Bool { self == .plan }
+
+    /// Whether a potentially risky change still needs a confirmation.
+    var asksBeforeChanges: Bool { self != .never }
 }
 
 // MARK: - Sandbox mode (config_types.rs SandboxMode)

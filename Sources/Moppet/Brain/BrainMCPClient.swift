@@ -1,5 +1,19 @@
 import Foundation
 
+/// Transport-agnostic surface used by the Brain tool loop. stdio is backed by
+/// `BrainMCPClient`; Streamable HTTP is backed by the SDK client wrapped in
+/// `BrainMCPHTTPTransport`. Keeping one client dictionary means a `mcp__`
+/// tool discovered by the Capabilities page can actually be dispatched by
+/// both Chat and Work — the transport is an implementation detail.
+protocol BrainMCPTransport: AnyObject, Sendable {
+    var serverName: String { get }
+    func listToolInfos() async throws -> [BrainMCPClient.ToolInfo]
+    func callTool(name: String, arguments: [String: Any]) async throws -> String
+    func listResources() async throws -> [BrainMCPClient.ResourceInfo]
+    func listResourceTemplates() async throws -> [BrainMCPClient.ResourceInfo]
+    func readResource(uri: String) async throws -> String
+}
+
 /// MCP **client** over stdio — the counterpart of our MCP server, mirroring
 /// codex's `rmcp-client`: spawn a server process, JSON-RPC handshake,
 /// list tools, call tools. Servers are configured like codex's
@@ -224,6 +238,11 @@ final class BrainMCPClient: @unchecked Sendable {
     }
 
     @discardableResult
+    func listToolInfos() async throws -> [ToolInfo] {
+        try await listTools()
+    }
+
+    @discardableResult
     func listTools() async throws -> [ToolInfo] {
         let result = try await request("tools/list", params: [String: Any]())
         guard let toolArray = result["tools"] as? [[String: Any]] else {
@@ -307,3 +326,5 @@ final class BrainMCPClient: @unchecked Sendable {
         return parts.joined(separator: "\n---\n")
     }
 }
+
+extension BrainMCPClient: BrainMCPTransport {}

@@ -22,13 +22,40 @@ struct AssistantPreviewSnapshot {
                       arguments: "{\"path\":\"Sources/Example.swift\"}"),
         .functionCallOutput(callID: "preview-success",
                             output: "读取成功：发现一个需要补充测试的分支。"),
+        .functionCall(callID: "preview-patch", name: "apply_patch",
+                      arguments: "{\"patch\":\"*** Begin Patch\\n*** Update File: Sources/Example.swift\\n@@\\n-let timeout = 5\\n+let timeout = 3\\n+let retries = 2\\n*** End Patch\"}"),
+        .functionCallOutput(callID: "preview-patch",
+                            output: "Success. Updated the following files:\\nM Sources/Example.swift"),
+        .functionCall(callID: "preview-shell", name: "exec_command",
+                      arguments: "{\"cmd\":\"swift test --filter Preview\"}"),
+        .functionCallOutput(callID: "preview-shell",
+                            output: "status: completed\nsession_id: 4242\nexit: 1\noutput:\nTest Case 'Preview.testTimeout' failed.\nExecuted 12 tests, with 1 failure."),
         .functionCall(callID: "preview-failure", name: "exec_command",
-                      arguments: "{\"command\":\"swift test --filter Preview\"}"),
+                      arguments: "{\"cmd\":\"swift test --filter Preview\"}"),
         .functionCallOutput(callID: "preview-failure",
                             output: "error: 测试命令返回非零状态。"),
         .functionCall(callID: "preview-incomplete", name: "request_user_input",
                       arguments: "{\"question\":\"是否继续执行有副作用的操作？\"}"),
         .message(role: "assistant", content: "检查已完成。读取成功，验证命令失败；有副作用的步骤仍等待确认。")
+    ])
+
+    /// 检索（RAG）流程：先查记忆，再动手，最后作答。用于验证检索步骤卡片
+    /// 与「意图优先」的折叠行。
+    static let retrieval = AssistantPreviewSnapshot(items: [
+        .message(role: "user", content: "我上次说过的日志目录在哪？顺便确认一下 MCP 配置。"),
+        .reasoning(summary: "先回忆用户提过的路径，再确认本机有没有 MCP 配置，最后一起回答。"),
+        .functionCall(callID: "preview-recall", name: "recall",
+                      arguments: "{\"query\":\"日志目录\"}"),
+        .functionCallOutput(callID: "preview-recall",
+                            output: "【日志目录】用户把构建日志放在 ~/Library/Logs/Moppet（来源：2026-11-20 会话）\n【清理偏好】只清 7 天前的日志（来源：偏好设置）"),
+        .functionCall(callID: "preview-recall-miss", name: "recall",
+                      arguments: "{\"query\":\"MCP 配置文件路径\"}"),
+        .functionCallOutput(callID: "preview-recall-miss", output: "没有相关记忆。"),
+        .functionCall(callID: "preview-mcp", name: "exec_command",
+                      arguments: "{\"cmd\":\"ls ~/.moppet/mcp.json\"}"),
+        .functionCallOutput(callID: "preview-mcp",
+                            output: "status: completed\nexit: 0\noutput:\n/Users/me/.moppet/mcp.json"),
+        .message(role: "assistant", content: "日志目录是 `~/Library/Logs/Moppet`，MCP 配置在 `~/.moppet/mcp.json`。")
     ])
 
     static let thinking = AssistantPreviewSnapshot(
@@ -61,6 +88,7 @@ final class AssistantNavigationProbe {
     var disappearances = 0
     var managingHistory = false
     var selectedSessionIDs: Set<String> = []
+    var expandedSessionTaskIDs: Set<String> = []
     var pendingDeletionIDs: [String] = []
     var displayedSessionIDs: [String] = []
     var historyCount = 0
@@ -127,7 +155,7 @@ enum AssistantPreviewFixtures {
             WorkCodingRuntime(model: ScriptedModel(scripted: [
                 [.textDelta("Offline Work fixture response"),
                  .completed(finalMessage: "Offline Work fixture response", usage: nil)]
-            ]))
+            ]), mcpEnabled: false)
         }
     ) -> AssistantWorkspaceStore {
         AssistantWorkspaceStore(mode: .live,

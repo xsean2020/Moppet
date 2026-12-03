@@ -8,6 +8,9 @@ struct BrainWorkRuntimeSnapshot {
     let isRunning: Bool
     let lastError: String?
     let settings: AISettings
+    /// 本任务的思维链（provider 的 reasoning summary，按时间顺序）。
+    /// 和 `items` 分开：合成 reasoning 项回放给 Responses 会被 400。
+    let reasoning: [String]
     let roots: [URL]
 }
 
@@ -19,6 +22,13 @@ struct WorkCodingScope {
         "shell", "read_file", "apply_patch", "update_plan", "view_image",
         "exec_command", "write_stdin",
     ]
+
+    /// Connected MCP tools are in scope too: they are the user's configured
+    /// external capabilities. Their arguments cannot be path-checked against
+    /// project roots, so every call stays behind the Brain approval gate.
+    func allowsTool(_ name: String) -> Bool {
+        Self.allowedToolNames.contains(name) || name.hasPrefix("mcp__")
+    }
 
     let id: String
     let roots: [URL]
@@ -64,6 +74,9 @@ final class WorkCodingRuntime {
     struct Snapshot {
         let sessionID: String
         let text: String
+        /// 本回合模型写下的思考（思维链），按顺序。任务卡用它把「分析」放在
+        /// 「结果」上方——工具调用是过程记录，不是分析。
+        let reasoning: [String]
         let tools: [ToolExecution]
         let plan: BrainPlan
         let isRunning: Bool
@@ -90,6 +103,16 @@ final class WorkCodingRuntime {
     }
     private var stoppedRuntimes: [ObjectIdentifier: StoppedRuntime] = [:]
     private var pollTask: Task<Void, Never>?
+    /// Skip identical snapshots: the 80 ms poller used to rebuild the entire
+    /// tool history and invalidate every Work card even while the model was idle.
+    private struct PublishSignature: Equatable {
+        let text: String
+        let itemCount: Int
+        let planState: String
+        let running: Bool
+        let error: String?
+    }
+    private var lastPublishSignature: PublishSignature?
     private var onUpdate: ((Snapshot) -> Void)?
     private var onComplete: ((Snapshot) -> Void)?
     private var turnItemOffset = 0
@@ -119,11 +142,15 @@ final class WorkCodingRuntime {
         }
     }
 
-    init(model: BrainModel? = nil) {
+    /// `mcpEnabled: false` is for offline fixtures that must never dial the
+    /// user's configured servers. Production Work tasks keep the default.
+    init(model: BrainModel? = nil, mcpEnabled: Bool = true) {
         injectedModel = model
+        self.mcpEnabled = mcpEnabled
     }
 
     private let injectedModel: BrainModel?
+    private let mcpEnabled: Bool
 
     /// Starts one isolated Work turn with a cwd inside the authorized roots.
     /// Omitting cwd preserves the first-root default for existing callers.
@@ -179,6 +206,7 @@ final class WorkCodingRuntime {
         didCancel = false
         turnText = ""
         finalResponse = FinalResponse()
+        lastPublishSignature = nil
         let response = finalResponse
         self.onUpdate = onUpdate
         self.onComplete = onComplete
@@ -187,8 +215,13 @@ final class WorkCodingRuntime {
         brain.cwd = scope.cwd.path
         brain.sandboxMode = sandboxMode
         brain.approvalPolicy = approvalPolicy
+        // Work 是「把活干完」的车道：多轮工具分析很常见（20+ 次调用），
+        // 不能用聊天默认的 10 轮上限，否则会在中途被截成「部分完成」。
+        brain.maxTurnsPerSubmit = BrainAgent.taskChildMaxTurns
         brain.networkAccess = networkAccess
         brain.writableRoots = canonicalRoots.map(\.path)
+        // Suppress beginSession's fire-and-forget connect: Work prepares MCP
+        // explicitly below so the first model round already sees the tools.
         brain.mcpEnabled = false
         brain.announcesToPet = false
         brain.configureWorkCoding(scope: scope, sessionID: resumeSessionID)
@@ -227,6 +260,11 @@ final class WorkCodingRuntime {
             guard let self, let brain, !Task.isCancelled,
                   self.generation == currentGeneration, !self.didCancel,
                   !self.completionDelivered else { return }
+            if self.mcpEnabled {
+                await brain.connectMCP()
+                guard !Task.isCancelled, self.generation == currentGeneration,
+                      !self.didCancel, !self.completionDelivered else { return }
+            }
             await brain.trySubmit(prompt, images: images)
             guard !Task.isCancelled, self.generation == currentGeneration,
                   !self.completionDelivered else { return }
@@ -241,7 +279,7 @@ final class WorkCodingRuntime {
                 // Brain starts false until trySubmit claims the turn. Only the
                 // execution task owns completion; an initial idle flag is not EOF.
                 self.publish()
-                try? await Task.sleep(nanoseconds: 80_000_000)
+                try? await Task.sleep(nanoseconds: 120_000_000)
             }
         }
         // Install task handles before callbacks: an onUpdate may stop/restart
@@ -323,11 +361,15 @@ final class WorkCodingRuntime {
         let items = Array(state.items.dropFirst(turnItemOffset))
         var messages = items.compactMap { item -> String? in
             guard case .message(role: "assistant", content: let text) = item else { return nil }
-            return text
+            // 兜底过滤：老会话里已经落盘的压缩记录行（`called … id=call_…`）
+            // 不该出现在 Work 转录里。
+            let cleaned = BrainContextWindow.strippingToolCallEchoes(text)
+            return cleaned.isEmpty ? nil : cleaned
         }
         if let final = finalResponse.read() {
             if final.replacesLast, !messages.isEmpty { messages.removeLast() }
-            messages.append(final.text)
+            let cleaned = BrainContextWindow.strippingToolCallEchoes(final.text)
+            if !cleaned.isEmpty { messages.append(cleaned) }
         } else if !state.streamingText.isEmpty {
             // A round may have persisted its message before clearing the live
             // buffer. Do not duplicate that same text during the handoff.
@@ -335,21 +377,30 @@ final class WorkCodingRuntime {
                text == state.streamingText {
                 // Already represented by the committed message.
             } else {
-                messages.append(state.streamingText)
+                let cleaned = BrainContextWindow.strippingToolCallEchoes(state.streamingText)
+                if !cleaned.isEmpty { messages.append(cleaned) }
             }
         }
         let text = messages.joined()
         if !text.isEmpty { turnText = text }
     }
 
-    private func publish(cancelled: Bool? = nil) {
+    private func publish(cancelled: Bool? = nil, force: Bool = false) {
         guard let agent, !completionDelivered else { return }
         let state = agent.workRuntimeSnapshot()
         captureText(state)
+        let signature = PublishSignature(
+            text: turnText,
+            itemCount: state.items.count,
+            planState: state.plan.steps.map { "\($0.step)|\($0.status)" }.joined(separator: "\n"),
+            running: executionTask != nil && !didCancel,
+            error: state.lastError)
+        if !force, signature == lastPublishSignature { return }
+        lastPublishSignature = signature
         let value = Self.makeSnapshot(agent: agent, settings: state.settings, roots: state.roots,
                                       turnItemOffset: turnItemOffset,
                                       text: turnText, cancelled: cancelled ?? didCancel,
-                                      isRunning: executionTask != nil && !didCancel)
+                                      isRunning: signature.running)
         snapshot = value
         onUpdate?(value)
     }
@@ -363,6 +414,7 @@ final class WorkCodingRuntime {
         let state = agent.workRuntimeSnapshot()
         // stop() captured the live partial text before Brain cleared it.
         if !cancelled { captureText(state) }
+        lastPublishSignature = nil
         let value = Self.makeSnapshot(agent: agent, settings: state.settings, roots: state.roots,
                                       turnItemOffset: turnItemOffset,
                                       text: turnText, cancelled: cancelled, isRunning: false)
@@ -391,6 +443,16 @@ final class WorkCodingRuntime {
             guard case .functionCallOutput(let id, let output) = item else { return nil }
             return (id, output)
         }, uniquingKeysWith: { _, latest in latest })
+        // 本任务的思考按顺序留下：卡片要展示「为什么这么做」，而不是只有
+        // 一串工具调用。agent 的 reasoningLog 是跨步累积的（模型每步都可能
+        // 写一段），turnItems 里的 `.reasoning` 只作补充（脚本/回放场景）。
+        var reasoning = state.reasoning
+        for item in turnItems {
+            guard case .reasoning(let summary) = item else { continue }
+            let text = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty, !reasoning.contains(text) else { continue }
+            reasoning.append(text)
+        }
         let tools = calls.map { id, name, arguments -> ToolExecution in
             let args = BrainAgent.parseArgs(arguments) ?? [:]
             let command = (args["command"] as? String) ?? (args["cmd"] as? String)
@@ -405,7 +467,8 @@ final class WorkCodingRuntime {
                                  output: output, isError: output.hasPrefix("error:"),
                                  exitCode: exitCode, execSessionID: sessionID)
         }
-        return Snapshot(sessionID: state.sessionID, text: text, tools: tools, plan: state.plan,
+        return Snapshot(sessionID: state.sessionID, text: text, reasoning: reasoning, tools: tools,
+                        plan: state.plan,
                         isRunning: isRunning, error: state.lastError, cancelled: cancelled,
                         settings: safeSettings, roots: roots)
     }

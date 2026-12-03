@@ -103,6 +103,7 @@ struct SDKChatModel: BrainModel {
             instructions: .text(system),
             messages: messages,
             stopWhen: [isStepCount(1)],   // one model round per brain turn
+            providerOptions: Self.thinkingOptions(for: settings),
             settings: CallSettings(maxOutputTokens: 4096)
         )
 
@@ -177,6 +178,23 @@ struct SDKChatModel: BrainModel {
                 watchdog.cancel()
             }
         }
+    }
+
+    /// 智谱的 OpenAI 兼容端点默认**不**吐思考内容：请求里显式带上
+    /// `thinking: {type: enabled}` 才会把 `delta.reasoning_content` 流回来。
+    /// 没有它，`reasoningDelta` 永远是空的——「执行过程看不到推理」的根因就在
+    /// 这里。别的兼容端点不认这个字段（有的还会 400），所以只在 GLM 系端点上发。
+    static func thinkingOptions(for settings: AISettings) -> ProviderOptions? {
+        let base = (settings.activeProfile?.baseURL ?? settings.baseURL).lowercased()
+        guard settings.vendor == .glm || base.contains("bigmodel.cn") || base.contains("z.ai") else {
+            return nil
+        }
+        // Anthropic / Responses 通道没有这个字段。
+        if let profile = settings.activeProfile, profile.effectiveFormat != .chatCompletions {
+            return nil
+        }
+        let providerName = settings.activeProfile?.id ?? settings.vendor.rawValue
+        return [providerName: ["thinking": .object(["type": .string("enabled")])]]
     }
 
     /// "data:image/png;base64,…" → "image/png" (nil when malformed).
@@ -255,6 +273,9 @@ final class BrainAgent {
     var approvalPolicy: BrainApprovalPolicy = .onRequest
     var cwd: String = FileManager.default.homeDirectoryForCurrentUser.path
     var maxTurnsPerSubmit = 10
+    /// 任务车道 / Work 车道的轮次上限：分析与多步工具链几十轮是常态，
+    /// 聊天默认的 10 轮会把「还没干完」的任务截成部分完成。
+    static let taskChildMaxTurns = 40
     var mcpEnabled = true
     /// codex `sandbox_workspace_write.network_access` — ON by default so the
     /// pet chat can look things up (curl/web checks) without flipping a toggle
@@ -357,21 +378,36 @@ final class BrainAgent {
     }
 
     /// UI 投影输入：历史 + 思维链。思维链**不写进 `items`**（合成 reasoning
-    /// 项回放给 Responses 会被 400 拒收），但界面必须能看到「为什么这么做」，
-    /// 所以在这里按记录的位置临时插回去。纯读，不改状态。
+    /// 项回放给 Responses 会被 400 拒收），但界面必须能看到「为什么这么做」。
+    ///
+    /// **主线程路径绝不能取 `itemsLock`**：后台写者在持锁时给 `items` 赋值会
+    /// 同步触发 Observation → SwiftUI 图锁（`UpdateGroup.begin`），而主线程
+    /// 正在 body/layout 中持图锁——两边互等就是锁序反转。实测发送「清理电脑」
+    /// 后主线程整秒卡在 `itemsLock` 上，鼠标转圈。这里只读**无锁快照**并观察
+    /// 一个 Int 版本号；快照由写者在锁外 `publishDisplay()` 发布。
     func displayItems() -> [BrainResponseItem] {
-        itemsLock.lock()
-        let history = items
-        let notes = reasoningNotes
-        itemsLock.unlock()
-        guard !notes.isEmpty else { return history }
+        _ = displayRevision   // 观察依赖（只读 Int，不取任何锁）
+        displayCacheLock.lock()
+        defer { displayCacheLock.unlock() }
+        return displayCacheValue
+    }
+
+    /// 写侧快照发布：必须在 **itemsLock 之外**调用。
+    /// 先短暂取 itemsLock 拷贝数组（读取不会触发通知），再写快照区
+    /// （`displayCacheLock` 内没有任何 Observation/SwiftUI 调用），最后在
+    /// 无锁状态下 bump `displayRevision` —— 后台与主线程的加锁方向永远单向。
+    private func publishDisplay() {
+        let (history, notes) = itemsLock.withLock { (items, reasoningNotes) }
         var projected = history
         // 从后往前插，前面的下标才不会因为插入而漂移。
         for note in notes.reversed() {
             let index = min(max(note.afterIndex, 0), projected.count)
             projected.insert(.reasoning(summary: note.text), at: index)
         }
-        return projected
+        displayCacheLock.lock()
+        displayCacheValue = projected
+        displayCacheLock.unlock()
+        displayRevision &+= 1
     }
     /// 保护 isRunning / loopGeneration 的读写（§5.3）：submit 是非隔离 async
     /// （SE-0338 切到全局并发执行器），guard→占位之间含文件 I/O，两个并发
@@ -499,8 +535,17 @@ final class BrainAgent {
             lastError = "session not found: \(sessionID)"
             return
         }
+        resume(sessionID: sessionID, session: session)
+    }
+
+    /// Resume from an already-decoded snapshot. A session switch used to load
+    /// and JSON-decode the whole rollout three times on the main thread (once
+    /// in ChatSessionStore.resume, once in makeAgent, once here) — large
+    /// sessions with base64 tool output could freeze the entire UI for seconds.
+    func resume(sessionID: String, session: BrainRollout.Session) {
         self.sessionID = sessionID
         items = session.items
+        publishDisplay()
         if let context = session.lastTurnContext {
             cwd = context.cwd
             sandboxMode = context.sandboxMode
@@ -779,6 +824,7 @@ final class BrainAgent {
             return true
         }
         guard persisted else { return false }
+        publishDisplay()
         // Never echo the user's question into the pet bubble — it's their
         // own words; show agent-side state instead (hideAfter 0 keeps the
         // bubble until the first delta/tool event replaces it).
@@ -878,6 +924,7 @@ final class BrainAgent {
             }
             return task
         }
+        publishDisplay()
         handle?.cancel()
         execSessions.stopAll()
         if announcesToPet {
@@ -939,23 +986,26 @@ final class BrainAgent {
 
     func compactHistoryIfNeeded() {
         // 整体换血纳入 itemsLock（§5.5）：ingest 写点并行后，无锁换血与
-        // append 并发是 UB。函数内无 await，整段持锁即可。
-        itemsLock.lock()
-        defer { itemsLock.unlock() }
-        guard items.count > compactThreshold else { return }
-        let head = items.prefix(2)   // first user goal + first reply
-        let tail = items.suffix(compactKeepTail)
-        let dropped = items.count - head.count - tail.count
-        var compacted = Array(head)
-        compacted.append(.message(
-            role: "user",
-            content: "[context compacted: \(dropped) earlier exchange(s) summarized away — rely on the plan and recent history]"
-        ))
-        compacted.append(contentsOf: tail)
-        items = Self.pairingSafe(compacted)
-        writer?.append(item: .message(
-            role: "user",
-            content: "[history compacted: \(dropped) items]"))
+        // append 并发是 UB。锁内只做内存操作；UI 快照发布在锁外（见
+        // publishDisplay 的锁序说明）。
+        let changed = itemsLock.withLock { () -> Bool in
+            guard items.count > compactThreshold else { return false }
+            let head = items.prefix(2)   // first user goal + first reply
+            let tail = items.suffix(compactKeepTail)
+            let dropped = items.count - head.count - tail.count
+            var compacted = Array(head)
+            compacted.append(.message(
+                role: "user",
+                content: "[context compacted: \(dropped) earlier exchange(s) summarized away — rely on the plan and recent history]"
+            ))
+            compacted.append(contentsOf: tail)
+            items = Self.pairingSafe(compacted)
+            writer?.append(item: .message(
+                role: "user",
+                content: "[history compacted: \(dropped) items]"))
+            return true
+        }
+        if changed { publishDisplay() }
     }
 
     /// codex `/compact` parity — a REAL model-generated summary replaces the
@@ -1031,6 +1081,7 @@ final class BrainAgent {
                 items = Self.pairingSafe(compacted)
                 return dropped
             }
+            publishDisplay()
             writer?.append(.compacted(summary: summary))
             return "compacted: \(dropped) items replaced by a \(summary.count)-char summary"
         } catch {
@@ -1270,12 +1321,24 @@ final class BrainAgent {
     /// across file writes, or introducing the inverse stateLock -> itemsLock.
     @discardableResult
     private func persistLoopItems(_ newItems: [BrainResponseItem], generation: Int) -> Bool {
-        itemsLock.withLock {
+        // 过滤模型复述的压缩记录行（`called name(args) id=call_…`）：它们只是
+        // 历史投影格式，不是答案正文，入库/落盘/回放都不该带（Work 转录里
+        // 成段的 `called mcp__…` 噪音即来源于此）。
+        let cleaned = newItems.map { item -> BrainResponseItem in
+            guard case .message(let role, let content) = item, role == "assistant"
+            else { return item }
+            let text = BrainContextWindow.strippingToolCallEchoes(content)
+            return text.isEmpty ? item : .message(role: role, content: text)
+        }
+        let persisted = itemsLock.withLock { () -> Bool in
             guard ownsLoop(generation), !Task.isCancelled else { return false }
-            items.append(contentsOf: newItems)
-            for item in newItems { writer?.append(item: item) }
+            items.append(contentsOf: cleaned)
+            for item in cleaned { writer?.append(item: item) }
             return true
         }
+        // 锁外发布：UI 快照 + 版本号（锁内发布会造成图锁/itemsLock 反转）。
+        if persisted { publishDisplay() }
+        return persisted
     }
 
     private func runLoop(generation: Int) async {
@@ -1283,6 +1346,9 @@ final class BrainAgent {
         // Approval decisions land in the growth log through this latch — the
         // closure fires from parallel tool children, hence the lock.
         let denied = FlagBox()
+        /// 上一次失败的工具调用签名（name|args）：连续两次完全相同的失败是
+        /// 「模型没有纠正自己」的信号，下一轮显式提醒换参数/换路子。
+        var lastFailedSignature: String?
         let promptIntent = IntentClass.classify(text: turnPrompt, previous: previousIntent)
         var system: String
         var developer = ""
@@ -1294,6 +1360,8 @@ final class BrainAgent {
             Connected MCP tools appear as mcp__<server>__<tool>; use them when the task needs those external capabilities and honor the approval decision for each call.
             Stay within the selected project roots. Inspect before editing, use apply_patch for edits, respect sandbox and approval decisions, and verify results before reporting them.
             Use exec_command and write_stdin for long-running commands. Keep the final response concise and state any unverified results.
+            Tool failures are signals, not dead ends: read the error, fix the arguments or switch tool/query, and NEVER repeat the identical failing call. If it failed twice, change approach and say why.
+            This session is continuous: when the user says continue, reuse the tables/counts/samples already obtained above instead of re-running the same queries; only re-query when the data is stale or missing.
 
             \(PetHarness.environmentBlock(cwd: cwd, sandboxMode: sandboxMode,
                                            approvalPolicy: approvalPolicy, networkAccess: networkAccess))
@@ -1438,6 +1506,7 @@ final class BrainAgent {
                     }
                 }
             }
+            publishDisplay()
 
             if let usage {
                 guard updateLoopState(generation, { lastUsage = usage }) else { return }
@@ -1550,6 +1619,7 @@ final class BrainAgent {
             guard ownsLoop(generation), !Task.isCancelled else { return }
             let outputs = pendingCalls.compactMap { resultsByID[$0.callID] }
             outcome.toolErrors += outputs.filter(\.isError).count
+            let callsByID = Dictionary(uniqueKeysWithValues: pendingCalls.map { ($0.callID, $0) })
 
             var outputItems: [BrainResponseItem] = []
             for output in outputs {
@@ -1557,8 +1627,17 @@ final class BrainAgent {
                 // model-facing item gets Codex's 10k-token output budget.
                 // 超长输出先发首尾版本，同时异步让模型压成无损摘要：下一轮
                 // 起同一段输出改用摘要，精度不降、token 降。
-                let modelOutput = BrainOutputCompactor.shared.modelOutput(
+                var modelOutput = BrainOutputCompactor.shared.modelOutput(
                     for: output.output, model: self.model)
+                if output.isError, let call = callsByID[output.callID] {
+                    // 失败自动纠正：把「错误 + 本次调用的参数」放进同一条工具
+                    // 输出。历史压缩/摘要都不会拆开这条，模型下一轮既能看见
+                    // SQL/参数原文，也知道要改的是哪一处——不用猜。
+                    let args = String(call.argumentsJSON.prefix(1_500))
+                    modelOutput += "\n\n[retry context] tool: \(call.name)\n"
+                        + "arguments: \(args)\n"
+                        + "This call FAILED. Fix these arguments (SQL syntax, identifiers, scope, parameters) and retry; do not send them unchanged."
+                }
                 if modelOutput.hasPrefix("image:data:image/") {
                     let dataURL = String(modelOutput.dropFirst("image:".count))
                     outputItems.append(.functionCallOutput(callID: output.callID,
@@ -1567,6 +1646,22 @@ final class BrainAgent {
                 } else {
                     outputItems.append(.functionCallOutput(callID: output.callID, output: modelOutput))
                 }
+            }
+            // 自动纠正：同一工具 + 同一参数连续失败时，下一轮明确告诉模型
+            // 「换参数或换方法，别再原样重试」。工具输出的 error 本身是信号，
+            // 但小模型常常忽略它，这条提示把信号变成可执行的指令。
+            if let failed = outputs.last(where: { $0.isError }),
+               let call = pendingCalls.first(where: { $0.callID == failed.callID }) {
+                let signature = "\(call.name)|\(call.argumentsJSON)"
+                if signature == lastFailedSignature {
+                    outputItems.append(.message(role: "user", content:
+                        "note: \(call.name) just failed again with the SAME arguments. "
+                        + "Read the error above, change the arguments or switch tool/approach — "
+                        + "do NOT repeat this exact call."))
+                }
+                lastFailedSignature = signature
+            } else if outputs.contains(where: { !$0.isError }) {
+                lastFailedSignature = nil
             }
             guard persistLoopItems(outputItems, generation: generation) else { return }
             if let output = outputs.last {
@@ -1652,6 +1747,7 @@ final class BrainAgent {
         for dataURL in images {
             writer?.append(item: .imageItem(callID: "user", dataURL: dataURL))
         }
+        publishDisplay()
     }
 
     /// 主 transcript 的唯一外部写入口之二（任务结果卡，结束时落盘）。
@@ -1666,6 +1762,7 @@ final class BrainAgent {
             return self.writer
         }
         writer?.append(item: item)
+        publishDisplay()
     }
 
     /// 任务车道子 agent（§5.12/§5.9）：独立实例、独立 rollout 文件；
@@ -1675,7 +1772,10 @@ final class BrainAgent {
         child.sandboxMode = sandboxMode
         child.approvalPolicy = approvalPolicy
         child.cwd = cwd
-        child.maxTurnsPerSubmit = maxTurnsPerSubmit
+        // 后台任务要跑完，不是聊 10 轮就算：一次分析可能几十次工具调用
+        // （实测 clickhouse 分析 20 次调用就撞上默认 10 轮上限、任务被标
+        // 「部分完成」）。给任务车道一个独立的、宽得多的上限。
+        child.maxTurnsPerSubmit = max(maxTurnsPerSubmit, BrainAgent.taskChildMaxTurns)
         child.networkAccess = networkAccess
         child.writableRoots = writableRoots
         child.webSearchEnabled = webSearchEnabled
@@ -1713,6 +1813,17 @@ final class BrainAgent {
     /// tool children while runLoop appends — unguarded Array writes race.
     private let itemsLock = NSLock()
 
+    /// PERF/正确性：UI 读取的无锁快照 + 观察版本号。
+    ///
+    /// 旧实现让 UI 在 `itemsLock` 内读 `items` 做缓存比较：写者在持锁时给
+    /// `items` 赋值会同步走 Observation→SwiftUI 图锁，主线程又在 body 里持
+    /// 图锁等 `itemsLock` —— 锁序反转，发送消息后整棵聊天页 beachball。
+    /// 现在写者锁外发布快照（`publishDisplay`），UI 只读快照 + `displayRevision`。
+    @ObservationIgnored private var displayCacheValue: [BrainResponseItem] = []
+    @ObservationIgnored private let displayCacheLock = NSLock()
+    /// 唯一的观察字段：Int，主线程读取不取锁；写者在锁外 bump。
+    private(set) var displayRevision: Int = 0
+
     /// 会话文件已被 deleteAll 删除（ChatSessionStore 经调度器账本或 store 直达
     /// 本实例调用）：Writer 失效，后续 append（取消后展开中的工具输出、异步
     /// 结账的 task_result 行）直接丢弃——否则 Writer 兜底分支会用单条记录
@@ -1735,6 +1846,7 @@ final class BrainAgent {
             let writer = self.writer
             itemsLock.unlock()
             writer?.append(item: .plan(steps: newPlan.steps))
+            publishDisplay()
         default:
             break
         }

@@ -449,7 +449,7 @@ P3 的两个实测更正：`nettop -L` 在 macOS 26 上输出 **CSV 而非 JSON*
 
 **已落地（P5）**：侧栏 `Insights` 组 `网络诊断` + 菜单栏同名入口（`Sources/Moppet/Views/NetworkView.swift`）。页面依次为结论卡、带历史竖线的阶段时间线、按天趋势监控（每周体检开关），再是可折叠的优化动作与明细。探测走 `NetworkProbeCLI.collect`（吞吐默认关闭），优化走 `NetworkOptimizer.run`：先出计划、再确认、测量后按三态判定保留或回滚，审批轨迹写 History。`--probe-render network` / `--probe-window network` 用合成报告离线渲染，不联网、不读写用户样本。
 
-**并发与一键优化（P5 追加）**：`collect` 的主机会在 2 条受控 lane 内并行（每台主机内部仍串行，避免同一主机的样本互相排队），对照组、冷 DNS、Wi-Fi 快照与 NWPath/路由/代理读取也并行；`--jobs 1…4` 可调，`--jobs 1` 回到串行路径。本机 3 主机/3 样本实测 8.8s → 6.3s；报告打印 `jobs`、`elapsedSeconds` 与分阶段耗时，数字必须能追溯到采集方式。一键优化由 `NetworkOneClick.steps(from:)` 从**原始指标**（而非英文结论文案）映射动作：冷 DNS→刷新/切换解析器，SYN 重传或 TLS 异常放大→降低 MTU，应用路径与直连差距→关闭 PAC；弱 Wi-Fi 与占满上行的进程只提示、不改配置。`NetworkOptimizer.runBatch` 共用一次基线/复测窗口，逐个动作验证并按各自判定指标保留或回滚，计划先在弹窗列明执行与回滚命令。
+**并发与一键优化（P5 追加）**：`collect` 的主机会在 2 条受控 lane 内并行（每台主机内部仍串行，避免同一主机的样本互相排队），对照组、冷 DNS、Wi-Fi 快照与 NWPath/路由/代理读取也并行；`--jobs 1…4` 可调，`--jobs 1` 回到串行路径。本机 3 主机/3 样本实测 8.8s → 6.3s；报告打印 `jobs`、`elapsedSeconds` 与分阶段耗时，数字必须能追溯到采集方式。一键优化由 `NetworkOneClick.steps(from:)` 从**原始指标**（而非英文结论文案）映射动作：冷 DNS→刷新/切换解析器，SYN 重传或 TLS 异常放大→降低 MTU，应用路径与直连差距→关闭 PAC；弱 Wi-Fi 与占满上行的进程只提示、不改配置。`NetworkOptimizer.runBatch` 共用一次基线/复测窗口，逐个动作验证并按各自判定指标保留或回滚，计划先在弹窗列明执行与回滚命令。`BatchProgress` 在读取配置、基线、每个动作的应用/验证、复测、决策每个边界回调，页面显示单调递进的进度条和当前阶段（管理员弹窗等待时不会看起来像卡死）。
 
 ---
 

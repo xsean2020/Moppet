@@ -392,6 +392,9 @@ struct ApprovalRequest: Identifiable {
     let id = UUID()
     let title: String
     let detail: String
+    /// 成为 pending 的时刻（request() 创建时）；卡片与审计据此显示等待时长。
+    /// 有默认值，现有构造点 `ApprovalRequest(title:detail:source:)` 不用改。
+    let requestedAt = Date()
     /// 归属标签（设计文档 §5.7）：任务子 agent 传 taskID——「等待你」卡片
     /// 徽标与 scheduler 的 awaitingUser 派生据此查询；主 agent nil。
     var source: String? = nil
@@ -451,6 +454,23 @@ final class ApprovalCenter {
     static let shared = ApprovalCenter()
     private(set) var pending: ApprovalRequest?
     private var queued: [ApprovalRequest] = []
+    /// 排队可见性（P0-7）：queued 本身保持私有，UI 只读计数与快照——
+    /// 之前 UI 只能看到 pending 单值，“还有 N 个待审批”无从显示。
+    var queuedCount: Int { queued.count }
+    var queuedRequests: [ApprovalRequest] { queued }
+    /// 已决审批审计（P0-7）：最近 50 条（批准/拒绝/过期/取消），切会话、
+    /// 超时后不再无声消失。审计勘误：报告称“不存在待审批队列”不准确——
+    /// 队列一直存在（pending + queued），缺的是状态字段、时间戳、排队
+    /// 可见性与留痕，本次补的正是这三样。
+    struct ResolvedApproval: Identifiable, Equatable {
+        enum Outcome: String { case approved, denied, expired, cancelled }
+        let id: UUID
+        let title: String
+        let source: String?
+        let outcome: Outcome
+        let resolvedAt: Date
+    }
+    private(set) var resolvedLog: [ResolvedApproval] = []
     /// 呈现时武装的单一定时器（rev.3 #16）：pending 安装与 presentNext 出队时
     /// armTimeout()（先 cancel 旧 Task），15 分钟从成为 pending 起算——每个
     /// 请求恰好一个生效计时器，排队请求不再永不超时、也不再双计时器并存。
@@ -473,6 +493,14 @@ final class ApprovalCenter {
         var request = ApprovalRequest(title: title, detail: detail, source: source)
         let id = request.id
         request.respond = { [weak self] approved in
+            // 先记审计再恢复 continuation：respond 是单赢通道
+            //（BrainRequestCompletion），只有第一次调用会落到这里。
+            // Task 跳回 MainActor 再记——respond 可能在任意线程被调，
+            // noteResolved 是 @MainActor 方法。
+            Task { @MainActor [weak self] in
+                self?.noteResolved(id: id, title: title, source: source,
+                                   outcome: approved ? .approved : .denied)
+            }
             completion.finish(approved) { self?.removeRequest(id: id) }
         }
         let approved = await withTaskCancellationHandler {
@@ -490,13 +518,43 @@ final class ApprovalCenter {
                 }
             }
         } onCancel: {
-            completion.finish(false)
-            Task { @MainActor [weak self] in self?.removeRequest(id: id) }
+            // 只有取消真正赢下通道时才记 cancelled；若用户回答已先赢，
+            // finish 返回 false，不记（noteResolved 的去重也是第二道门）。
+            if completion.finish(false) {
+                Task { @MainActor [weak self] in
+                    self?.noteResolved(id: id, title: title, source: source, outcome: .cancelled)
+                    self?.removeRequest(id: id)
+                }
+            } else {
+                Task { @MainActor [weak self] in self?.removeRequest(id: id) }
+            }
         }
         // Also run synchronously before returning: onCancel's actor hop may
         // still be queued, or approval may have won just before cancellation.
         removeRequest(id: id)
         return approved && !Task.isCancelled
+    }
+
+    /// 记一条已决审计。按 id 去重：超时路径（expirePending）先记 expired，
+    /// 随后 respond(false) 闭包里的 denied 不再重复记；取消与用户回答
+    /// 竞争时，输掉的一方也不重复记。
+    @MainActor
+    private func noteResolved(id: UUID, title: String, source: String?, outcome: ResolvedApproval.Outcome) {
+        guard !resolvedLog.contains(where: { $0.id == id }) else { return }
+        resolvedLog.append(ResolvedApproval(id: id, title: title, source: source,
+                                            outcome: outcome, resolvedAt: Date()))
+        if resolvedLog.count > 50 {
+            resolvedLog.removeFirst(resolvedLog.count - 50)
+        }
+    }
+
+    /// 超时过期：先记 expired 审计，再走 respond(false) 否决。
+    /// 顺序即去重依据——respond 闭包里的 denied 会被 noteResolved 按 id 挡掉。
+    @MainActor
+    private func expirePending() {
+        guard let current = pending else { return }
+        noteResolved(id: current.id, title: current.title, source: current.source, outcome: .expired)
+        current.respond(false)
     }
 
     @MainActor
@@ -518,7 +576,9 @@ final class ApprovalCenter {
             // Last-resort timeout: with the pet hidden and the chat window
             // closed no surface can ever answer — deny instead of parking
             // the turn forever (aligned with UserInputCenter's timeout).
-            self.pending?.respond(false)
+            // 走 expirePending 而不是直接 respond(false)：超时与用户拒绝
+            // 必须在审计里分得清。
+            self.expirePending()
         }
     }
 
@@ -562,6 +622,39 @@ final class ApprovalCenter {
             let request = queued.remove(at: index)
             request.respond(false)   // 恢复；ifCurrent 守卫跳过推进，不动无关 pending
         }
+    }
+
+    /// 会话切换时清理主 agent（source == nil）在途审批（Brain 审计 P0-4）：
+    /// retireBrain 只 cancel brain、不碰审批；主 agent 的 source 恒为 nil，
+    /// dismissForSource(_:) 入参是非可选 String，覆盖不到它。pending +
+    /// queued 里 source == nil 的全部 respond(false) 否决——单赢通道保证
+    /// 迟到的用户批准为 no-op；respond 闭包记一条 denied 审计（noteResolved
+    /// 按 id 去重，即使取消竞争也不重复记）。任务子 agent（source == taskID）
+    /// 的审批不受影响，切会话不杀任务。
+    @MainActor
+    func dismissMainAgentRequests() {
+        while let current = pending, current.source == nil {
+            // 与 dismissForSource 同一顺序：先摘除再 respond，输掉的 respond
+            // 不能让循环卡在同一张卡上；摘除会把下一条 queued 顶成 pending，
+            // 若它也是主 agent 的，循环继续否决。
+            removeRequest(id: current.id)
+            current.respond(false)
+        }
+        while let index = queued.firstIndex(where: { $0.source == nil }) {
+            let request = queued.remove(at: index)
+            request.respond(false)   // 恢复；ifCurrent 守卫跳过推进，不动无关 pending
+        }
+    }
+
+    /// 主 agent 在途审批查询（P0-4）：pending/queued 里是否有 source == nil。
+    /// 单设具名入口，不改 hasRequest(source:) 签名——入参改 String? 会让
+    /// 现有调用点（BrainTaskScheduler awaitingUser / hasPendingAsk）的重载
+    /// 决议变模糊。注意 pending 为 nil 时 `pending?.source == nil` 恒为真，
+    /// 必须先解包 pending 再判 source。
+    @MainActor
+    func hasMainAgentRequest() -> Bool {
+        if let current = pending, current.source == nil { return true }
+        return queued.contains { $0.source == nil }
     }
 
     /// Sheet-dismiss binding path (Esc on the chat approval sheet = deny):

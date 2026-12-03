@@ -30,30 +30,77 @@ enum AssistantChatPresentationStore {
         return directory.appendingPathComponent("chat-presentations.json")
     }
 
-    static func load(sessionID: String?) -> AssistantChatPresentation {
-        guard let sessionID, !sessionID.isEmpty,
-              let data = try? Data(contentsOf: fileURL),
-              let database = try? JSONDecoder().decode(Database.self, from: data) else {
-            return AssistantChatPresentation()
+    // PERF: `save` used to do a full read → JSON decode → encode → atomic
+    // write → chmod on every keystroke (`.onChange(of: draft)`). Keep the
+    // database in memory and coalesce writes with a trailing debounce: body
+    // updates stay O(1), disk I/O happens at most once per `writeDebounce`.
+    // `flush()` is called on session switch / window close so state is never
+    // lost, and is the only path that writes synchronously.
+    private static let lock = NSLock()
+    private static let writeQueue = DispatchQueue(label: "com.moppet.chat-presentation.write",
+                                                  qos: .utility)
+    private static var cachedDatabase: Database?
+    private static var cachedURL: URL?
+    private static var pendingWrite: DispatchWorkItem?
+    static var writeDebounce: TimeInterval = 0.5
+
+    /// Cache is keyed by URL so `fileURLOverride` in previews/smoke tests
+    /// never sees another session's database.
+    private static func databaseLocked() -> Database {
+        let url = fileURL
+        if cachedURL == url, let cachedDatabase { return cachedDatabase }
+        var database = Database()
+        if let data = try? Data(contentsOf: url),
+           let decoded = try? JSONDecoder().decode(Database.self, from: data) {
+            database = decoded
         }
-        return database.sessions[sessionID] ?? AssistantChatPresentation()
+        cachedURL = url
+        cachedDatabase = database
+        return database
+    }
+
+    static func load(sessionID: String?) -> AssistantChatPresentation {
+        guard let sessionID, !sessionID.isEmpty else { return AssistantChatPresentation() }
+        lock.lock()
+        let database = databaseLocked()
+        let result = database.sessions[sessionID] ?? AssistantChatPresentation()
+        lock.unlock()
+        return result
     }
 
     static func save(_ presentation: AssistantChatPresentation, sessionID: String?) {
         guard let sessionID, !sessionID.isEmpty else { return }
-        var database: Database
-        if let data = try? Data(contentsOf: fileURL),
-           let decoded = try? JSONDecoder().decode(Database.self, from: data) {
-            database = decoded
-        } else {
-            database = Database()
-        }
+        lock.lock()
+        var database = databaseLocked()
         database.sessions[sessionID] = presentation
+        cachedDatabase = database
+        pendingWrite?.cancel()
+        let work = DispatchWorkItem {
+            flush()
+        }
+        pendingWrite = work
+        writeQueue.asyncAfter(deadline: .now() + writeDebounce, execute: work)
+        lock.unlock()
+    }
+
+    /// Persist immediately (session switch, window close, app quit).
+    static func flush() {
+        lock.lock()
+        pendingWrite?.cancel()
+        pendingWrite = nil
+        let database = cachedDatabase
+        let url = cachedURL ?? fileURL
+        lock.unlock()
+        guard let database else { return }
+        write(database, to: url)
+    }
+
+    private static func write(_ database: Database, to url: URL) {
         guard let data = try? JSONEncoder().encode(database) else { return }
         try? FileManager.default.createDirectory(
-            at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? data.write(to: fileURL, options: .atomic)
+            at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? data.write(to: url, options: .atomic)
         try? FileManager.default.setAttributes(
-            [.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+            [.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
 }

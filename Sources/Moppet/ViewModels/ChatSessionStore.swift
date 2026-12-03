@@ -67,13 +67,15 @@ final class ChatSessionStore {
         refresh()
     }
 
-    private static func makeAgent(resuming sessionID: String? = nil) -> BrainAgent {
+    /// PERF: accept the already-decoded snapshot. The caller loads the rollout
+    /// once to reject Work sessions; reloading it here (and again inside
+    /// `BrainAgent.resume`) used to decode large JSONL files three times on the
+    /// main thread when switching sessions, freezing the whole UI.
+    private static func makeAgent(resuming session: BrainRollout.Session? = nil) -> BrainAgent {
         let agent = BrainAgent()
-        if let sessionID,
-           let session = BrainRollout.load(sessionID: sessionID),
-           session.meta.originator != BrainRollout.workCodingOriginator {
+        if let session, session.meta.originator != BrainRollout.workCodingOriginator {
             // Work must only be restored by its runtime, which reapplies scope.
-            agent.resume(sessionID: sessionID)
+            agent.resume(sessionID: session.meta.id, session: session)
         }
         return agent
     }
@@ -97,6 +99,12 @@ final class ChatSessionStore {
                     PetBus.shared.say(L("Oops, error:") + " \(message.prefix(60))", state: .sad)
                 case .approvalRequested(let name, _):
                     PetBus.shared.say(L("Needs your approval:") + " \(name)", state: .talking)
+                    // P0-7：记下这张审批属于当前会话。ApprovalCenter 本身不持有
+                    // 会话 ID——切会话后请求仍在队列里等回答，卡片必须标出它属于
+                    // 哪个会话。若 pending 在 MainActor 跳转间隙还没挂上，note
+                    // 跳过（缺标注），绝不错标。
+                    ApprovalStore.shared.noteRequestedSession(sessionID: self.currentSessionID,
+                                                            requestID: ApprovalCenter.shared.pending?.id)
                 default:
                     break
                 }
@@ -142,12 +150,32 @@ final class ChatSessionStore {
         // 继续跑——taskTargets 快照保证结果仍投回原会话；只有人车道的追问
         // 会被丢弃（逐条记入任务账本，不静默）。停掉的是当前对话主回合。
         scheduler.resumeTasksAcrossSessions()
-        if brain.isRunning { brain.cancel() }
+        retireBrain(brain)
         brain = ChatSessionStore.makeAgent()
         wireAgent(brain)
         scheduler.mainAgent = brain
         currentSessionID = brain.sessionID
         refresh()
+    }
+
+    /// 退役一个旧 agent：先否决主 agent 在途的审批与提问，再 cancel 主回合，
+    /// 最后失效其 rollout writer。三者缺一不可——审批/提问的 continuation
+    /// 是不可取消的，cancel() 到不了它：不先否决，切会话后旧审批卡片仍挂在
+    /// 全局单例上，用户事后点批准会恢复旧回合继续执行破坏性动作（P0-4）；
+    /// cancel() 只停主回合，取消后展开中的 append 仍会写旧会话文件，产生无
+    /// sessionMeta 头的孤儿 JSONL（P0-6）。dismiss 只杀 source == nil 的主
+    /// agent 请求，任务子 agent（source == taskID）的审批/提问不受影响，切
+    /// 会话不杀任务。invalidateRollout 是幂等的（writer?.invalidate()），
+    /// 重复调用安全。shutdownForClose 故意不走这里：关窗后旧 brain 可能复用。
+    private func retireBrain(_ retired: BrainAgent) {
+        // 先否决再 cancel：审批/提问的 continuation 不可取消，cancel() 到不了
+        // 它；否决让 continuation 以 false 恢复，requestApproval 返回 false，
+        // 随后 cancel() bump generation，runLoop 在下一检查点退出。
+        // 只清 source == nil 的主 agent 请求，任务子 agent 不动。
+        ApprovalCenter.shared.dismissMainAgentRequests()
+        UserInputCenter.shared.dismissMainAgentRequests()
+        if retired.isRunning { retired.cancel() }
+        retired.invalidateRollout()
     }
 
     /// Switch to (resume) an existing rollout session.
@@ -157,8 +185,8 @@ final class ChatSessionStore {
         guard let session = BrainRollout.load(sessionID: info.id),
               session.meta.originator != BrainRollout.workCodingOriginator else { return }
         scheduler.resumeTasksAcrossSessions()
-        if brain.isRunning { brain.cancel() }
-        brain = ChatSessionStore.makeAgent(resuming: info.id)
+        retireBrain(brain)
+        brain = ChatSessionStore.makeAgent(resuming: session)
         wireAgent(brain)
         scheduler.mainAgent = brain
         currentSessionID = brain.sessionID
@@ -181,8 +209,9 @@ final class ChatSessionStore {
             let retiredBrain = brain
             newSession()
             // 无任务快照持有时调度器账本触达不了旧 agent——主 turn 取消后
-            // 展开中的 append 仍会发生，需单独失效。
-            retiredBrain.invalidateRollout()
+            // 展开中的 append 仍会发生，需单独失效。newSession() 内已调过
+            // 一次 retireBrain；invalidateRollout 幂等，这里是双重保险。
+            retireBrain(retiredBrain)
         }
         // 全量先失效、再删除（顺序即修复之二）：失效必须先于子文件删除——
         // 否则被取消子 agent 异步展开中的 append（dismissForSource 恢复

@@ -58,6 +58,17 @@ enum AssistantSidebarProbe {
         let originalBytes = try Dictionary(uniqueKeysWithValues: (ids + childIDs).map {
             ($0, try Data(contentsOf: BrainRollout.fileURL(for: $0)))
         })
+        // 任务锚点：给第一个会话播两条账本记录，验证侧栏任务子列表与跳转入口。
+        TaskLedger.shared.submit(id: "probe-task-a", sessionID: ids[0], lane: "task",
+                                 title: "Sidebar task A", prompt: "Sidebar task A prompt",
+                                 hasImages: false, stage: "running")
+        TaskLedger.shared.update(id: "probe-task-a", stage: "ended", outcome: "completed",
+                                 summary: "Probe summary A")
+        TaskLedger.shared.submit(id: "probe-task-b", sessionID: ids[0], lane: "task",
+                                 title: "Sidebar task B", prompt: "Sidebar task B prompt",
+                                 hasImages: false, stage: "running")
+        TaskLedger.shared.update(id: "probe-task-b", stage: "ended", outcome: "failed",
+                                 summary: "Probe summary B")
         let store = ChatSessionStore(isolatedForPreview: true)
         store.refresh()
         let loaded = await waitUntil { Set(store.sessions.map(\.id)) == Set(ids) && store.totalSessions == 3 }
@@ -67,6 +78,22 @@ enum AssistantSidebarProbe {
         }
         try require(loaded, "synthetic parents load, task children stay out of history", report: &report)
         try require(store.currentSessionID == nil, "fixture has no active production conversation", report: &report)
+
+        // 锚点约定：任务结果行必须用 "task-<taskID>" 作为滚动锚点，
+        // 任务记录/侧栏任务才能跳到这里。纯函数校验，不触碰会话状态。
+        let anchorRows = AssistantTranscriptProjector.rows(from: [
+            .taskResult(taskID: "probe-anchor", title: "t", status: "completed",
+                        summary: "s", usageTokens: nil)
+        ])
+        try require(anchorRows.contains { $0.id == ChatDeepLink.taskAnchor("probe-anchor") },
+                    "task result row exposes its jump anchor", report: &report)
+
+        // 深链只消费一次：登记 → take → 清空。
+        ChatDeepLink.request(anchor: "anchor-x", sessionID: "session-x")
+        let taken = ChatDeepLink.take()
+        try require(taken?.anchor == "anchor-x" && taken?.sessionID == "session-x"
+                    && !ChatDeepLink.hasPending,
+                    "deep link is queued once and consumed once", report: &report)
 
         let probe = AssistantNavigationProbe()
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1240, height: 860),
@@ -102,6 +129,14 @@ enum AssistantSidebarProbe {
         try require(probe.surfaceMode == "chat" && probe.railVisible && probe.historyCount == 3,
                     "initial Chat tab exposes the history rail and true count", report: &report)
         try await capture(host, name: "chat", outputPath: outputPath, report: &report)
+        // 侧栏会话下的任务子列表：展开 → 出现两条任务 → 收起。
+        try await press("assistant.history.tasks.\(ids[0])", probe: probe)
+        try require(probe.expandedSessionTaskIDs.contains(ids[0]),
+                    "chat row expands its task list", report: &report)
+        try await capture(host, name: "chat-tasks", outputPath: outputPath, report: &report)
+        try await press("assistant.history.tasks.\(ids[0])", probe: probe)
+        try require(probe.expandedSessionTaskIDs.isEmpty,
+                    "chat row collapses its task list", report: &report)
         let brainID = ObjectIdentifier(store.brain)
         let workspaceID = probe.activeWorkspaceID
         guard let setDraft = probe.setDraft else { throw Failure(description: "mounted draft binding missing") }

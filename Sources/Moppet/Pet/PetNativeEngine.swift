@@ -1,5 +1,7 @@
+import AppKit
 import AVFoundation
 import Foundation
+import QuartzCore
 import RealityKit
 import VRMKit
 import VRMRealityKit
@@ -117,8 +119,15 @@ public final class MatePetNativeEngine: NSObject, MatePetRendering {
     private var nextIdleSwitch: TimeInterval = 0
 
     private let audio = NativePetAudio()
-    private var ticker: Timer?
+    /// PERF: display-link driven animation. A 60 Hz `Timer` plus a fresh
+    /// `Task { @MainActor }` per frame cost two queue hops for every pose;
+    /// CADisplayLink delivers on the main run loop in sync with the display.
+    private var displayLink: CADisplayLink?
     private var lastTick: TimeInterval = 0
+    /// DisplayLink fires at the monitor's native rate (120 Hz on ProMotion),
+    /// but the scene update was tuned for 60 Hz. Throttle here so a fast
+    /// display cannot double the main-thread work done by `tick()`.
+    private var lastDisplayTick: CFTimeInterval = 0
     private var visemeIndex = 0
     private var visemeClock: TimeInterval = 0
     private var blinkStart: TimeInterval = -1000
@@ -498,18 +507,30 @@ public final class MatePetNativeEngine: NSObject, MatePetRendering {
     }
 
     private func startTicker() {
-        guard ticker == nil, model != nil, !paused else { return }
+        guard displayLink == nil, model != nil, !paused else { return }
         lastTick = ProcessInfo.processInfo.systemUptime
-        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.tick() }
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        ticker = timer
+        guard let screen = NSScreen.main ?? NSScreen.screens.first else { return }
+        // macOS CADisplayLink is created through the screen/view/window
+        // factory; the plain CADisplayLink(target:selector:) is iOS-only.
+        let link = screen.displayLink(target: self, selector: #selector(displayTick(_:)))
+        link.add(to: .main, forMode: .common)
+        displayLink = link
     }
 
     private func stopTicker() {
-        ticker?.invalidate()
-        ticker = nil
+        displayLink?.invalidate()
+        displayLink = nil
+    }
+
+    /// CADisplayLink fires on the main thread — no per-frame Task hop.
+    /// Skip intermediate callbacks on 120 Hz displays; ~60 Hz is what the
+    /// pose/skinning path was calibrated for, and extra frames only steal
+    /// time from SwiftUI.
+    @objc private func displayTick(_ link: CADisplayLink) {
+        let now = link.timestamp
+        if now - lastDisplayTick < 1.0 / 60.0 - 0.002 { return }
+        lastDisplayTick = now
+        tick()
     }
 
     private func tick() {

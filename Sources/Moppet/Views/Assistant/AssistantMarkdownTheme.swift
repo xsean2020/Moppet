@@ -1,8 +1,10 @@
 import SwiftUI
 import MarkdownUI
 import AppKit
+import Observation
 import A2UICore
 import A2UISwiftUI
+import BasicCatalog
 import BasicCatalogSwiftUI
 
 // MARK: - Airi chat markdown theme (R1)
@@ -170,7 +172,18 @@ struct A2UIBlockView: View {
 
     var body: some View {
         Group {
-            if let surfaceVM {
+            if let chosen = A2UIActionRegistry.shared.selections[surfaceID] {
+                // 已选择：卡片收起成一行确认，避免重复点击/以为没生效。
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(Airi.caption2Font)
+                        .foregroundStyle(Airi.success)
+                    Text(PrototypeShell.text("Selected: \(chosen)", "已选择：\(chosen)"))
+                        .font(Airi.caption2Font)
+                        .foregroundStyle(PrototypeShell.muted)
+                }
+                .padding(.vertical, 4)
+            } else if let surfaceVM {
                 // catalogs 必须与 processor 注册的一致：v0.9.1 下组件只在
                 // surface 默认 catalog（createSurface 指定的 Moppet catalog）
                 // 内解析，Surface 侧也必须能找到同一批实现。
@@ -178,6 +191,11 @@ struct A2UIBlockView: View {
                     viewModel: surfaceVM,
                     catalogs: A2UIMoppetCatalog.all,
                     defaultCatalogID: surfaceVM.defaultCatalogID ?? A2UIDSL.catalogURI)
+                    // a2ui 默认按钮是系统灰胶囊/蓝胶囊，与 Airi 的聊天卡片
+                    // 完全不搭（用户反馈「太丑、不协调」）。统一成 Airi 的
+                    // 按钮语言：8pt 圆角、caption 字号、主色实底/中性浅底/
+                    // 无底文字三档，按压与禁用都有明确反馈。
+                    .a2uiButtonStyle(MoppetA2UIButtonStyle())
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.vertical, 4)
             } else if failed {
@@ -217,6 +235,11 @@ struct A2UIBlockView: View {
                 processor.process(message: try parser.parse(jsonString: raw))
             }
             let vm = processor.surfaceGroupModel.surfacesMap.values.first
+            // 关键修复（图 2「点了没反应」）：processor 是局部变量，它持有的
+            // actionForwarder 随函数返回销毁；SurfaceViewModel.actionHandler
+            // 是 weak —— 必须把由 @State 保活的桥直接挂到 surface 上，按钮
+            // 点击才会回调到 A2UIActionBridge（进而记录选择并回传用户消息）。
+            vm?.actionHandler = actionBridge
             surfaceVM = vm
             failed = vm == nil
             compiled = true
@@ -256,8 +279,24 @@ final class A2UIActionBridge: ActionHandling, @unchecked Sendable {
                 }
             }
         }
+        // 记录本次选择（主线程）：卡片据此立刻收起成一行「已选择」。
+        // 钩子没装上（窗口生命周期错过 onAppear、或 onDisappear 已清除）时
+        // 直接走 ChatSessionStore 的调度器兜底——点按钮永远要有下文，不能
+        // 出现「事件无效」这种哑火。
         let hook = Self.onAction
-        let deliver: @MainActor () -> Void = { hook?(name, flat) }
+        let deliver: @MainActor () -> Void = {
+            let label = flat["label"] ?? name
+            A2UIActionRegistry.shared.selections[surfaceID] = label
+            if let hook {
+                hook(name, flat)
+            } else {
+                ChatSessionStore.shared.scheduler.submitPerson(
+                    PrototypeShell.text(
+                        "I tapped “\(label)” on the card (action \(name)).",
+                        "你在卡片里点击了：\(label)（动作 \(name)）"),
+                    images: [], instructions: nil)
+            }
+        }
         if Thread.isMainThread {
             MainActor.assumeIsolated { deliver() }
         } else {
@@ -267,4 +306,71 @@ final class A2UIActionBridge: ActionHandling, @unchecked Sendable {
 
     /// 渲染错误不冒泡给用户：渲染失败已有代码块回退，这里只吞掉通知。
     func handle(error: RendererError, from surfaceID: String) {}
+}
+
+/// 已点击过的 A2UI 卡片（surfaceID → 所选标签）。
+///
+/// 图 2 的两个问题都在这里收口：① 以前处理器是 `recompile()` 的局部变量，
+/// surface 只弱持有 actionForwarder，处理器一销毁按钮就哑了——现在把
+/// `A2UIBlockView.actionBridge` 直接挂到 surface 上；② 选择后必须给反馈并
+/// 收起卡片，否则用户会重复点、以为没生效。
+@Observable
+final class A2UIActionRegistry {
+    static let shared = A2UIActionRegistry()
+    var selections: [String: String] = [:]
+}
+
+// MARK: - Moppet A2UI button style (Airi 语言)
+
+/// 把 a2ui Basic Catalog 的按钮换成 Airi 的按钮语言，与聊天气泡、
+/// 「审批/问卷」里的 AiriButton 保持一致：
+/// - primary   → 主色实底 + 高对比文字（亮色白字、暗色深蓝字，同用户气泡）
+/// - default   → 中性浅底 + 主文字色（同问卷选项芯片）
+/// - borderless→ 透明底、主色文字（次级动作）
+/// 8pt 连续圆角、caption 字号、按压 0.98 缩放 + 透明度反馈。
+struct MoppetA2UIButtonStyle: A2UIButtonStyle {
+    @MainActor
+    func makeBody(configuration: A2UIButtonStyleConfiguration) -> some View {
+        let variant = configuration.variant
+        return configuration.label
+            .font(Airi.captionFont.weight(.medium))
+            .foregroundStyle(foreground(for: variant))
+            .padding(.horizontal, 14)
+            .padding(.vertical, 7)
+            .frame(minHeight: 32)
+            .background(background(for: variant),
+                        in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay {
+                if variant == .standard {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(PrototypeShell.separator(increasedContrast: false),
+                                      lineWidth: 1)
+                }
+            }
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .opacity(configuration.isDisabled ? 0.45 : 1)
+            .scaleEffect(configuration.isPressed ? 0.98 : 1)
+            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+    }
+
+    private func foreground(for variant: A2UIButtonStyleConfiguration.Variant) -> Color {
+        switch variant {
+        case .primary:
+            // 与 userBubble 相同的配对：亮色模式主色底配白字，暗色模式
+            // 主色是浅蓝，配深蓝字才够对比。
+            return Airi.dynamicColor(light: "#FFFFFF", dark: "#1E3A8A")
+        case .standard:
+            return Airi.neutral900
+        case .borderless:
+            return Airi.primary
+        }
+    }
+
+    private func background(for variant: A2UIButtonStyleConfiguration.Variant) -> Color {
+        switch variant {
+        case .primary: return Airi.primary600
+        case .standard: return Airi.neutral100
+        case .borderless: return .clear
+        }
+    }
 }

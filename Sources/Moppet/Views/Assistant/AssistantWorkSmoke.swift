@@ -60,7 +60,7 @@ enum AssistantWorkSmoke {
                 mode: .live,
                 rootOverride: root,
                 runtimeFactory: {
-                    let runtime = WorkCodingRuntime(model: model)
+                    let runtime = WorkCodingRuntime(model: model, mcpEnabled: false)
                     runtimeTracker.append(runtime)
                     return runtime
                 },
@@ -125,7 +125,7 @@ enum AssistantWorkSmoke {
             let restoredConfigurationStore = AssistantWorkspaceStore(
                 mode: .live, rootOverride: workspaceRoot,
                 runtimeFactory: {
-                    let runtime = WorkCodingRuntime(model: ScriptedModel(scripted: []))
+                    let runtime = WorkCodingRuntime(model: ScriptedModel(scripted: []), mcpEnabled: false)
                     runtimeTracker.append(runtime)
                     return runtime
                 },
@@ -171,7 +171,27 @@ enum AssistantWorkSmoke {
                         "title": "Legacy task",
                         "prompt": "legacy prompt",
                         "status": "success",
+                        "response": "Legacy final answer.",
                         "steps": [["id": "legacy-step", "label": "Legacy", "detail": "Done"]],
+                        "config": [
+                            "sessionID": "legacy-conversation",
+                            "projectID": "legacy-project",
+                            "model": "legacy-model",
+                            "depth": "low",
+                            "workspaceName": "Legacy workspace",
+                            "projectName": "Legacy project",
+                            "rootCount": 1,
+                        ],
+                        "snapshotRoots": [projectAURL.path],
+                    ], [
+                        // 旧版本把最终答案抄进了步骤详情：载入时应当被清掉。
+                        "id": "legacy-answer-task",
+                        "title": "Legacy answer task",
+                        "prompt": "legacy answer prompt",
+                        "status": "success",
+                        "response": "Legacy final answer.",
+                        "steps": [["id": "execute", "label": "执行任务",
+                                   "detail": "Legacy final answer.", "status": "success"]],
                         "config": [
                             "sessionID": "legacy-conversation",
                             "projectID": "legacy-project",
@@ -210,6 +230,23 @@ enum AssistantWorkSmoke {
                     && legacyTask?.steps.first?.status == .pending
                     && !legacyStore.drawerOpen && !legacyStore.drawerAll,
                        "legacy task configuration and state metadata decode with compatible defaults")
+                // 执行过程讲过程：旧记录里被抄进步骤详情的最终答案要清掉，
+                // 真正的步骤说明不能被误伤。
+                let legacyAnswerTask = legacyStore.tasks.first { $0.id == "legacy-answer-task" }
+                expect(legacyAnswerTask?.steps.first?.detail == "",
+                       "a legacy step that only repeated the final answer is cleared")
+                expect(legacyTask?.steps.first?.detail == "Done",
+                       "a genuine step detail survives the legacy repair")
+
+                // 折叠态的「一句思考」：首行、去 markdown 记号、超长截断。
+                expect(AssistantView.reasoningPreview(
+                    ["", "```", "**先查表结构**，再算最近三天。\n第二行"]) == "先查表结构，再算最近三天。",
+                       "the reasoning preview takes the first real line and strips markdown")
+                expect(AssistantView.reasoningPreview(
+                    [String(repeating: "很", count: 200)])?.hasSuffix("…") == true,
+                       "an overlong reasoning preview is truncated")
+                expect(AssistantView.reasoningPreview([]) == nil,
+                       "no reasoning means no preview line")
             } catch {
                 failures.append("legacy Assistant Work persistence fixture failed: \(error.localizedDescription)")
             }
@@ -358,6 +395,17 @@ enum AssistantWorkSmoke {
             expect(await waitUntil {
                 store.tasks.first(where: { $0.id == whileDrainingBID })?.status == .success
             }, "project B completes without releasing project A's cancelled executor")
+            // 执行过程讲过程，不贴结论：任务落定后步骤详情既不该是运行中的
+            // 占位说明，也不该等于最终答案。
+            if let completedTask = store.tasks.first(where: { $0.id == whileDrainingBID }) {
+                let answer = completedTask.response.trimmingCharacters(in: .whitespacesAndNewlines)
+                expect(completedTask.steps.allSatisfy {
+                    $0.detail != AssistantWorkspaceStore.workStepPlaceholder
+                }, "a finished task drops the running-step placeholder")
+                expect(completedTask.steps.allSatisfy {
+                    $0.detail.trimmingCharacters(in: .whitespacesAndNewlines) != answer
+                }, "a finished task never repeats its answer inside a step")
+            }
             expect(await remainsTrue {
                 gatedModel.isHeld("cancel-active-a") && !gatedModel.hasReturned("cancel-active-a")
                     && !gatedModel.receivedPrompts.contains("after-cancel-a")
@@ -562,6 +610,84 @@ enum AssistantWorkSmoke {
         }
 
         do {
+            // Work navigates by session: rename / delete / recency must all
+            // behave at the conversation level, and deleting a session must
+            // take its tasks with it instead of leaving orphaned rows.
+            let sessionRoot = scratch.appendingPathComponent("session-project", isDirectory: true)
+            try fm.createDirectory(at: sessionRoot, withIntermediateDirectories: true)
+            let sessionPersistenceRoot = scratch.appendingPathComponent("session-store", isDirectory: true)
+            let sessionStore = makeStore(root: sessionPersistenceRoot, model: gatedModel)
+            stores.append(sessionStore)
+            let sessionWorkspace = sessionStore.createEmptyWorkspace(named: "Session workspace")
+            let sessionProject = try sessionStore.openProject(at: sessionRoot, named: "Session project",
+                                                              in: sessionWorkspace.id)
+            expect(sessionProject.conversations.count == 1,
+                   "opening a project starts with exactly one session")
+            expect(sessionStore.sessionPhase(for: sessionProject.activeSessionID,
+                                             in: sessionProject.id) == .draft,
+                   "an untouched session reports the draft phase")
+
+            let second = sessionStore.newConversation(in: sessionProject, titled: "Session two")
+            func session(_ id: String) -> AssistantWorkspaceStore.Conversation? {
+                sessionStore.workspace(sessionWorkspace.id)?.projects
+                    .first(where: { $0.id == sessionProject.id })?
+                    .conversations.first(where: { $0.id == id })
+            }
+            expect(sessionStore.workspace(sessionWorkspace.id)?.projects
+                    .first(where: { $0.id == sessionProject.id })?.conversations.first?.id == second.id,
+                   "a new session lands at the top of the project's session list")
+
+            sessionStore.renameConversation(second.id, in: sessionProject.id, title: "  Renamed session  ")
+            expect(session(second.id)?.title == "Renamed session",
+                   "renaming a session trims and stores the new title")
+            sessionStore.renameConversation(second.id, in: sessionProject.id, title: "   ")
+            expect(session(second.id)?.title == "Renamed session",
+                   "a blank rename is ignored instead of clearing the title")
+
+            let sessionReload = makeStore(root: sessionPersistenceRoot, model: gatedModel)
+            stores.append(sessionReload)
+            expect(sessionReload.workspace(sessionWorkspace.id)?.projects
+                    .first(where: { $0.id == sessionProject.id })?
+                    .conversations.first(where: { $0.id == second.id })?.title == "Renamed session",
+                   "a session rename survives persistence and reload")
+
+            let sessionConfiguration = AssistantWorkConfiguration(
+                provider: .glm, baseURL: "", model: "offline-session", profileID: nil,
+                depth: "low", sandboxMode: .workspaceWrite, approvalPolicy: .never, networkAccess: false)
+            sessionStore.selectConversation(second.id)
+            let doomedTaskID = try sessionStore.submitWork(
+                prompt: "session-doomed", conversationID: second.id,
+                projectID: sessionProject.id, workspaceID: sessionWorkspace.id,
+                attachments: [], configuration: sessionConfiguration)
+            expect(sessionStore.tasks.contains { $0.id == doomedTaskID },
+                   "the fixture task is recorded inside its session")
+            expect(sessionStore.sessionPhase(for: second.id, in: sessionProject.id) != .draft,
+                   "a session with a task no longer reports the draft phase")
+            expect(sessionStore.workspace(sessionWorkspace.id)?.projects
+                    .first(where: { $0.id == sessionProject.id })?.conversations.first?.id == second.id,
+                   "running a task promotes its session to the top of the list")
+
+            sessionStore.deleteConversation(second.id, in: sessionProject.id)
+            expect(!sessionStore.tasks.contains { $0.id == doomedTaskID },
+                   "deleting a session removes the tasks it owns")
+            expect(session(second.id) == nil,
+                   "deleting a session removes the session row")
+            expect(sessionStore.workspace(sessionWorkspace.id)?.projects
+                    .first(where: { $0.id == sessionProject.id })?.conversations.count == 1,
+                   "deleting the active session falls back to a remaining session")
+
+            if let remaining = sessionStore.workspace(sessionWorkspace.id)?.projects
+                .first(where: { $0.id == sessionProject.id })?.conversations.first {
+                sessionStore.deleteConversation(remaining.id, in: sessionProject.id)
+                expect(sessionStore.workspace(sessionWorkspace.id)?.projects
+                        .first(where: { $0.id == sessionProject.id })?.conversations.count == 1,
+                       "deleting the last session recreates one empty session for the composer")
+            }
+        } catch {
+            failures.append("Assistant Work session smoke failed: \(error.localizedDescription)")
+        }
+
+        do {
             // Cwd is a per-conversation choice inside existing grants, not a
             // replacement authorization root. Isolate this fixture's snapshots.
             let cwdRoot = scratch.appendingPathComponent("cwd-project", isDirectory: true)
@@ -597,7 +723,7 @@ enum AssistantWorkSmoke {
                 runtimeFactory: {
                     let model: BrainModel = cwdRuntimeStarts == 0 ? cwdGatedModel : cwdModel
                     cwdRuntimeStarts += 1
-                    let runtime = WorkCodingRuntime(model: model)
+                    let runtime = WorkCodingRuntime(model: model, mcpEnabled: false)
                     runtimeTracker.append(runtime)
                     return runtime
                 },

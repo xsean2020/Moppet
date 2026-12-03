@@ -195,6 +195,42 @@ final class UserInputCenter {
         }
     }
 
+    /// 会话切换时清理主 agent（source == nil）在途提问（Brain 审计 P0-4）：
+    /// 与 dismissForSource 同构，只是匹配条件换成 source == nil——主 agent
+    /// 的 source 恒为 nil，dismissForSource(_:) 入参是非可选 String，覆盖
+    /// 不到它。pending 项走 finish(nil)→clearPending→presentNext（连续多个
+    /// 匹配则循环到非匹配为止）；queued 项摘除后直接 finish(nil)，不触碰呈示
+    /// 状态。通道单赢语义保证迟到的用户答案/超时为 no-op。任务子 agent
+    /// （source == taskID）的提问不受影响，切会话不杀任务。
+    func dismissMainAgentRequests() {
+        let op = { [weak self] in
+            guard let self else { return }
+            while let current = self.pending, current.source == nil,
+                  let channel = self.activeChannel {
+                channel.finish(nil)
+                self.clearPendingOnMain(id: current.id)
+            }
+            while let index = self.queued.firstIndex(where: { $0.request.source == nil }) {
+                let entry = self.queued.remove(at: index)
+                entry.channel.finish(nil)
+            }
+        }
+        if Thread.isMainThread {
+            op()
+        } else {
+            DispatchQueue.main.async(execute: op)
+        }
+    }
+
+    /// 主 agent 在途提问查询（P0-4）：pending/queued 里是否有 source == nil。
+    /// 与 hasRequest(source:) 分开，不改其签名（同 ApprovalCenter 的理由：
+    /// 入参改 String? 会让现有调用点的重载决议变模糊）。注意 pending 为 nil
+    /// 时 `pending?.source == nil` 恒为真，必须先解包 pending 再判 source。
+    func hasMainAgentRequest() -> Bool {
+        if let current = pending, current.source == nil { return true }
+        return queued.contains { $0.request.source == nil }
+    }
+
     private func clearPending(id: UUID?) {
         if Thread.isMainThread {
             clearPendingOnMain(id: id)

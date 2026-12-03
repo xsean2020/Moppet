@@ -120,23 +120,40 @@ struct ApprovalSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Airi.space3) {
-            if let sourceLabel {
-                Label(sourceLabel, systemImage: sourceLabel.contains(L("Task")) ? "list.bullet.rectangle" : "bubble.left")
-                    .font(Airi.caption2Font.weight(.medium))
-                    .foregroundStyle(Airi.primary)
-            }
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Image(systemName: "shield.lefthalf.filled")
-                    .font(Airi.captionFont)
-                    .foregroundStyle(Airi.primary)
-                Text(request.title)
-                    .font(Airi.emphasisFont)
-                    .foregroundStyle(Airi.neutral950)
-                Spacer(minLength: 0)
-                Text(L("Needs your approval"))
+            // 标题区：破坏性审批一眼能认出来——红色盾牌 + 徽标，而不是一行小灰字。
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Image(systemName: "shield.lefthalf.filled")
+                        .font(Airi.captionFont)
+                        .foregroundStyle(Airi.danger)
+                    Text(request.title)
+                        .font(Airi.emphasisFont)
+                        .foregroundStyle(Airi.neutral950)
+                        .lineLimit(2)
+                    Spacer(minLength: 8)
+                    Text(L("Needs your approval"))
+                        .font(Airi.caption2Font.weight(.semibold))
+                        .foregroundStyle(Airi.danger)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Airi.danger.opacity(0.08), in: Capsule())
+                }
+                if let sourceLabel {
+                    Label(sourceLabel, systemImage: sourceLabel.contains(L("Task")) ? "list.bullet.rectangle" : "bubble.left")
+                        .font(Airi.caption2Font.weight(.medium))
+                        .foregroundStyle(Airi.neutral500)
+                }
+                Text(L("Approving runs this action right away — please check the arguments first."))
                     .font(Airi.caption2Font)
                     .foregroundStyle(Airi.neutral500)
             }
+            .padding(12)
+            .background(Airi.danger.opacity(0.05),
+                        in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(Airi.danger.opacity(0.2), lineWidth: 1)
+            )
 
             let rows = structuredRows
             if rows.isEmpty {
@@ -151,9 +168,13 @@ struct ApprovalSheet: View {
                     .background(Airi.neutral100,
                                 in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             } else {
-                // 结构化参数：左键名右值，长值走等宽 + 限行，避免整屏 JSON。
-                VStack(alignment: .leading, spacing: 7) {
-                    ForEach(rows, id: \.key) { row in
+                // 结构化参数：左键名右值，行间分隔线，长值走等宽 + 限行，避免整屏 JSON。
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(L("Arguments"))
+                        .font(Airi.caption2Font.weight(.semibold))
+                        .foregroundStyle(Airi.neutral500)
+                        .padding(.bottom, 4)
+                    ForEach(Array(rows.enumerated()), id: \.element.key) { index, row in
                         HStack(alignment: .top, spacing: 10) {
                             Text(row.key)
                                 .font(Airi.caption2Font.weight(.medium))
@@ -168,11 +189,15 @@ struct ApprovalSheet: View {
                                 .textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
+                        .padding(.vertical, 6)
+                        if index < rows.count - 1 {
+                            Divider()
+                        }
                     }
                 }
-                .padding(10)
+                .padding(12)
                 .background(Airi.neutral100,
-                            in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
 
             // 原始文本永远可查（审计/复制），但默认收起——ZCode 的做法：
@@ -193,6 +218,9 @@ struct ApprovalSheet: View {
             }
 
             HStack(spacing: 8) {
+                Label(L("Auto-denies after 15 minutes"), systemImage: "clock")
+                    .font(Airi.caption2Font)
+                    .foregroundStyle(Airi.neutral500)
                 Spacer()
                 AiriButton(title: L("Deny"), variant: .secondary) { request.respond(false) }
                 AiriButton(title: L("Approve"), variant: .primary) { request.respond(true) }

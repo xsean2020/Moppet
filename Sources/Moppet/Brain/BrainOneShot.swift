@@ -20,6 +20,7 @@ enum BrainOneShot {
                 case .completed(let message, _):
                     if let message, !message.isEmpty { text = message }
                 case .toolCall: break   // never dispatched
+                case .reasoningDelta: break   // 思维链不进一次性回答
                 }
             }
             return text.trimmingCharacters(in: .whitespacesAndNewlines)
