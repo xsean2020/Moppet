@@ -6,6 +6,9 @@ struct AssistantChatPresentation: Codable, Equatable {
     var draft = ""
     var attachmentDataURLs: [String] = []
     var skillID = ""
+    /// Chat 会话级能力开关：空集合表示全部启用；Optional 兼容旧文件。
+    var disabledSkillIDs: [String]? = nil
+    var disabledMCPServerIDs: [String]? = nil
     var vendorRawValue: String?
     var baseURL = ""
     var model = ""

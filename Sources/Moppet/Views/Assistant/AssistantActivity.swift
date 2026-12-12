@@ -414,12 +414,18 @@ enum AssistantTranscriptProjector {
     /// 协议，原样保留。
     ///
     /// 哈希用 djb2：确定性（跨进程一致），非安全用途，碰撞由出现序兜底。
-    private static func stableHash(_ text: String) -> String {
+    static func stableHash(_ text: String) -> String {
         var hash: UInt64 = 5381
         for byte in text.utf8 {
             hash = (hash &* 33) &+ UInt64(byte)
         }
         return String(format: "%016llx", hash)
+    }
+
+    /// 思维链锚点：note 产生时上一条历史条目的稳定内容键。与行 id 共用同一
+    /// 套 djb2 哈希，所以同一段内容在压缩/删除中间条目后仍能重新定位。
+    static func anchorHash(for item: BrainResponseItem) -> String? {
+        itemBaseID(item)
     }
 
     /// 行内容的判别键：同 kind 同内容 ⇒ 同基础 id。

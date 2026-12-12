@@ -8,8 +8,10 @@ struct MoppetApp: App {
     // Bitmap probes must not launch the real workspace, migrate settings, or
     // restore background services before their offscreen window has rendered.
     static let isOffscreenRenderProbe: Bool = {
-        let flags: Set<String> = ["--probe-render", "--probe-window", "--probe-home",
-                                  "--probe-sidebar", "--probe-analyze-render", "--probe-a2ui"]
+        let flags: Set<String> = ["--probe-render", "--probe-window", "--probe-live", "--probe-glass",
+                                  "--probe-home",
+                                  "--probe-sidebar", "--probe-analyze-render", "--probe-a2ui",
+                                  "--pet-shot-check"]
         return !flags.isDisjoint(with: CommandLine.arguments)
     }()
 
@@ -27,6 +29,8 @@ struct MoppetApp: App {
                                        "--probe-pet-panel", "--probe-pet-scale",
                                        "--probe-imk", "--probe-analyze",
                                        "--probe-analyze-render", "--probe-render", "--probe-sidebar", "--probe-home",
+                                       "--probe-live",
+                                       "--probe-glass",
                                        "--probe-a2ui",
                                        "--net-probe",
                                        "--samples", "--hosts", "--json", "--throughput", "--jobs",
@@ -37,7 +41,9 @@ struct MoppetApp: App {
                                        "--weekday", "--hour",
                                        "--route-perf", "--win-debug", "--scheduled-clean",
                                        "--probe-imk", "--probe-chat-send",
-                                       "--probe-pet-shot", "--probe-window", "--spin"]
+                                       "--probe-pet-shot", "--probe-pet-matrix",
+                                       "--pet-shot-check", "--quick", "--full",
+                                       "--probe-window", "--spin"]
         let args = CommandLine.arguments
         // A bare "--" is the conventional separator (`swift run Moppet -- --smoke`)
         // and must not count as an unknown flag.
@@ -56,6 +62,11 @@ struct MoppetApp: App {
         // Headless self-test: `Moppet --smoke` exercises the core engine and exits.
         if args.contains("--smoke") {
             SmokeTest.run()
+        }
+        // Pixel check for a PNG produced by --probe-pet-shot. Pure file/alpha
+        // analysis, so it is safe in CI without a window or screen grant.
+        if args.contains("--pet-shot-check") {
+            PetShotCheckCLI.run(arguments: args)
         }
         // Page layout render: `--probe-render <clean|optimize> <png>
         // [light|dark] [expanded] [h=N] [w=N]` writes a PNG offscreen (no real scan, no
@@ -86,6 +97,39 @@ struct MoppetApp: App {
                                     appearance: appearance, expandFirst: expand,
                                     height: height, width: width)
             }
+        }
+        // Glass isolation experiment: `--probe-glass <dir>` renders the four
+        // reference surfaces over a saturated gradient and captures both the
+        // window composite and the view's own layer tree, so "flat" can be
+        // attributed to the material or to the capture path.
+        if let index = args.firstIndex(of: "--probe-glass") {
+            let directory = args.count > index + 1 ? args[index + 1] : "/tmp/moppet-glass"
+            GlassProbe.run(directory: directory, opaque: args.contains("opaque"))
+        }
+        // Live window render: `--probe-live <page> <png> [light|dark] [h=N] [w=N]`
+        // hosts the page in a real onscreen window and captures that window's
+        // composited surface. The only probe that shows Liquid Glass: the
+        // material is composited by the window server against the real
+        // backdrop, so `--probe-render`'s offscreen path draws it as nothing.
+        if let index = args.firstIndex(of: "--probe-live") {
+            guard args.count > index + 2 else {
+                FileHandle.standardError.write(
+                    Data("error: --probe-live needs <page> <png>\n".utf8))
+                exit(2)
+            }
+            let page = args[index + 1]
+            let output = args[index + 2]
+            let appearance = args.count > index + 3 ? args[index + 3] : "dark"
+            let height = args.compactMap { arg -> CGFloat? in
+                guard arg.hasPrefix("h=") else { return nil }
+                return CGFloat(Double(arg.dropFirst(2)) ?? 0)
+            }.first ?? 760
+            let width = args.compactMap { arg -> CGFloat? in
+                guard arg.hasPrefix("w=") else { return nil }
+                return CGFloat(Double(arg.dropFirst(2)) ?? 0)
+            }.first ?? 1240
+            LiveWindowProbe.run(page: page, outputPath: output,
+                                appearance: appearance, width: width, height: height)
         }
         // Analyze ring render: writes a PNG of the page with a synthetic
         // in-flight delete, so the overlay can be checked without screen
@@ -577,7 +621,6 @@ enum Route: String, Hashable, CaseIterable, Identifiable {
         case .largeFiles: "doc.text.magnifyingglass"
         case .orphans: "tray"
         case .history: "clock.arrow.circlepath"
-        case .tasks: "list.bullet.rectangle"
         case .tasks: "doc.badge.clock"
         case .network: "wifi"
         case .skillsMcp: "puzzlepiece.extension"
@@ -642,11 +685,14 @@ struct RootView: View {
         // Keep the system's sidebar toggle, traffic lights and split divider.
         NavigationSplitView(columnVisibility: $columnVisibility) {
             sidebar
-        } detail: {
+        }         detail: {
             // Heavy pages keep their existing deferred build and lifetimes.
             DeferredView {
                 detail
             }
+            // A soft wash in front of the canvas: the floating glass bars need a
+            // gradient behind them or the material reads as a flat tint.
+            .background { AiriGlowBackdrop() }
             .background(PrototypeShell.canvas.opacity(reduceTransparency ? 1 : 0.42))
         }
         .navigationSplitViewStyle(.balanced)
@@ -774,8 +820,6 @@ struct RootView: View {
             LargeFilesView(onClose: backToDashboard)
         case .history:
             HistoryView(onClose: backToDashboard)
-        case .tasks:
-            TaskRecordsView(onClose: backToDashboard)
         case .tasks:
             TaskRecordsView(onClose: backToDashboard)
         case .network:

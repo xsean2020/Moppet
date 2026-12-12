@@ -76,7 +76,10 @@ struct ChipPicker: View {
             }
             .padding(6)
             .frame(width: 240, alignment: .leading)
-            .background(.ultraThinMaterial)
+            // No material here on purpose: a `.popover` already carries the
+            // system's own background on macOS, and a second layer inside it
+            // only has the first layer's output to sample — the popover reads
+            // as mud instead of as a floating menu.
         }
     }
 }

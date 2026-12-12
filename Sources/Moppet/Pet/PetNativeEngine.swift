@@ -61,6 +61,10 @@ public final class MatePetNativeEngine: NSObject, MatePetRendering {
     /// 羽翼骨（挂在 Spine 上、非弹簧非动画）的 rest 旋转；applyWingFold 每帧
     /// 在其上乘收折角，让羽翼像披风一样贴背而不是水平外翻。
     private var wingRest: [(node: Entity, base: simd_quatf)] = []
+    /// 启动期自检产物：每个被写入的节点归谁所有（按名字）。
+    private(set) var boneOwnership: [String: BoneOwnership] = [:]
+    /// 弹簧组与程序化写入的重叠节点（应为空；非空则 DEBUG 下 assertionFailure）。
+    private(set) var boneOwnershipConflicts: [String] = []
     private var leftLegNode: Entity?
     private var rightLegNode: Entity?
     private var baseScale = SIMD3<Float>(repeating: 1)
@@ -101,12 +105,45 @@ public final class MatePetNativeEngine: NSObject, MatePetRendering {
     private var chibiTarget: Float = 0
     private var lastChibiFit: Float = -1
 
+    /// Probe-only readouts: the offscreen shot must wait until the damped chibi
+    /// mix has settled, or it photographs a half-shrunk head.
+    public var chibiProgress: Float { chibi }
+    public var isChibiSettled: Bool { abs(chibiTarget - chibi) < 0.01 }
+    public var isModelLoadedForProbe: Bool { model != nil }
+    /// What the renderer is actually playing, so a probe can prove the action
+    /// took effect instead of photographing the idle clip.
+    public var currentClipForProbe: String? { currentClip }
+    public var modeForProbe: String? { mode?.rawValue }
+    public var stateForProbe: String { state.rawValue }
+    public var walkDirectionForProbe: Int { walkDir }
+    public var modeElapsedForProbe: TimeInterval? {
+        mode.map { _ in time - modeStart }
+    }
+    public var pokeAgeForProbe: TimeInterval { time - pokeStart }
+    public var petAgeForProbe: TimeInterval { time - petStart }
+    public var clipDurationForProbe: TimeInterval? { animationController?.animation.duration }
+    /// Probe-only: put the current clip on an exact phase before a shot, so a
+    /// looping dance clip is sampled reproducibly instead of wherever the
+    /// wall clock happened to land.
+    public func seekClipForProbe(to seconds: TimeInterval, loops: Bool) {
+        guard let animationController, animationController.animation.duration > 0 else { return }
+        let duration = animationController.animation.duration
+        let target = loops
+            ? seconds.truncatingRemainder(dividingBy: duration)
+            : min(max(seconds, 0), duration)
+        animationController.seek(to: target)
+    }
+
     private var walkDir: Int = 0
     private var jump: Float = 0
     private var modeY: Float = 0
     private var cameraGoalPosition = SIMD3<Float>(0, 0.8, -3.2)
     private var cameraGoalLook = SIMD3<Float>(0, 0.8, 0)
     private var cameraInitialized = false
+    /// The active clip can exceed the rest-pose silhouette (sleep lies down,
+    /// shy/happy lower the feet, dance throws arms/hair wide). Refit when this
+    /// key changes, using the clip's extra margins.
+    private var lastCameraProfileKey = ""
 
     // Offline-baked Unity clips (VRMA). Playback is driven by the same
     // 60Hz tick as the procedural fallback; when a clip is active we do not
@@ -215,14 +252,19 @@ public final class MatePetNativeEngine: NSObject, MatePetRendering {
             rightLegNode = entity.humanoid.node(for: .rightUpperLeg)
             let mirrorProbe = entity.humanoid.node(for: .leftUpperArm)
             poseMirror = (mirrorProbe?.position.x ?? 0) < 0
-            // Zome 的弹簧配置已烘焙进共享资产（repair-matepet-spring-config.py）：
-            // Hair/Skirt 组 gravityPower=1——腿部碰撞胶囊扫过裙摆在行走后
-            // 能靠重力回落，不再永久外翻；Sleeve/饰品组保持 0——全局外力会把
-            // 袖口环拽下垂、整条筒袖拉变形。不要再用 externalForce 全局加
-            // 重力，它对所有弹簧组无差别生效。
+            // Zome.vrm 的 secondaryAnimation.boneGroups 实测 gravityPower：
+            // Hair 0.25、Skirt_Wing 0.2、Sleeve 0.1、Access/MiniAccess 0.08。
+            // 这些值在资产里，不由 tools/repair-matepet-spring-config.py 设置
+            // ——该脚本只移除 Wing 根骨。不要用 externalForce 全局加“重力”：
+            // 它会对所有弹簧组无差别生效，改变袖口/饰品等组的既有行为。
 
-            // Wing 骨已从弹簧组摘除（弹簧解算每帧覆写会顶掉收折姿态；VRMKit
-            // 没有摘除 API，所以在资产里摘除）。收折姿态由 applyWingFold 接管。
+            // Wing 骨必须不在 Zome.vrm 的弹簧组里：弹簧解算（model.update）在
+            // frame(delta) 之后运行，会覆写同一节点的 rotation，顶掉 applyWingFold
+            // 的收折姿态。VRMKit 没有运行时摘除 API（SpringBoneRig 是 package 内部
+            // 类型），只能改资产：运行 tools/repair-matepet-spring-config.py --apply
+            // 把 Skirt_Wing 组里的 Wing_A1_l/r 根骨移除（VRM0 弹簧会带动整棵子树，
+            // 移除两个根即可让 A1–A5 全部脱离弹簧）。资产没修时 auditBoneOwnership()
+            // 会报冲突（DEBUG 下断言）。收折姿态由 applyWingFold 接管。
             wingRest = ["Wing_A1_l", "Wing_A2_l", "Wing_A3_l",
                         "Wing_A1_r", "Wing_A2_r", "Wing_A3_r"].compactMap { name in
                 entity.findEntity(named: name).map { (node: $0, base: $0.transform.rotation) }
@@ -241,8 +283,14 @@ public final class MatePetNativeEngine: NSObject, MatePetRendering {
                 }
                 let headY = head.position(relativeTo: renderRoot).y
                 headRestY = max(0.4, headY)
+                // head 子树的 visualBounds 不作为兜底：它和全身 bbox 一样是
+                // bind-pose 静态范围（docs/MATE-PET-NATIVE.md §6.4），头子树
+                // 顶部与全身 bbox 顶部同源，取 max() 不会带来新信息；chibi
+                // 的关节缩放只能由下面的解析式补上。
                 headRadius = max(0.08, scaled.max.y + groundOffset - headRestY)
             }
+
+            auditBoneOwnership()
 
             for info in entity.availableExpressions {
                 availableExpressions.insert(info.key)
@@ -361,6 +409,17 @@ public final class MatePetNativeEngine: NSObject, MatePetRendering {
         }
     }
 
+    /// Probe-only dance with a fixed clip. `play(.dance)` picks one of
+    /// dance_01...04 at random for the live app; the matrix probe sets the clip
+    /// so a failing frame can be reproduced.
+    public func playDanceForProbe(clipIndex: Int) {
+        modeStart = time
+        mode = .dance
+        modeUntil = time + 9
+        let index = min(4, max(1, clipIndex))
+        _ = playClip("dance_0\(index)", loops: true)
+    }
+
     public func play(_ action: MatePetAction) {
         modeStart = time
         switch action {
@@ -412,6 +471,17 @@ public final class MatePetNativeEngine: NSObject, MatePetRendering {
         chibiTarget = on ? 1 : 0
         MatePetSettings.chibi = on
         if on { audio.unlock(); audio.chibiOn() }
+    }
+
+    /// Probe-only: change the mix without persisting the user's preference or
+    /// playing the chibi chime.
+    public func setChibiForProbe(_ on: Bool) {
+        chibiTarget = on ? 1 : 0
+    }
+
+    /// Probe-only: silence the synth without writing `MatePetSettings.muted`.
+    public func setMutedForProbe(_ muted: Bool) {
+        audio.muted = muted
     }
 
     public func setWalking(_ direction: Int) {
@@ -590,6 +660,15 @@ public final class MatePetNativeEngine: NSObject, MatePetRendering {
         // 否则 VRMKit 沿用上一帧的关节矩阵，网格停在旧姿态。
         if procedural || chibiChanged || !wingRest.isEmpty { model.invalidateSkinPose() }
         model.transform.translation.y = groundOffset + jump + modeY
+
+        // A clip change can ask for more width/bottom room. Snap rather than
+        // ease so the first frame of sleep/shy/dance cannot be cropped while
+        // the camera is still travelling from the previous framing.
+        let profile = cameraProfile()
+        if profile.key != lastCameraProfileKey {
+            lastCameraProfileKey = profile.key
+            refitCamera()
+        }
 
         if let mode, time >= modeUntil {
             if mode == .hide { onEvent?(.hideFinished) }
@@ -1004,11 +1083,88 @@ public final class MatePetNativeEngine: NSObject, MatePetRendering {
         model.setExpressions(weights)
     }
 
+    // MARK: - Bone ownership audit
+
+    /// 启动期只做一次：把「谁每帧写这个节点的 rotation」登记清楚，并检查
+    /// 弹簧组与程序化写入没有交集。
+    ///
+    /// 顺序是关键：`frame(delta)` 先跑程序化姿态，随后 `model.update` 的
+    /// SpringBoneRig 再写 rotation。两者同时登记一个节点时，后者静默覆盖前者
+    /// ——羽翼收折就曾因此失效。「资产里不含 Wing 弹簧」靠
+    /// tools/repair-matepet-spring-config.py 保证，只是资产层面的约定；
+    /// 这里把它变成可断言的启动期不变量：资产未修复时在此报出冲突节点。
+    ///
+    /// 注意：chibi 只写 `scale`（发根/发尾），弹簧只写 `rotation`，两者不登记
+    /// 为冲突；它们写的是 transform 的不同通道。
+    private func auditBoneOwnership() {
+        guard let model else { return }
+        var owners: [String: BoneOwnership] = [:]
+
+        func register(_ name: String?, _ ownership: BoneOwnership) {
+            guard let name, !name.isEmpty else { return }
+            owners[name] = ownership
+        }
+
+        // humanoid 骨由 applyPose / VRMA clip 驱动（骨骼通道）。
+        for rest in boneRest.values {
+            register(rest.node.name, .skeletal)
+        }
+        // 羽翼收折是本引擎独有的程序化 rotation 写入。
+        for wing in wingRest {
+            register(wing.node.name, .procedural(owner: "wingFold"))
+        }
+
+        let groups = BoneOwnershipAudit.springGroups(in: model.vrm)
+        let conflicts = BoneOwnershipAudit.overlaps(springGroups: groups, procedural: owners)
+        for group in groups {
+            for name in group.nodeNames where owners[name]?.isProcedural != true {
+                register(name, .springBone(group: group.name))
+            }
+        }
+
+        boneOwnership = owners
+        boneOwnershipConflicts = conflicts
+        guard !conflicts.isEmpty else { return }
+
+        let message = "mate-pet-native: bone ownership conflict — spring bones and "
+            + "procedural writes share nodes: \(conflicts.joined(separator: ", "))"
+        FileHandle.standardError.write(Data((message + "\n").utf8))
+
+        // Release-safe degradation: with the asset unrepaired the spring solver
+        // owns these nodes. Continuing to write the fold first only makes the
+        // wing jitter between the two poses, so hand the conflicting nodes over
+        // to the springs and say why.
+        let conflictSet = Set(conflicts)
+        let keptNames = Set(BoneOwnershipAudit.nonConflicting(
+            proceduralNames: wingRest.map(\.node.name), conflicts: conflicts))
+        let dropped = wingRest.filter { !keptNames.contains($0.node.name) }
+        if !dropped.isEmpty {
+            wingRest.removeAll { !keptNames.contains($0.node.name) }
+            for group in groups {
+                for name in group.nodeNames where conflictSet.contains(name) {
+                    owners[name] = .springBone(group: group.name)
+                }
+            }
+            boneOwnership = owners
+            let names = dropped.map(\.node.name).joined(separator: ", ")
+            FileHandle.standardError.write(Data((
+                "mate-pet-native: degraded — applyWingFold disabled for spring-owned "
+                + "nodes: \(names); run tools/repair-matepet-spring-config.py --apply\n"
+            ).utf8))
+        }
+
+        #if DEBUG
+        assertionFailure(message)
+        #endif
+    }
+
     // MARK: - Chibi / camera
 
     /// 把 T-pose 水平展开的羽翼向下收折 ~92°（与网页路径 applyWingFold 的
     /// 1.6 rad 一致），贴背如披风。羽翼不在任何弹簧组/动画轨道里，每帧
-    /// 重写同一 rest*fold 是幂等的。
+    /// 重写同一 rest*fold 是幂等的。「不在弹簧组里」这个前提由资产保证
+    /// （tools/repair-matepet-spring-config.py），并由 auditBoneOwnership() 在
+    /// 启动期校验；前提不成立时弹簧会顶掉这里的收折姿态。
     private func applyWingFold() {
         for wing in wingRest {
             let side: Float = wing.node.name.hasSuffix("_l") ? 1 : -1
@@ -1092,7 +1248,43 @@ public final class MatePetNativeEngine: NSObject, MatePetRendering {
         return changed
     }
 
-    private func refitCamera() {
+    /// Chibi 头顶解析估算的保守余量（+6%）。见 refitCamera()。
+    private static let chibiSafetyMargin: Float = 1.06
+
+    /// Extra framing for clips whose posed silhouette escapes the rest bounds
+    /// that `visualBounds()` reports. Values come from the full matrix probe
+    /// (see docs/MATE-PET-NATIVE.md §12.4.1): sleep needs much more width,
+    /// shy/happy/dance mostly need bottom room and a little width.
+    private struct CameraProfile: Equatable {
+        let key: String
+        let widthFactor: Float
+        let heightFactor: Float
+        let bottomMargin: Float
+    }
+
+    private func cameraProfile() -> CameraProfile {
+        let clip = currentClip ?? ""
+        if clip == "sleep" {
+            return CameraProfile(key: "sleep", widthFactor: 1.45,
+                                 heightFactor: 1.04, bottomMargin: 0.12)
+        }
+        if clip == "shy" {
+            return CameraProfile(key: "shy", widthFactor: 1.00,
+                                 heightFactor: 1.04, bottomMargin: 0.12)
+        }
+        if clip == "happy" || clip == "laugh" {
+            return CameraProfile(key: "happy", widthFactor: 1.03,
+                                 heightFactor: 1.03, bottomMargin: 0.12)
+        }
+        if clip.hasPrefix("dance_") {
+            return CameraProfile(key: "dance", widthFactor: 1.12,
+                                 heightFactor: 1.03, bottomMargin: 0.12)
+        }
+        return CameraProfile(key: "default", widthFactor: 1.00,
+                             heightFactor: 1.00, bottomMargin: 0.05)
+    }
+
+    private func refitCamera(snap: Bool = false) {
         guard let model, let cameraNode else { return }
         // Fit the *current* silhouette. The old fixed 1.55m stage kept the
         // camera at full-body distance while Chibi shrank the armature to 0.3,
@@ -1103,25 +1295,29 @@ public final class MatePetNativeEngine: NSObject, MatePetRendering {
         // visualBounds() ignores joint scale, so blend in the analytic chibi
         // silhouette: 头 ×2.7（原生的 chibi 只放大头，见 applyChibi）。
         let headScale = 1 + 1.7 * chibi
-        let headTop = headRestY + headRadius * headScale
+        let headTop = (headRestY + headRadius * headScale) * Self.chibiSafetyMargin
         let height = max(0.30, max(measuredH.isFinite ? measuredH : baseHeight, headTop))
         let width = max(0.24, max(measuredW.isFinite ? measuredW : baseWidth, baseWidth))
         let bottom = bounds.min.y
+        let profile = cameraProfile()
         // Fit BOTH axes: the VRM's T-pose/hair bounds are wide, and dance
         // clips go wider still; height-only framing clipped the hands.
-        let distance = max(height * 1.9, width * 2.4) + 0.3
+        // profile adds room for clip poses that `visualBounds()` cannot see.
+        let distance = max(height * 1.9 * profile.heightFactor,
+                           width * 2.4 * profile.widthFactor) + 0.3
         // 取景钉住「脚底」：视口下缘对准 bottom（只留一点影子空间），
         // 缩放时脚不动。垂直居中会让面板一变小人物的脚往上飘。
         let fov = Float(cameraNode.camera.fieldOfViewInDegrees) * .pi / 180
         let halfVisible = tan(fov / 2) * distance
-        let lookY = bottom + halfVisible - height * 0.05
+        let lookY = bottom + halfVisible - height * profile.bottomMargin
         cameraGoalLook = SIMD3<Float>(0, lookY, 0)
         cameraGoalPosition = SIMD3<Float>(0, lookY, -distance)
         if verbose {
-            FileHandle.standardError.write(Data(
-                "mate-pet-native: refit h=\(height) w=\(width) d=\(distance) chibi=\(chibi) bounds=\(bounds.min)-\(bounds.max)\n".utf8))
+            FileHandle.standardError.write(Data((
+                "mate-pet-native: refit h=\(height) w=\(width) d=\(distance) chibi=\(chibi)"
+                + " profile=\(profile.key) bounds=\(bounds.min)-\(bounds.max)\n").utf8))
         }
-        if !cameraInitialized {
+        if snap || !cameraInitialized {
             cameraInitialized = true
             cameraNode.position = cameraGoalPosition
             cameraNode.look(at: cameraGoalLook, from: cameraGoalPosition, relativeTo: renderRoot)

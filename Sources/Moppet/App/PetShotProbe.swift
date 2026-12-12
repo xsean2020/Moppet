@@ -1,14 +1,15 @@
 import AppKit
 import Pet
 
-/// `--probe-pet-shot <png> [width height]`: renders the MatePet WKWebView into
-/// a transparent PNG offscreen.
+/// `--probe-pet-shot <png> [width height] [state] [chibi]`: renders the MatePet
+/// avatar into a transparent PNG offscreen.
 ///
-/// The old probe used `SCNView.snapshot()`; the MatePet renderer is WebGL
-/// inside WKWebView, so the equivalent is `WKWebView.takeSnapshot`. A real
-/// (but transparent, mouse-ignoring) window is required because WebKit only
-/// paints views attached to a window. No screen-recording permission is
-/// involved: the snapshot comes from the web view's own compositor.
+/// - Native (macOS 15+, arm64 by default): delegated to
+///   `PetNativeShotProbe`, which draws the engine's own scene through
+///   `RealityRenderer`. No screen-recording permission.
+/// - WebView fallback: the page self-captures with `canvas.toDataURL`; a real
+///   (but transparent, mouse-ignoring) window is required because WebKit only
+///   paints views attached to a window.
 @MainActor
 enum PetShotProbe {
 
@@ -26,7 +27,27 @@ enum PetShotProbe {
                     capr: Double? = nil,
                     dedupe: Bool = false,
                     reseed: Bool = false,
-                    yaw: Double? = nil) {
+                    yaw: Double? = nil,
+                    capture: String = "reality",
+                    check: Bool = false) {
+        let environment = ProcessInfo.processInfo.environment
+        let forceWeb = environment["MOPPET_PET_WEBVIEW"] == "1"
+        let forceNative = environment["MOPPET_PET_NATIVE"] == "1"
+        #if arch(arm64)
+        let nativeByDefault = true
+        #else
+        let nativeByDefault = false
+        #endif
+        if #available(macOS 15.0, *), !forceWeb, forceNative || nativeByDefault {
+            let mode = PetNativeShotProbe.Capture(rawValue: capture) ?? .reality
+            if capture != mode.rawValue {
+                FileHandle.standardError.write(
+                    Data("probe-pet-shot: unknown capture mode '\(capture)'; using reality\n".utf8))
+            }
+            PetNativeShotProbe.run(outputPath: outputPath, width: width, height: height,
+                                   state: state, chibi: chibi, capture: mode, check: check)
+        }
+
         let engine = MatePetEngine()
         var pngData: Data?
         var finished = false

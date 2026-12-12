@@ -67,13 +67,13 @@
 
 ## 界面一览
 
-以下截图由 `--probe-window` / `--probe-pet-shot` 离屏渲染探针直接从真实视图生成（深色外观、中文界面；账户名、AI 供应商、清理统计与启动项列表为演示数据，磁盘与系统指标为本机实况），构建即可复现：
+以下截图更新于 2026-12-10，由 `--probe-window` 从当前真实视图离屏生成。截图探针跳过桌宠启动，统一使用深色外观与中文界面；账户名、AI 供应商、清理统计、启动项列表、空间大户及状态页曲线与进程列表使用演示数据，磁盘容量等部分指标为本机实况。
 
 | ![总览](assets/screenshots/dashboard.png) | ![缓存清理](assets/screenshots/clean.png) |
 |:---:|:---:|
-| **总览** — 磁盘环、快捷卡、累计清理统计 | **缓存清理** — 4 分区 24 条规则，勾选即扫描范围 |
+| **总览** — 磁盘用量、快捷操作与累计清理统计 | **缓存清理** — 扫描结果复查、搜索筛选与逐文件勾选 |
 | ![状态](assets/screenshots/status.png) | ![空间大户](assets/screenshots/spacehogs.png) |
-| **状态** — CPU/内存/磁盘/电池四象限，点象限看详情 | **空间大户** — APFS 快照 / Docker / Homebrew，只读项不删 |
+| **状态** — CPU、内存、磁盘与电池指标，实时曲线及进程列表 | **空间大户** — APFS 快照 / Docker / Homebrew，只读项不删 |
 | ![启动项](assets/screenshots/startup.png) | ![优化](assets/screenshots/optimize.png) |
 | **启动项** — 开关式启停，可逆、不删文件 | **优化** — 8 项维护任务，管理员项带锁标 |
 
@@ -82,11 +82,20 @@
   <b>设置</b> — 宠物身份 / 语言 / 定时清理 / 桌宠偏好
 </p>
 
-<p align="center">
-  <img src="assets/screenshots/pet.png" width="150" alt="桌宠" /><br/>
-  <b>桌宠 Zome</b> — Mate-Engine 的 VRM 少女（`Zome.vrm`），蹲在桌面右下角，
-  单击说话、双击开聊天窗、AI 删除前头顶弹审批卡
-</p>
+构建后可在项目根目录复现整组截图（探针跳过桌宠启动，不需要录屏权限）：
+
+```bash
+swift build
+for page in dashboard clean status spacehogs startup optimize settings; do
+  case "$page" in
+    spacehogs) height=1400 ;;
+    settings) height=1100 ;;
+    *) height=820 ;;
+  esac
+  .build/debug/Moppet --probe-window "$page" "assets/screenshots/$page.png" \
+    dark w=1184 "h=$height" -app.language zh-Hans || break
+done
+```
 
 界面设计遵循三条硬规则：**跟随系统外观**（不钉浅色/深色，靠动态 token 保证两种模式都可读）、**卡片式分区**（12pt 圆角 + 1px 描边 + 柔和投影）、**数字与进度都有动效**（环形进度弹簧插值、数字滚动）。
 

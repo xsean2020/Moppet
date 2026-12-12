@@ -30,7 +30,7 @@ struct CapabilitiesView: View {
 
     @StateObject private var skills = SkillsStore.shared
     @StateObject private var mcp = MCPCapabilityCenter.shared
-    @State private var workspaceStore = AssistantWorkspaceStore.shared
+    @StateObject private var workspaceStore = AssistantWorkspaceStore.shared
 
     @State private var tab = "skills"
     @State private var query = ""
@@ -97,10 +97,7 @@ struct CapabilitiesView: View {
                     .padding(.vertical, 10)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(PrototypeShell.surface, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .strokeBorder(PrototypeShell.separator(increasedContrast: false), lineWidth: 1)
-                    }
+                    .airiHairline(cornerRadius: 9)
                 layout
                 if !feedback.isEmpty {
                     Text(feedback)
@@ -109,11 +106,10 @@ struct CapabilitiesView: View {
                         .accessibilityLabel(Text(feedback))
                 }
             }
-            .padding(.horizontal, embedded ? 12 : 20)
-            .padding(.top, embedded ? 10 : 4)
-            .padding(.bottom, 20)
-            .frame(maxWidth: 1000)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .padding(.horizontal, 24)
+            .padding(.top, embedded ? 16 : 12)
+            .padding(.bottom, 24)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(PrototypeShell.canvas)
@@ -188,19 +184,19 @@ struct CapabilitiesView: View {
 
     @ViewBuilder
     private var layout: some View {
-        HStack(alignment: .top, spacing: 0) {
-            listPane
-                .frame(width: 236)
-            Divider().overlay(PrototypeShell.separator(increasedContrast: false))
-            detailPane
-                .frame(maxWidth: .infinity, alignment: .topLeading)
+        GeometryReader { geometry in
+            HStack(alignment: .top, spacing: 0) {
+                listPane
+                    .frame(width: min(300, max(248, geometry.size.width * 0.22)))
+                    .background(PrototypeShell.canvas.opacity(0.45))
+                Divider().overlay(PrototypeShell.separator(increasedContrast: false))
+                detailPane
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            }
         }
         .frame(maxHeight: .infinity)
         .background(PrototypeShell.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(PrototypeShell.separator(increasedContrast: false), lineWidth: 1)
-        }
+        .airiHairline(cornerRadius: 10)
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
@@ -235,10 +231,7 @@ struct CapabilitiesView: View {
             .padding(.horizontal, 9)
             .frame(height: 31)
             .background(PrototypeShell.canvas, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(PrototypeShell.separator(increasedContrast: false), lineWidth: 1)
-            }
+            .airiHairline(cornerRadius: 8)
             .padding(12)
 
             ScrollView {
@@ -281,10 +274,7 @@ struct CapabilitiesView: View {
                     .buttonStyle(.plain)
                     .padding(.vertical, 7)
                     .background(PrototypeShell.canvas, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(PrototypeShell.separator(increasedContrast: false), lineWidth: 1)
-                    }
+                    .airiHairline(cornerRadius: 8)
                     Text(PrototypeShell.text("Built-in skills need no install; add custom ones for your own workflows.", "内置技能无需安装；可添加自定义技能。"))
                         .font(Airi.caption2Font)
                         .foregroundStyle(PrototypeShell.muted)
@@ -301,10 +291,7 @@ struct CapabilitiesView: View {
                     .buttonStyle(.plain)
                     .padding(.vertical, 7)
                     .background(PrototypeShell.canvas, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(PrototypeShell.separator(increasedContrast: false), lineWidth: 1)
-                    }
+                    .airiHairline(cornerRadius: 8)
                 }
             }
             .padding(12)
@@ -391,7 +378,7 @@ struct CapabilitiesView: View {
                     }
                 }
             }
-            .padding(20)
+            .padding(28)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
@@ -781,10 +768,7 @@ struct CapabilitiesView: View {
                 .padding(.horizontal, 10)
                 .frame(height: 30)
                 .background(PrototypeShell.canvas, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .strokeBorder(PrototypeShell.separator(increasedContrast: false), lineWidth: 1)
-                }
+                .airiHairline(cornerRadius: 7)
         }
     }
 
@@ -803,7 +787,7 @@ struct CapabilitiesView: View {
                                 command: command.isEmpty ? UUID().uuidString.prefix(6).lowercased() : command,
                                 skillDescription: updated.skillDescription.trimmingCharacters(in: .whitespaces),
                                 scope: updated.scope,
-                                enabled: true,
+                                enabled: SkillsStore.shared.skill(updated.id)?.enabled ?? true,
                                 instructions: updated.instructions.trimmingCharacters(in: .whitespaces),
                                 source: updated.id.isEmpty
                                     ? "自定义 · \(Date.now.formatted(date: .abbreviated, time: .shortened))"
@@ -855,10 +839,7 @@ struct CapabilitiesView: View {
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
                     .background(PrototypeShell.canvas, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .strokeBorder(PrototypeShell.separator(increasedContrast: false), lineWidth: 1)
-                    }
+                    .airiHairline(cornerRadius: 7)
 
                 if !error.isEmpty {
                     Text(error)
@@ -905,10 +886,7 @@ struct CapabilitiesView: View {
                 .padding(.horizontal, 10)
                 .frame(height: 30)
                 .background(PrototypeShell.canvas, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .strokeBorder(PrototypeShell.separator(increasedContrast: false), lineWidth: 1)
-                }
+                .airiHairline(cornerRadius: 7)
         }
     }
 
@@ -1050,12 +1028,7 @@ struct CapabilitiesView: View {
                     kind == .primary ? AnyShapeStyle(Airi.primary)
                     : AnyShapeStyle(PrototypeShell.canvas),
                     in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay {
-                    if kind != .primary {
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(PrototypeShell.separator(increasedContrast: false), lineWidth: 1)
-                    }
-                }
+                .airiHairline(cornerRadius: 8, isActive: kind != .primary)
         }
         .buttonStyle(.plain)
         .disabled(disabled)

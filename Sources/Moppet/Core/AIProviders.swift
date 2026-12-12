@@ -44,20 +44,24 @@ struct AIProviderProfile: Codable, Identifiable, Equatable, Hashable {
     var models: [String]
     /// Wire protocol; nil in pre-format config files means OpenAI-compatible.
     var format: AIProviderFormat?
+    /// Optional exact model-id metadata; old profiles decode without it.
+    var modelContextWindows: [String: Int]?
 
     var defaultModel: String { models.first ?? "" }
     var effectiveFormat: AIProviderFormat { format ?? .chatCompletions }
 
     init(id: String, name: String, baseURL: String, models: [String],
-         format: AIProviderFormat = .chatCompletions) {
+         format: AIProviderFormat = .chatCompletions,
+         modelContextWindows: [String: Int]? = nil) {
         self.id = id
         self.name = name
         self.baseURL = baseURL
         self.models = models
         self.format = format
+        self.modelContextWindows = modelContextWindows
     }
 
-    enum CodingKeys: String, CodingKey { case id, name, baseURL, models, format }
+    enum CodingKeys: String, CodingKey { case id, name, baseURL, models, format, modelContextWindows }
 }
 
 /// One selectable entry in provider pickers: a built-in vendor or a profile.
@@ -92,8 +96,12 @@ enum AIProviderOption: Hashable, Identifiable {
 enum AIProviderRegistry {
     static let changedNotification = Notification.Name("aiProviderProfilesChanged")
 
+    /// Scoped offline fixtures override this without accessing ~/.moppet.
+    static var fileURLOverride: URL?
+
     /// Plain-file config (inspectable and hand-editable, like ZCode's).
     static var fileURL: URL {
+        if let fileURLOverride { return fileURLOverride }
         let dir = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".moppet", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -172,6 +180,10 @@ enum AIProviderRegistry {
             updated.id = "\(updated.id)-\(suffix)"
         }
         if let index = all.firstIndex(where: { $0.id == updated.id }) {
+            // Model-list refreshes and legacy imports must retain previously entered sizes.
+            let existing = all[index].modelContextWindows ?? [:]
+            let merged = existing.merging(updated.modelContextWindows ?? [:]) { _, new in new }
+            updated.modelContextWindows = merged.isEmpty ? nil : merged
             all[index] = updated
         } else {
             all.append(updated)
@@ -208,6 +220,22 @@ func AIProviderProfileKey(_ id: String) -> String {
 // MARK: - Model catalog for profiles
 
 extension AIModelCatalog {
+    static func contextWindowTokens(forProfile id: String, model: String) -> Int? {
+        guard let tokens = AIProviderRegistry.profile(id: id)?.modelContextWindows?[model],
+              tokens > 0 else { return nil }
+        return tokens
+    }
+
+    @discardableResult
+    static func setContextWindowTokens(_ tokens: Int, forProfile id: String, model: String) -> Bool {
+        guard tokens > 0, !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              var profile = AIProviderRegistry.profile(id: id) else { return false }
+        if profile.modelContextWindows == nil { profile.modelContextWindows = [:] }
+        profile.modelContextWindows?[model] = tokens
+        AIProviderRegistry.upsert(profile)
+        return true
+    }
+
     /// A profile's model menu is the profile itself (its models field is the
     /// curated list; refresh rewrites it from the endpoint).
     static func models(forProfile id: String) -> [String] {
@@ -299,6 +327,7 @@ extension AISettings {
     mutating func selectProfile(id: String) {
         guard let profile = AIProviderRegistry.profile(id: id) else { return }
         activeProfileID = id
+        contextWindowOverride = nil
         vendor = .custom             // chat-completions transport semantics
         baseURL = profile.baseURL
         if !profile.models.contains(model) {

@@ -18,10 +18,12 @@ struct AssistantMarkdownBubble: View, Equatable {
     let authorName: String
     /// 是否显示作者头部（连续助手消息省略）。
     var showHeader: Bool = true
+    var cardContextID: String? = nil
+    var onCardSelection: ((Int, String, A2UICardSelection) -> Bool)? = nil
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.content == rhs.content && lhs.authorName == rhs.authorName
-            && lhs.showHeader == rhs.showHeader
+            && lhs.showHeader == rhs.showHeader && lhs.cardContextID == rhs.cardContextID
     }
 
     @State private var hovering = false
@@ -59,21 +61,21 @@ struct AssistantMarkdownBubble: View, Equatable {
                     if hovering || copied { copyButton }
                 }
             }
-            Markdown(text)
+            Markdown(A2UICardState.renderingMarkdown(text))
                 .markdownTheme(.airiChat)
+                .environment(\.a2uiCardSelectionHandler, onCardSelection)
                 .markdownTextStyle { FontSize(13) }
                 // R1 阅读列宽收敛：气泡卡仍撑满 720 阅读列（卡片外沿对齐），
                 // 但正文限宽 640pt ≈ 中文 45 字/行，长段落不再横跨整窗。
-                .frame(maxWidth: 640, alignment: .leading)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 10)
+                .frame(maxWidth: Airi.bubbleMaxWidth, alignment: .leading)
+                .padding(Airi.bubblePadding)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    RoundedRectangle(cornerRadius: Airi.radiusBubble, style: .continuous)
                         .fill(PrototypeShell.surface)
                 )
                 .overlay {
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    RoundedRectangle(cornerRadius: Airi.radiusBubble, style: .continuous)
                         .strokeBorder(PrototypeShell.separator(increasedContrast: false), lineWidth: 1)
                 }
                 // 无头部的连续消息：hover 时复制按钮浮在卡片右上角。

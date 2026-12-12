@@ -28,6 +28,13 @@ struct LaunchItemsView: View {
     /// the summary strip and a spinner — i.e. not the list this page is.
     static var debugSeed = false
 
+    init(onClose: (() -> Void)? = nil) {
+        self.onClose = onClose
+        #if DEBUG
+        if Self.debugSeed { seedForProbe() }
+        #endif
+    }
+
     private var activeCount: Int {
         items.filter { !$0.disabled }.count
     }
@@ -54,7 +61,9 @@ struct LaunchItemsView: View {
         }
         .background(Airi.pageBackground.opacity(0.001))
         .task {
-            if Self.debugSeed { seedForProbe(); return }
+            #if DEBUG
+            if Self.debugSeed { return }
+            #endif
             guard !scannedOnce else { return }
             await scan()
         }
@@ -251,10 +260,10 @@ struct LaunchItemsView: View {
     /// Synthetic-but-plausible rows for the offscreen probe only. `program`
     /// points at real bundles where possible so the row shows a real app icon
     /// (the real page is a mix of app icons and generic plist documents).
-    private func seedForProbe() {
-        scanning = false
-        scannedOnce = true
-        hiddenSystem = 6
+    private mutating func seedForProbe() {
+        _scanning = State(initialValue: false)
+        _scannedOnce = State(initialValue: true)
+        _hiddenSystem = State(initialValue: 6)
         func make(_ label: String, _ program: String,
                   _ scope: LaunchItemsEngine.Scope,
                   disabled: Bool = false, keepAlive: Bool = true) -> LaunchItemsEngine.Item {
@@ -266,7 +275,7 @@ struct LaunchItemsView: View {
                 runAtLoad: true, keepAlive: keepAlive,
                 disabled: disabled, loaded: !disabled)
         }
-        items = [
+        _items = State(initialValue: [
             make("com.docker.socket",
                  "/Applications/Docker.app/Contents/MacOS/com.docker.socket",
                  .globalDaemons),
@@ -285,7 +294,7 @@ struct LaunchItemsView: View {
             make("homebrew.mxcl.dnsmasq",
                  "/opt/homebrew/opt/dnsmasq/bin/dnsmasq",
                  .globalDaemons, disabled: true, keepAlive: false),
-        ]
+        ])
     }
 }
 

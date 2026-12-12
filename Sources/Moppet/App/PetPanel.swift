@@ -626,6 +626,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Character render probe: WKWebView only gets a compositor once the
         // application has launched, so this must run here, not in App.init.
         let launchArgs = CommandLine.arguments
+        if let index = launchArgs.firstIndex(of: "--probe-pet-matrix") {
+            let output = launchArgs.count > index + 1 ? launchArgs[index + 1] : "/tmp/moppet-pet-matrix"
+            let quick = launchArgs.contains("--quick") && !launchArgs.contains("--full")
+            guard #available(macOS 15.0, *) else {
+                FileHandle.standardError.write(Data(
+                    "probe-pet-matrix: needs macOS 15+\n".utf8))
+                exit(2)
+            }
+            if ProcessInfo.processInfo.environment["MOPPET_PET_WEBVIEW"] == "1" {
+                FileHandle.standardError.write(Data(
+                    "probe-pet-matrix: native-only; unset MOPPET_PET_WEBVIEW\n".utf8))
+                exit(2)
+            }
+            #if !arch(arm64)
+            if ProcessInfo.processInfo.environment["MOPPET_PET_NATIVE"] != "1" {
+                FileHandle.standardError.write(Data(
+                    "probe-pet-matrix: x86_64 requires MOPPET_PET_NATIVE=1\n".utf8))
+                exit(2)
+            }
+            #endif
+            PetNativeShotProbe.runMatrix(outputDir: output, quick: quick)
+        }
         if let index = launchArgs.firstIndex(of: "--probe-pet-shot") {
             let output = launchArgs.count > index + 1 ? launchArgs[index + 1] : "/tmp/moppet-pet.png"
             let width = launchArgs.count > index + 2 ? (CGFloat(Double(launchArgs[index + 2]) ?? 460)) : 460
@@ -647,12 +669,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 .flatMap { Double($0.dropFirst("yaw=".count)) }
             let dedupe = flags.contains("dedupe")
             let reseed = flags.contains("reseed")
+            let capture = launchArgs.first(where: { $0.hasPrefix("capture=") })
+                .map { String($0.dropFirst("capture=".count)) } ?? "reality"
+            let check = flags.contains("check")
             PetShotProbe.run(outputPath: output, width: width, height: height,
                              state: state, chibi: chibi, procedural: procedural,
                              walkCycle: walkCycle, chibiToggle: chibiToggle,
                              noCollide: noCollide, allGrav: allGrav,
                              noArmCollide: noArmCollide, capr: capr, dedupe: dedupe,
-                             reseed: reseed, yaw: yaw)
+                             reseed: reseed, yaw: yaw, capture: capture, check: check)
         }
         // Bare SPM binaries (no .app bundle) launched from a terminal never
         // get activated by the system: windows render and clicks pass

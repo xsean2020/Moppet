@@ -10,8 +10,24 @@ import AISDKProviderUtils
 /// 有了位置，Chat 的投影能把「为什么这么做」放回它对应的那一轮活动里，
 /// 而不是把整场会话的思考都堆在最后。
 struct BrainReasoningNote: Equatable {
+    /// 产生时的 `items.count`。保留用于旧回放/向后兼容；条目被删除后它会
+    /// 漂移，所以优先用 `anchorBefore` 重新定位。
     var afterIndex: Int
     var text: String
+    /// 产生时上一条历史条目的内容哈希（`AssistantTranscriptProjector`）。
+    /// `afterIndex` 无法表达「删除中间条目」后的位置，锚点可以。
+    var anchorBefore: String? = nil
+}
+
+/// One configured MCP server's live connection state.
+///
+/// `.connecting` is also the state of a server this process has not tried yet;
+/// `.failed` keeps the reason and the cooldown deadline so the UI can say why
+/// the tools are missing without retrying the handshake on every frame.
+enum McpServerHealth: Equatable, Sendable {
+    case ready(toolCount: Int)
+    case connecting
+    case failed(reason: String, retryAfter: Date?)
 }
 
 enum BrainStreamEvent {    case textDelta(String)
@@ -104,7 +120,7 @@ struct SDKChatModel: BrainModel {
             messages: messages,
             stopWhen: [isStepCount(1)],   // one model round per brain turn
             providerOptions: Self.thinkingOptions(for: settings),
-            settings: CallSettings(maxOutputTokens: 4096)
+            settings: CallSettings(maxOutputTokens: BrainContextBudget(windowTokens: settings.contextWindowTokens).outputTokens)
         )
 
         return AsyncThrowingStream { (continuation: AsyncThrowingStream<BrainStreamEvent, Error>.Continuation) in
@@ -218,6 +234,9 @@ final class ScriptedModel: BrainModel {
     private(set) var receivedDevelopers: [String] = []
     /// 每轮收到的工具名（MCP 工具是否真的进了 spec 表、技能工具是否在表里）。
     private(set) var receivedSpecNames: [[String]] = []
+    /// Exact request projection, distinct from the agent's persisted transcript.
+    private(set) var receivedHistories: [[BrainResponseItem]] = []
+    private(set) var receivedInputEstimates: [Int] = []
     init(scripted: [[BrainStreamEvent]]) { self.scripted = scripted }
 
     func streamTurn(system: String, developer: String,
@@ -226,6 +245,9 @@ final class ScriptedModel: BrainModel {
         receivedSystems.append(system)
         receivedDevelopers.append(developer)
         receivedSpecNames.append(specs.map(\.name))
+        receivedHistories.append(history)
+        receivedInputEstimates.append(BrainContextBudget.estimate(system: system, developer: developer,
+                                                                 history: history, specs: specs))
         if let lastUser = history.reversed().first(where: {
             if case .message("user", _) = $0 { return true }
             return false
@@ -324,6 +346,9 @@ final class BrainAgent {
     private var mcpClients: [String: any BrainMCPTransport] = [:]
     private var mcpConnecting: Set<String> = []
     private var mcpToolInfos: [(server: String, name: String, description: String, schema: [String: Any])] = []
+    /// Chat-scoped MCP switches: denied servers stay connected, but their tools
+    /// are hidden from the model and rejected at dispatch. Guarded by `mcpLock`.
+    private var deniedMCPServerIDs: Set<String> = []
     /// Single-flight connection pass (guarded by `mcpLock`). Chat kicks it from
     /// beginSession/resume and every turn awaits it before freezing the spec
     /// list; sharing one task is what keeps two passes from rebuilding
@@ -333,6 +358,12 @@ final class BrainAgent {
     /// timeout before every single turn.
     private var mcpLastAttempt: Date?
     static let mcpRetryCooldown: TimeInterval = 30
+    /// Per-server health, guarded by `mcpLock`. Read-only snapshots go to the UI
+    /// and `/mcp`; the connection pass is the only writer.
+    private var mcpHealth: [String: McpServerHealth] = [:]
+    /// Last failure across all servers (guarded by `mcpLock`), for status
+    /// surfaces that want one line instead of the whole map.
+    private var mcpLastFailure: String?
     /// Serializes MCP state: the connection pass writes `mcpClients` /
     /// `mcpToolInfos` from its own Task while runLoop/statusText/toolContext/
     /// task-child copies read in parallel — unguarded Array/Dictionary access
@@ -401,14 +432,40 @@ final class BrainAgent {
         var projected = history
         // 从后往前插，前面的下标才不会因为插入而漂移。
         for note in notes.reversed() {
-            let index = min(max(note.afterIndex, 0), projected.count)
-            projected.insert(.reasoning(summary: note.text), at: index)
+            let index = Self.resolvedInsertIndex(for: note, in: history)
+            projected.insert(.reasoning(summary: note.text), at: min(index, projected.count))
         }
         displayCacheLock.lock()
         displayCacheValue = projected
         displayCacheLock.unlock()
         displayRevision &+= 1
     }
+
+    /// 思维链在历史里的插入位置。
+    ///
+    /// 旧实现直接 clamp `afterIndex`，一旦压缩/删除中间条目，它指向的内容
+    /// 已经变了，思考行会漂到错误的一轮后面。锚点是产生时上一条条目的内容
+    /// 哈希：先找离 `afterIndex` 最近的同名条目；找不到（内容被删）再退回
+    /// 原来的 clamp 行为，所以旧 note（`anchorBefore == nil`）不受影响。
+    static func resolvedInsertIndex(for note: BrainReasoningNote,
+                                    in items: [BrainResponseItem]) -> Int {
+        let fallback = min(max(note.afterIndex, 0), items.count)
+        guard let anchor = note.anchorBefore else { return fallback }
+        let upper = min(fallback, items.count)
+        if upper > 0 {
+            for index in stride(from: upper - 1, through: 0, by: -1)
+            where AssistantTranscriptProjector.anchorHash(for: items[index]) == anchor {
+                return index + 1
+            }
+        }
+        if let index = items.firstIndex(where: {
+            AssistantTranscriptProjector.anchorHash(for: $0) == anchor
+        }) {
+            return index + 1
+        }
+        return fallback
+    }
+
     /// 保护 isRunning / loopGeneration 的读写（§5.3）：submit 是非隔离 async
     /// （SE-0338 切到全局并发执行器），guard→占位之间含文件 I/O，两个并发
     /// 调用方可同时通过裸 guard——原子占位的前提是状态位自身受锁。
@@ -435,7 +492,16 @@ final class BrainAgent {
     /// trigger ③, the only trigger that needs no inference at all.
     private var correctedThisTurn = false
 
-    init(model: BrainModel? = nil, settings: AISettings = AISettings.load()) {
+    /// Offline runners supply isolated settings without consulting user credentials.
+    static var debugSettingsOverride: AISettings?
+
+    init(model: BrainModel? = nil, settings explicitSettings: AISettings? = nil) {
+        let settings: AISettings
+        #if DEBUG
+        settings = explicitSettings ?? Self.debugSettingsOverride ?? AISettings.load()
+        #else
+        settings = explicitSettings ?? AISettings.load()
+        #endif
         self.settings = settings
         if let model {
             self.model = model
@@ -463,15 +529,24 @@ final class BrainAgent {
     }
 
     func swapModel(_ model: BrainModel) {
-        self.model = model
+        stateLock.withLock { self.model = model }
+    }
+
+    /// Chat capability panel: hide and reject these MCP servers for subsequent
+    /// turns without tearing down live clients. Empty means everything is on.
+    func setDeniedMCPServerIDs(_ ids: Set<String>) {
+        mcpLock.withLock { deniedMCPServerIDs = ids }
     }
 
     /// Rebuild the transport from `newSettings` (or persisted settings) —
     /// provider/model switching cascades here; the next turn uses it.
     func refreshModel(settings newSettings: AISettings? = nil) {
         let s = newSettings ?? AISettings.load()
-        self.settings = s
-        self.model = Self.defaultModel(s, webSearch: webSearchEnabled)
+        let rebuilt = Self.defaultModel(s, webSearch: webSearchEnabled)
+        stateLock.withLock {
+            self.settings = s
+            self.model = rebuilt
+        }
         if s.vendor == .codex {
             // Keep the model menu on the account's real catalog (throttled
             // inside; silent when offline / token missing) and renew an
@@ -569,13 +644,102 @@ final class BrainAgent {
         if mcpEnabled { kickMCPConnect() }
     }
 
+    // MARK: - Durable A2UI decisions
+
+    /// Persist before changing memory or allowing the UI to submit the action.
+    /// Lock order is itemsLock -> Writer.appendLock; display publication and
+    /// observable error feedback happen after releasing the transcript lock.
+    @discardableResult
+    func recordA2UISelection(sessionID: String, at index: Int, expectedContent: String,
+                            blockIndex: Int, source: String, selection: A2UICardSelection) -> Bool {
+        var persistenceError: String?
+        let saved = itemsLock.withLock { () -> Bool in
+            guard self.sessionID == sessionID else { return false }
+            // Chat passes the display projection's index, which includes
+            // reasoning notes absent from persisted items. Map by position,
+            // never by matching text (two cards may have identical content).
+            var projectedIndices: [Int?] = items.indices.map { $0 }
+            for note in reasoningNotes.reversed() {
+                let insertion = Self.resolvedInsertIndex(for: note, in: items)
+                projectedIndices.insert(nil, at: min(insertion, projectedIndices.count))
+            }
+            guard projectedIndices.indices.contains(index), let itemIndex = projectedIndices[index],
+                  items[itemIndex] == .message(role: "assistant", content: expectedContent),
+                  let replacement = A2UICardState.selecting(
+                    in: expectedContent, blockIndex: blockIndex,
+                    expectedSource: source, selection: selection) else { return false }
+            guard let writer, writer.sessionID == sessionID else {
+                persistenceError = "会话记录不可用，请重新打开会话后重试。"
+                return false
+            }
+            guard writer.appendChecked(.messageReplacement(
+                index: itemIndex, expectedContent: expectedContent, replacement: replacement), history: items) else {
+                persistenceError = writer.lastAppendError ?? "无法写入会话记录。"
+                return false
+            }
+            items[itemIndex] = .message(role: "assistant", content: replacement)
+            return true
+        }
+        if let persistenceError {
+            lastError = "选择尚未保存，未发送操作：\(persistenceError)"
+        }
+        if saved {
+            if lastError?.hasPrefix("选择尚未保存，未发送操作：") == true { lastError = nil }
+            publishDisplay()
+        }
+        return saved
+    }
+
     // MARK: - MCP
+
+    /// Read-only health snapshot. Takes `mcpLock` only long enough to copy the
+    /// dictionary and never starts a connection, so SwiftUI may call it on the
+    /// main thread.
+    func mcpHealthSnapshot() -> [String: McpServerHealth] {
+        mcpLock.withLock { mcpHealth }
+    }
+
+    /// One-line explanation of the most recent MCP failure, if any.
+    var lastMCPFailureReason: String? {
+        mcpLock.withLock { mcpLastFailure }
+    }
+
+    private func recordMCPFailure(_ name: String, _ error: Error) {
+        recordMCPFailure(name, reason: error.localizedDescription)
+    }
+
+    private func recordMCPFailure(_ name: String, reason: String) {
+        let retryAfter = Date().addingTimeInterval(Self.mcpRetryCooldown)
+        mcpLock.withLock {
+            mcpHealth[name] = .failed(reason: reason, retryAfter: retryAfter)
+            mcpLastFailure = "\(name): \(reason)"
+        }
+    }
 
     func connectMCP() async {
         // Rebuild from the live client set instead of append/clear: Chat's
         // beginSession connect and Work's explicit pre-submit prepare can
         // overlap, and a stale clear would leave the model with no tools.
         var infos: [(server: String, name: String, description: String, schema: [String: Any])] = []
+
+        // Apply the frozen Work allowlist before even constructing a transport;
+        // Chat has no Work scope and retains its historical unrestricted behavior.
+        let workScope = workCodingScope
+        let stdioConfigs = BrainMCPClient.loadConfig().filter {
+            workScope?.allowsMCPServer($0.key) ?? true
+        }
+        let httpConfigs = MCPHTTPClient.loadConfig().filter {
+            workScope?.allowsMCPServer($0.key) ?? true
+        }
+        // A configured server that is not connected yet is "connecting" for the
+        // duration of this pass (including the cooldown wait before a retry).
+        let configuredNames = Set(stdioConfigs.map { $0.key })
+            .union(httpConfigs.map { $0.key })
+        mcpLock.withLock {
+            for name in configuredNames where mcpClients[name] == nil {
+                mcpHealth[name] = .connecting
+            }
+        }
 
         func claim(_ name: String) -> Bool {
             mcpLock.withLock {
@@ -588,7 +752,7 @@ final class BrainAgent {
             _ = mcpLock.withLock { mcpConnecting.remove(name) }
         }
 
-        for (name, config) in BrainMCPClient.loadConfig() {
+        for (name, config) in stdioConfigs {
             let client: any BrainMCPTransport
             var freshTools: [BrainMCPClient.ToolInfo]?
             if let existing = mcpLock.withLock({ mcpClients[name] as? BrainMCPClient }) {
@@ -596,16 +760,26 @@ final class BrainAgent {
             } else {
                 guard claim(name) else { continue }
                 defer { release(name) }
-                guard let created = try? BrainMCPClient(serverName: name, config: config) else { continue }
+                let created: BrainMCPClient
+                do {
+                    created = try BrainMCPClient(serverName: name, config: config)
+                } catch {
+                    recordMCPFailure(name, error)
+                    continue
+                }
                 do {
                     try await created.initialize()
                     let tools = try await created.listToolInfos()
-                    mcpLock.withLock { mcpClients[name] = created }
+                    mcpLock.withLock {
+                        mcpClients[name] = created
+                        mcpHealth[name] = .ready(toolCount: tools.count)
+                    }
                     emit(.toolStarted(name: "mcp:\(name)", callID: "-"))
                     emit(.toolFinished(name: "mcp:\(name) connected (\(tools.count) tools)",
                                        callID: "-", output: "", isError: false))
                     freshTools = tools
                 } catch {
+                    recordMCPFailure(name, error)
                     continue // A failed server never blocks the brain.
                 }
                 client = created
@@ -624,7 +798,7 @@ final class BrainAgent {
         // HTTP servers configured in the Capabilities page were previously
         // only usable by that page and --mcp-client. The tool loop needs them
         // too, otherwise a configured MCP server never produces a tool call.
-        for (name, endpoint) in MCPHTTPClient.loadConfig() {
+        for (name, endpoint) in httpConfigs {
             let client: any BrainMCPTransport
             var freshTools: [BrainMCPClient.ToolInfo]?
             if let existing = mcpLock.withLock({ mcpClients[name] as? BrainMCPHTTPTransport }) {
@@ -635,13 +809,17 @@ final class BrainAgent {
                 do {
                     let created = try await MCPHTTPClient.connectTransport(url: endpoint)
                     let tools = try await created.listToolInfos()
-                    mcpLock.withLock { mcpClients[name] = created }
+                    mcpLock.withLock {
+                        mcpClients[name] = created
+                        mcpHealth[name] = .ready(toolCount: tools.count)
+                    }
                     emit(.toolStarted(name: "mcp:\(name)", callID: "-"))
                     emit(.toolFinished(name: "mcp:\(name) connected (\(tools.count) tools)",
                                        callID: "-", output: "", isError: false))
                     freshTools = tools
                     client = created
                 } catch {
+                    recordMCPFailure(name, error)
                     continue // A failed server never blocks the brain.
                 }
             }
@@ -656,7 +834,16 @@ final class BrainAgent {
             }
         }
 
-        mcpLock.withLock { mcpToolInfos = infos }
+        mcpLock.withLock {
+            mcpToolInfos = infos
+            // The tool list is the authoritative count; a connected server whose
+            // cached client was reused above never re-emitted "connected".
+            var counts: [String: Int] = [:]
+            for info in infos { counts[info.server, default: 0] += 1 }
+            for name in mcpClients.keys {
+                mcpHealth[name] = .ready(toolCount: counts[name] ?? 0)
+            }
+        }
     }
 
     /// Starts (or joins) this agent's one MCP connection pass, without waiting.
@@ -798,32 +985,49 @@ final class BrainAgent {
         // 启动前校验据此放弃本次 turn。否则被取消的 turn 照常执行且 runTask
         // 句柄被下一次提交覆盖，形成双 runLoop 并发（streamingText 无锁交叉
         // 写、rollout 行交错，Stop 再也停不掉第一个 loop）。
-        let generation = stateLock.withLock { () -> Int? in
+        let claim = stateLock.withLock { () -> (generation: Int, model: BrainModel, settings: AISettings,
+                                               sessionID: String, mode: BrainChatContext.Mode)? in
             guard !isRunning, !workRetired,
                   workCodingScope == nil || !Task.isCancelled else { return nil }
             isRunning = true   // ← 在任何 await / 文件 I/O 之前完成占位
             loopGeneration += 1
-            return loopGeneration
+            return (loopGeneration, model, settings, sessionID, workCodingScope == nil ? .chat : .work)
         }
-        guard let generation else { return false }
+        guard let claim else { return false }
+        let generation = claim.generation
+        // Freeze the resolved window as well as the transport: provider metadata
+        // and model pickers may change while MCP/preparation/streaming suspends.
+        var submittedSettings = claim.settings
+        let submittedModel: BrainModel
+        if let sdk = claim.model as? SDKChatModel {
+            var transportSettings = sdk.settings
+            transportSettings.contextWindowOverride = sdk.settings.contextWindowTokens
+            submittedSettings = transportSettings
+            submittedModel = SDKChatModel(settings: transportSettings)
+        } else {
+            submittedSettings.contextWindowOverride = claim.settings.contextWindowTokens
+            submittedModel = claim.model
+        }
+        let settingsSnapshot = submittedSettings
         // The user is here: any background self-improvement yields instantly.
         BrainActivity.touch()
         Evolver.shared.cancel()
         // Commit the claim's context/input as one batch, serialized with
         // cancel. Lock order remains itemsLock -> short stateLock; beginSession
         // and rollout writes run after the stateLock epoch check has released.
-        let persisted = itemsLock.withLock { () -> Bool in
-            guard ownsLoop(generation) else { return false }
+        let currentStart = itemsLock.withLock { () -> Int? in
+            guard ownsLoop(generation) else { return nil }
             if writer == nil { beginSession() }
             writer?.append(context: turnContext)
             beginTurn(prompt: text)
+            let start = items.count
             let inputItems: [BrainResponseItem] = [.message(role: "user", content: text)]
                 + images.map { .imageItem(callID: "user", dataURL: $0) }
             items.append(contentsOf: inputItems)
             for item in inputItems { writer?.append(item: item) }
-            return true
+            return start
         }
-        guard persisted else { return false }
+        guard let currentStart else { return false }
         publishDisplay()
         // Never echo the user's question into the pet bubble — it's their
         // own words; show agent-side state instead (hideAfter 0 keeps the
@@ -842,7 +1046,9 @@ final class BrainAgent {
         let handle = stateLock.withLock { () -> Task<Void, Never>? in
             guard loopGeneration == generation, !workRetired else { return nil }
             let task = Task {
-                await runLoop(generation: generation)
+                await runLoop(generation: generation, currentStart: currentStart, query: text,
+                              model: submittedModel, settings: settingsSnapshot,
+                              sessionID: claim.sessionID, mode: claim.mode)
                 // Only the CURRENT loop owns the flag/handle — a cancelled-but-
                 // still-unwinding stale loop must not clobber a newer submit's
                 // state (that's how double runLoops used to interleave).
@@ -1008,10 +1214,8 @@ final class BrainAgent {
         if changed { publishDisplay() }
     }
 
-    /// codex `/compact` parity — a REAL model-generated summary replaces the
-    /// middle of the transcript (auto-compact above only truncates). The
-    /// summary is persisted as a `compacted` rollout record, like codex's
-    /// CompactedItem. Returns a short human-readable result line.
+    /// Manual compaction prepares durable request metadata; the transcript is retained.
+    /// Native Responses compaction is preferred when the adapter supports it.
     @discardableResult
     func compactNow() async -> String {
         guard !itemsLock.withLock({ items.isEmpty })
@@ -1048,42 +1252,22 @@ final class BrainAgent {
             // 假空闲信号。
             if owned { emit(.turnSettled) }
         }
-        let (summarizable, head) = itemsLock.withLock { () -> ([BrainResponseItem], [BrainResponseItem]) in
-            let summarizable = items.filter { item in
-                switch item {
-                case .message, .functionCall, .functionCallOutput, .taskResult: return true
-                case .reasoning, .plan, .imageItem: return false
-                }
-            }
-            return (summarizable, Array(items.prefix(2)))
-        }
+        let history = itemsLock.withLock { items }
+        let snapshot = stateLock.withLock { (model, settings, sessionID) }
         do {
-            let stream = try await model.streamTurn(
-                system: "You summarize agent conversations. Produce a dense summary (≤300 words): the user's goals, decisions made, commands/tools that ran and their outcomes, current state and next step. Plain text, no preamble.",
-                developer: "summarize",
-                history: summarizable,
-                specs: [])
-            var summary = ""
-            for try await event in stream {
-                if case .textDelta(let delta) = event { summary += delta }
-            }
-            guard !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                return "compaction skipped (empty summary from the model)"
-            }
-            let dropped = itemsLock.withLock { () -> Int in
-                let tail = Array(items.suffix(min(compactKeepTail, max(0, items.count - 2))))
-                var compacted = head
-                compacted.append(.message(
-                    role: "user",
-                    content: "[compacted summary of earlier turns]\n\(summary)"))
-                compacted.append(contentsOf: tail)
-                let dropped = items.count - compacted.count
-                items = Self.pairingSafe(compacted)
-                return dropped
-            }
-            publishDisplay()
-            writer?.append(.compacted(summary: summary))
-            return "compacted: \(dropped) items replaced by a \(summary.count)-char summary"
+            return try await BrainContextPreparation.compactForStorage(
+                model: snapshot.0, history: history,
+                budget: BrainContextBudget(windowTokens: snapshot.1.contextWindowTokens),
+                sessionID: snapshot.2,
+                system: BrainInstructions.systemPrompt(cwd: cwd, sandboxMode: sandboxMode,
+                    approvalPolicy: approvalPolicy, networkAccess: networkAccess),
+                developer: BrainInstructions.assembleDeveloperMessage(cwd: cwd),
+                isCurrent: { [weak self] in
+                    guard let self else { return false }
+                    return self.itemsLock.withLock {
+                        self.ownsLoop(compactGeneration) && self.sessionID == snapshot.2 && self.items == history
+                    }
+                })
         } catch {
             return "compaction failed: \(error.localizedDescription)"
         }
@@ -1117,15 +1301,25 @@ final class BrainAgent {
         itemsLock.lock()
         let itemCount = items.count
         itemsLock.unlock()
-        lines.append("transcript: \(itemCount) items (auto-compact at \(compactThreshold))")
+        let budget = BrainContextBudget(windowTokens: settings.contextWindowTokens)
+        lines.append("context window: \(budget.windowTokens) tokens\(settings.hasExplicitContextWindow ? "" : " (fallback estimate)"); input budget: \(budget.inputLimit); output reserve: \(budget.outputTokens)")
+        lines.append("transcript: \(itemCount) items (full history retained; request context selected per turn)")
         return lines.joined(separator: "\n")
     }
 
     /// `/mcp` — connected servers, their tools and resource availability.
     var mcpStatusText: String {
-        let (clients, allTools) = mcpLock.withLock { (mcpClients, mcpToolInfos) }
+        let (clients, allTools, health) = mcpLock.withLock {
+            (mcpClients, mcpToolInfos, mcpHealth)
+        }
         guard !clients.isEmpty else {
-            return "no MCP servers connected — configure ~/.moppet/brain/mcp.json (stdio) or mcp-http.json (HTTP)"
+            var lines = ["no MCP servers connected — configure ~/.moppet/brain/mcp.json (stdio) "
+                         + "or mcp-http.json (HTTP)"]
+            for name in health.keys.sorted() {
+                guard let status = health[name] else { continue }
+                lines.append(mcpHealthLine(name, status))
+            }
+            return lines.joined(separator: "\n")
         }
         var lines: [String] = []
         for name in clients.keys.sorted() {
@@ -1133,8 +1327,28 @@ final class BrainAgent {
             lines.append("\(name): \(tools.count) tools" +
                 (tools.isEmpty ? "" : " (" + tools.map(\.name).sorted().joined(separator: ", ") + ")"))
         }
+        // A server that failed while another connected would otherwise vanish
+        // from the status surface exactly when its missing tools matter.
+        for name in health.keys.sorted() where clients[name] == nil {
+            guard let status = health[name] else { continue }
+            lines.append(mcpHealthLine(name, status))
+        }
         lines.append("resources: list_mcp_resources / read_mcp_resource available")
         return lines.joined(separator: "\n")
+    }
+
+    private func mcpHealthLine(_ name: String, _ status: McpServerHealth) -> String {
+        switch status {
+        case .failed(let reason, let retryAfter):
+            let retry = retryAfter.map {
+                " (retry after \(ISO8601DateFormatter().string(from: $0)))"
+            } ?? ""
+            return "\(name): failed — \(reason)\(retry)"
+        case .connecting:
+            return "\(name): connecting"
+        case .ready(let count):
+            return "\(name): ready (\(count) tools)"
+        }
     }
 
     /// `/ps` — live exec sessions (codex background terminals).
@@ -1341,8 +1555,11 @@ final class BrainAgent {
         return persisted
     }
 
-    private func runLoop(generation: Int) async {
+    private func runLoop(generation: Int, currentStart: Int, query: String,
+                         model: BrainModel, settings: AISettings, sessionID: String,
+                         mode: BrainChatContext.Mode) async {
         guard ownsLoop(generation), !Task.isCancelled else { return }
+        let budget = BrainContextBudget(windowTokens: settings.contextWindowTokens)
         // Approval decisions land in the growth log through this latch — the
         // closure fires from parallel tool children, hence the lock.
         let denied = FlagBox()
@@ -1378,10 +1595,10 @@ final class BrainAgent {
             }
             developer = BrainInstructions.assembleDeveloperMessage(cwd: cwd)
                 + growthDeveloperBlock(intent: promptIntent)
-            // 能力选择器（Skills）当回合注入：只进 Chat developer 通道。
-            if let instructions = turnInstructions, !instructions.isEmpty {
-                developer += "\n\n" + instructions
-            }
+        }
+        // Both Chat and Work consume only the current submission's selected skill.
+        if let instructions = turnInstructions, !instructions.isEmpty {
+            developer += "\n\n" + instructions
         }
         // The spec list is frozen for the whole turn, so MCP has to be ready
         // before it is built — otherwise the first message of a session answers
@@ -1396,9 +1613,16 @@ final class BrainAgent {
             if !event.approved { denied.set() }
             self?.appendApproval(event)
         }
-        let (mcpTools, mcpConnected) = mcpLock.withLock { (mcpToolInfos, !mcpClients.isEmpty) }
+        // The tool closures run concurrently; capture the finished value, not
+        // the `var` they would otherwise reference (Swift 6 rejects that).
+        let turnContext = context
+        let (allMCPTools, deniedMCP, hadMCPClients) = mcpLock.withLock {
+            (mcpToolInfos, deniedMCPServerIDs, !mcpClients.isEmpty)
+        }
+        let mcpTools = allMCPTools.filter { !deniedMCP.contains($0.server) }
+        let mcpConnected = hadMCPClients && !mcpTools.isEmpty
         let specs = BrainTools.allSpecs(mcpTools: mcpTools, mcpConnected: mcpConnected,
-                                        workScope: context.workScope)
+                                        workScope: turnContext.workScope)
         if workCodingScope == nil, !mcpTools.isEmpty {
             developer += "\n\n" + Self.mcpUsageNote(mcpTools)
         }
@@ -1431,9 +1655,7 @@ final class BrainAgent {
             finishTurn(outcome)
         }
 
-        // codex /compact parity: trim the context window before each submit.
-        compactHistoryIfNeeded()
-
+        // Context preparation projects each request without rewriting live history.
         for _ in 0..<maxTurnsPerSubmit {
             if Task.isCancelled || !ownsLoop(generation) {
                 outcome.userCancelled = true
@@ -1454,9 +1676,18 @@ final class BrainAgent {
                 // 历史锁内快照（§5.5）：model 拿到的是稳定副本，ingest/换血
                 // 与流式请求互不干扰。
                 let history = itemsLock.withLock { items }
-                let stream = try await model.streamTurn(
-                    system: system, developer: developer,
-                    history: history, specs: specs
+                let stream = try await BrainContextPreparation.streamTurn(
+                    model: model, history: history, currentStart: currentStart, query: query,
+                    budget: budget, system: system, developer: developer, specs: specs,
+                    mode: mode, sessionID: sessionID,
+                    isCurrent: { [weak self] in
+                        guard let self, !Task.isCancelled else { return false }
+                        return self.itemsLock.withLock {
+                            self.ownsLoop(generation) && self.sessionID == sessionID
+                                && self.items.count >= history.count
+                                && self.items.prefix(history.count).elementsEqual(history)
+                        }
+                    }
                 )
                 for try await event in stream {
                     if Task.isCancelled || !ownsLoop(generation) {
@@ -1501,8 +1732,12 @@ final class BrainAgent {
             if !reasoningNote.isEmpty {
                 itemsLock.withLock {
                     if reasoningNotes.last?.text != reasoningNote {
-                        reasoningNotes.append(BrainReasoningNote(afterIndex: items.count,
-                                                                 text: reasoningNote))
+                        reasoningNotes.append(BrainReasoningNote(
+                            afterIndex: items.count,
+                            text: reasoningNote,
+                            anchorBefore: items.last.flatMap {
+                                AssistantTranscriptProjector.anchorHash(for: $0)
+                            }))
                     }
                 }
             }
@@ -1580,7 +1815,7 @@ final class BrainAgent {
                 if self.announcesToPet, self.ownsLoop(generation), !Task.isCancelled {
                     PetBus.shared.setState(.scanning)
                 }
-                let output = await BrainTools.dispatch(call: call, context: context) { event in
+                let output = await BrainTools.dispatch(call: call, context: turnContext) { event in
                     notify(event)
                 }
                 let isError = output.hasPrefix("error:")
@@ -1628,7 +1863,7 @@ final class BrainAgent {
                 // 超长输出先发首尾版本，同时异步让模型压成无损摘要：下一轮
                 // 起同一段输出改用摘要，精度不降、token 降。
                 var modelOutput = BrainOutputCompactor.shared.modelOutput(
-                    for: output.output, model: self.model)
+                    for: output.output, model: model)
                 if output.isError, let call = callsByID[output.callID] {
                     // 失败自动纠正：把「错误 + 本次调用的参数」放进同一条工具
                     // 输出。历史压缩/摘要都不会拆开这条，模型下一轮既能看见
@@ -1713,7 +1948,8 @@ final class BrainAgent {
     }
 
     private var toolContext: BrainTools.Context {
-        BrainTools.Context(
+        let deniedMCPServers = mcpLock.withLock { deniedMCPServerIDs }
+        return BrainTools.Context(
             turn: BrainTurnContext(cwd: cwd, sandboxMode: sandboxMode,
                                    approvalPolicy: approvalPolicy, model: modelDescription,
                                    networkAccess: networkAccess, writableRoots: writableRoots),
@@ -1725,6 +1961,7 @@ final class BrainAgent {
             writableRoots: writableRoots,
             source: workCodingScope?.id ?? taskSource,
             workScope: workCodingScope,
+            deniedMCPServerIDs: deniedMCPServers,
             allowSandboxEscalation: workCodingScope == nil
         )
     }
@@ -1783,9 +2020,12 @@ final class BrainAgent {
         // queue 保护的 @unchecked Sendable，并行 dispatch 安全），工具清单拷贝
         // 后只读——specs 与 dispatch 都齐了，也无重复连接。
         child.mcpEnabled = false
-        let (clients, toolInfos) = mcpLock.withLock { (mcpClients, mcpToolInfos) }
+        let (clients, toolInfos, denied) = mcpLock.withLock {
+            (mcpClients, mcpToolInfos, deniedMCPServerIDs)
+        }
         child.mcpClients = clients
         child.mcpToolInfos = toolInfos
+        child.deniedMCPServerIDs = denied
         child.sessionID = "\(sessionID)-t\(taskID.dropFirst("task-".count))"
         child.originator = BrainRollout.taskOriginator
         child.taskSource = taskID

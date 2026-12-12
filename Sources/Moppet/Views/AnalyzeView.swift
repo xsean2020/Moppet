@@ -254,12 +254,16 @@ struct AnalyzeView: View {
             Divider().overlay(Airi.neutral200.opacity(0.5))
             // Never stack two rings: the first-scan ring and the delete ring
             // would sit on top of each other.
-            if scanning && rootChildren.isEmpty && deleteProgress == nil {
-                initialScanPane
-            } else {
-                explorerPane
+            Group {
+                if scanning && rootChildren.isEmpty && deleteProgress == nil {
+                    initialScanPane
+                } else {
+                    explorerPane
+                }
             }
-            bottomBar
+            // The explorer scrolls under the bar so the glass refracts real
+            // rows; `safeAreaInset` keeps the last row clear of it.
+            .safeAreaInset(edge: .bottom, spacing: 0) { bottomBar }
         }
         .background(Airi.pageBackground.opacity(0.001))
         .overlay {
@@ -606,8 +610,7 @@ struct AnalyzeView: View {
             }
         }
         .padding(Airi.space4)
-        .background(.ultraThinMaterial)
-        .overlay(alignment: .top) { Divider().overlay(Airi.neutral200.opacity(0.5)) }
+        .airiFloatingGlassBar()
         .confirmationDialog(
             Text(String(format: L("Delete %lld items (%@) permanently?"), selected.count, selectedBytes.bytesFormatted)),
             isPresented: $confirmingTrash,

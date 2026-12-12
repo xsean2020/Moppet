@@ -37,6 +37,13 @@ struct SystemHogsView: View {
     /// verify the very layout it exists for.
     static var debugSeed = false
 
+    init(onClose: (() -> Void)? = nil) {
+        self.onClose = onClose
+        #if DEBUG
+        if Self.debugSeed { seedForProbe() }
+        #endif
+    }
+
     enum ConfirmationAction: Identifiable {
         case deleteSnapshots([String])
         case dockerPrune
@@ -81,7 +88,9 @@ struct SystemHogsView: View {
             Text(confirmMessage)
         }
         .task {
-            if Self.debugSeed { seedForProbe(); return }
+            #if DEBUG
+            if Self.debugSeed { return }
+            #endif
             await scan()
         }
     }
@@ -111,16 +120,16 @@ struct SystemHogsView: View {
     }
 
     /// Synthetic-but-plausible data for the offscreen probe only.
-    private func seedForProbe() {
-        scanning = false
+    private mutating func seedForProbe() {
+        _scanning = State(initialValue: false)
         let base = Date(timeIntervalSince1970: 1_791_000_000)
-        snapshots = (0..<7).map { (i: Int) -> SnapshotEngine.Snapshot in
+        _snapshots = State(initialValue: (0..<7).map { (i: Int) -> SnapshotEngine.Snapshot in
             // Step by 6h, not 1h: the row prints the DATE only, so hourly
             // samples rendered as seven identical-looking rows.
             let stamp = base.addingTimeInterval(Double(-i) * 6 * 3600)
             return SnapshotEngine.Snapshot(id: "2026-10-\(28 - i)-120000", date: stamp)
-        }
-        purgeable = 18_400_000_000
+        })
+        _purgeable = State(initialValue: 18_400_000_000)
 
         var usage = DockerEngine.Usage()
         usage.imagesCount = 6
@@ -134,10 +143,10 @@ struct SystemHogsView: View {
         usage.cacheCount = 1
         usage.cacheBytes = 420_000_000
         usage.cacheReclaimable = 420_000_000
-        docker = usage
-        dockerAvailable = true
+        _docker = State(initialValue: usage)
+        _dockerAvailable = State(initialValue: true)
 
-        brewPreview = HomebrewEngine.Preview(
+        _brewPreview = State(initialValue: HomebrewEngine.Preview(
             lines: [
                 "/opt/homebrew/Cellar/node/18.0.0 (2,140 files, 75.5MB)",
                 "/opt/homebrew/Cellar/python@3.11/3.11.4 (1,880 files, 62.1MB)",
@@ -146,18 +155,18 @@ struct SystemHogsView: View {
                 "/opt/homebrew/Cellar/ffmpeg/6.0 (204 files, 18.9MB)",
                 "/opt/homebrew/Cellar/ca-certificates/2023-08-22 (3 files, 0.2MB)"
             ],
-            totalBytes: 227_800_000)
-        brewAvailable = true
+            totalBytes: 227_800_000))
+        _brewAvailable = State(initialValue: true)
 
-        reports = [
+        _reports = State(initialValue: [
             SystemHogs.HogReport(kind: .iosBackups, path: SystemHogs.iosBackupPath,
                                  bytes: 6_200_000_000, measurable: true),
             SystemHogs.HogReport(kind: .mail, path: SystemHogs.mailPath,
                                  bytes: 1_100_000_000, measurable: true),
             SystemHogs.HogReport(kind: .messages, path: SystemHogs.messagesPath,
                                  bytes: 0, measurable: false)
-        ]
-        lastMessage = nil
+        ])
+        _lastMessage = State(initialValue: nil)
     }
 
     // MARK: - Banners

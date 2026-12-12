@@ -42,36 +42,11 @@ struct HistoryView: View {
                 .frame(maxWidth: 680)
                 .frame(maxWidth: .infinity)
             }
-            HStack(spacing: Airi.space2) {
-                Text("\(records.count) \(L("runs")) · \(totalFreed.bytesFormatted) \(L("freed in total"))")
-                    .font(Airi.captionFont)
-                    .foregroundStyle(Airi.neutral500)
-                Spacer()
-                if !records.isEmpty {
-                    AiriButton(title: L("Export CSV"), icon: "square.and.arrow.up", variant: .secondary) {
-                        export(.csv)
-                    }
-                    AiriButton(title: L("Export JSON"), icon: "square.and.arrow.up", variant: .secondary) {
-                        export(.json)
-                    }
-                    AiriButton(title: L("Export PDF"), icon: "square.and.arrow.up", variant: .secondary) {
-                        exportPDF()
-                    }
-                }
-                AiriButton(title: L("Reload"), icon: "arrow.clockwise", variant: .secondary) {
-                    records = HistoryStore.load()
-                    expanded = []
-                }
-                if !records.isEmpty {
-                    AiriButton(title: L("Clear"), icon: "trash", variant: .destructive,
-                               disabled: isClearing, busy: isClearing) {
-                        confirmingClear = true
-                    }
-                }
-            }
-            .padding(Airi.space4)
-            .background(.ultraThinMaterial)
-            .overlay(alignment: .top) { Divider().overlay(Airi.neutral200.opacity(0.5)) }
+            // The bar floats over the list instead of sitting below it, so the
+            // audit rows scroll under the glass and the material has real
+            // content to refract. `safeAreaInset` still reserves the bar's
+            // height, so the last row is never hidden behind it.
+            .safeAreaInset(edge: .bottom, spacing: 0) { bottomBar }
         }
         .background(Airi.pageBackground.opacity(0.001))
         .confirmationDialog(
@@ -95,6 +70,40 @@ struct HistoryView: View {
                         records.count))
         }
         .onAppear { records = HistoryStore.load() }
+    }
+
+    /// Chrome bar under the audit list. Glass on macOS 26; the frosted
+    /// material this page always had below that.
+    private var bottomBar: some View {
+        HStack(spacing: Airi.space2) {
+            Text("\(records.count) \(L("runs")) · \(totalFreed.bytesFormatted) \(L("freed in total"))")
+                .font(Airi.captionFont)
+                .foregroundStyle(Airi.neutral500)
+            Spacer()
+            if !records.isEmpty {
+                AiriButton(title: L("Export CSV"), icon: "square.and.arrow.up", variant: .secondary) {
+                    export(.csv)
+                }
+                AiriButton(title: L("Export JSON"), icon: "square.and.arrow.up", variant: .secondary) {
+                    export(.json)
+                }
+                AiriButton(title: L("Export PDF"), icon: "square.and.arrow.up", variant: .secondary) {
+                    exportPDF()
+                }
+            }
+            AiriButton(title: L("Reload"), icon: "arrow.clockwise", variant: .secondary) {
+                records = HistoryStore.load()
+                expanded = []
+            }
+            if !records.isEmpty {
+                AiriButton(title: L("Clear"), icon: "trash", variant: .destructive,
+                           disabled: isClearing, busy: isClearing) {
+                    confirmingClear = true
+                }
+            }
+        }
+        .padding(Airi.space4)
+        .airiFloatingGlassBar()
     }
 
     @State private var confirmingClear = false

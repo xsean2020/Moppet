@@ -13,6 +13,10 @@ DerivedData/
 *.p12
 *.mobileprovision
 
+# 22 MB asset backup written by tools/repair-matepet-spring-config.py
+*.vrm.bak
+__pycache__/
+
 # Local tool output (Qoder repowiki / IDE caches) — never published
 .qoder/
 

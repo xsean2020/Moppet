@@ -12,6 +12,8 @@ struct SettingsView: View {
     @State private var saveError: String?
     @State private var ai = AISettings.load()
     @State private var aiTestResult: String?
+    @State private var activeModelEdited = false
+    @State private var contextMetadataRevision = 0
     @State private var mcpService = MCPAppService.shared
     @State private var language = L10n.current
     @State private var codexLoginState: String?
@@ -287,6 +289,59 @@ struct SettingsView: View {
         }
     }
 
+    /// Offline render page showing estimated builtin capacity and configured profile capacity.
+    @MainActor
+    static func debugModelContextFixture() -> some View {
+#if DEBUG
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(
+            "settings-model-context-\(UUID().uuidString)", isDirectory: true)
+        let suite = "moppet-settings-model-context-\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suite) else {
+            fatalError("Could not create isolated settings model context defaults")
+        }
+        do {
+            try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        } catch {
+            fatalError("Could not create settings model context fixture: \(error)")
+        }
+        defaults.removePersistentDomain(forName: suite)
+        AIModelCatalog.defaultsOverride = defaults
+        AIProviderRegistry.fileURLOverride = root.appendingPathComponent("ai-providers.json")
+        AIModelCatalog.setModels([AIVendor.glm.defaultModel], for: .glm)
+        let profile = AIProviderProfile(
+            id: "render-context-profile", name: "Offline 128k Provider",
+            baseURL: "https://fixture.invalid/v1", models: ["fixture-profile-model"],
+            modelContextWindows: ["fixture-profile-model": 128_000])
+        AIProviderRegistry.upsert(profile)
+
+        return ScrollView {
+            VStack(alignment: .leading, spacing: Airi.space3) {
+                Text(modelContextText("Model context capacity", "模型上下文容量"))
+                    .font(Airi.cardTitleFont)
+                    .foregroundStyle(Airi.neutral950)
+                Text(modelContextText(
+                    "Offline fixture · builtin model has no size metadata; profile model is configured at 128k.",
+                    "离线预览 · 内置模型未提供容量信息；自定义模型已设置为 128k。"))
+                    .font(Airi.captionFont)
+                    .foregroundStyle(Airi.neutral500)
+                SettingsCard {
+                    ModelCatalogEditor(vendor: .glm)
+                }
+                ProfileCard(profile: profile, isNew: false, isActiveProvider: false,
+                            onChange: {}, onCommitDraft: { _, _ in }, onDiscard: {},
+                            skipKeyReadForFixture: true)
+            }
+            .padding(Airi.space4)
+            .frame(maxWidth: 720, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .top)
+        }
+        .background(Airi.pageBackground)
+#else
+        return EmptyView()
+#endif
+    }
+
     /// Per-vendor editable model catalog: delete rows, add model ids, and
     /// pull the provider's live list when it has a models endpoint. This is
     /// the user's correction surface — no more waiting for an app update
@@ -295,6 +350,7 @@ struct SettingsView: View {
         let vendor: AIVendor
         @State private var models: [String] = []
         @State private var draft = ""
+        @State private var draftContextWindow = ""
         @State private var result: String?
         @State private var refreshing = false
         /// True while a model row is being deleted — disables the trash button
@@ -380,6 +436,12 @@ struct SettingsView: View {
                     .textFieldStyle(.plain)
                     .font(.system(size: 12, design: .monospaced))
                     .onSubmit(addDraft)
+                TextField(modelContextText("Context tokens", "上下文 token 数"), text: $draftContextWindow)
+                    .textFieldStyle(.plain)
+                    .font(Airi.monoCaption2Font)
+                    .frame(width: 100)
+                    .accessibilityLabel(Text(modelContextText("Context window tokens", "上下文窗口（token）")))
+                    .onSubmit(addDraft)
                 Button {
                     addDraft()
                 } label: {
@@ -389,7 +451,8 @@ struct SettingsView: View {
                                          ? Airi.neutral200.opacity(0.9) : Airi.primary)
                 }
                 .buttonStyle(.plain)
-                .disabled(draft.trimmingCharacters(in: .whitespaces).isEmpty)
+                .disabled(draft.trimmingCharacters(in: .whitespaces).isEmpty
+                          || AIModelCatalog.validatedContextWindow(draftContextWindow) == nil)
                 .help(L("Add"))
             }
             .padding(.horizontal, 10)
@@ -405,6 +468,10 @@ struct SettingsView: View {
                     .truncationMode(.middle)
                     .textSelection(.enabled)
                 Spacer()
+                ModelContextWindowEditor(tokens: AIModelCatalog.contextWindowTokens(for: vendor, model: model)) { tokens in
+                    AIModelCatalog.setContextWindowTokens(tokens, for: vendor, model: model)
+                }
+                .id("\(vendor.rawValue)/\(model)")
                 Button {
                     deletingModel = model
                     Task {
@@ -435,8 +502,17 @@ struct SettingsView: View {
         }
 
         private func addDraft() {
-            AIModelCatalog.addModel(draft, for: vendor)
+            guard let tokens = AIModelCatalog.validatedContextWindow(draftContextWindow) else {
+                result = modelContextText("Enter a positive whole context window size in tokens.", "请输入大于零的整数 token 数作为上下文窗口大小。")
+                return
+            }
+            let model = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !model.isEmpty else { return }
+            AIModelCatalog.setContextWindowTokens(tokens, for: vendor, model: model)
+            AIModelCatalog.addModel(model, for: vendor)
             draft = ""
+            draftContextWindow = ""
+            result = nil
             reload()
         }
 
@@ -475,6 +551,13 @@ struct SettingsView: View {
                 // changed the settings — reload or this card's next Save
                 // would write the stale snapshot back over them.
                 ai = AISettings.load()
+                activeModelEdited = false
+            }
+            .onReceive(NotificationCenter.default.publisher(for: AIModelCatalog.changedNotification)) { _ in
+                contextMetadataRevision &+= 1
+            }
+            .onReceive(NotificationCenter.default.publisher(for: AIProviderRegistry.changedNotification)) { _ in
+                contextMetadataRevision &+= 1
             }
     }
 
@@ -549,7 +632,7 @@ struct SettingsView: View {
                             .textFieldStyle(.plain)
                     }
                     labeledField(L("Model"), field: .model) {
-                        TextField("model id", text: $ai.model)
+                        TextField("model id", text: activeModelBinding)
                             .textFieldStyle(.plain)
                     }
                     labeledField(L("API Key (profile)"), field: .apiKey) {
@@ -565,19 +648,73 @@ struct SettingsView: View {
                 } else {
                     modelFields
                 }
+                activeContextWindowField
                 HStack(spacing: Airi.space2) {
-                    AiriButton(title: L("Save"), icon: "tray.and.arrow.down") {
+                    AiriButton(title: L("Save"), icon: "tray.and.arrow.down", disabled: activeModelNeedsContextWindow) {
+                        guard !activeModelNeedsContextWindow else { return }
                         ai.save()
+                        activeModelEdited = false
                         AISettingsCoordinator.broadcast(ai)
                         aiTestResult = "Saved ✓"
                     }
-                    AiriButton(title: L("Test connection"), variant: .secondary) {
+                    AiriButton(title: L("Test connection"), variant: .secondary, disabled: activeModelNeedsContextWindow) {
                         testAI()
                     }
                     if let aiTestResult {
                         Text(aiTestResult).font(Airi.captionFont).foregroundStyle(Airi.neutral500)
                     }
                 }
+            }
+        }
+    }
+
+    private var activeModelBinding: Binding<String> {
+        Binding(get: { ai.model }, set: {
+            ai.model = $0
+            ai.contextWindowOverride = nil
+            activeModelEdited = true
+        })
+    }
+
+    private var activeModelNeedsContextWindow: Bool {
+        _ = contextMetadataRevision
+        return ai.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || (activeModelEdited && !ai.hasExplicitContextWindow)
+    }
+
+    private var activeContextWindowField: some View {
+        let _ = contextMetadataRevision
+        let tokens = ai.hasExplicitContextWindow ? ai.contextWindowTokens : nil
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(modelContextText("Context window tokens", "上下文窗口（token）"))
+                    .font(Airi.captionFont)
+                    .foregroundStyle(Airi.neutral500)
+                Spacer()
+                ModelContextWindowEditor(tokens: tokens) { value in
+                    let model = ai.model.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !model.isEmpty else { return }
+                    ai.model = model
+                    ai.contextWindowOverride = nil
+                    if let profileID = ai.activeProfileID {
+                        AIModelCatalog.setContextWindowTokens(value, forProfile: profileID, model: model)
+                        var models = AIModelCatalog.models(forProfile: profileID)
+                        if !models.contains(model) {
+                            models.append(model)
+                            AIModelCatalog.setModels(models, forProfile: profileID)
+                        }
+                    } else {
+                        AIModelCatalog.setContextWindowTokens(value, for: ai.vendor, model: model)
+                        AIModelCatalog.addModel(model, for: ai.vendor)
+                    }
+                    contextMetadataRevision &+= 1
+                }
+                .id("\(ai.providerOption.id)/\(ai.model)")
+            }
+            if activeModelNeedsContextWindow {
+                Text(modelContextText("Set a positive whole context window size before saving a new model.", "保存新模型前，请设置大于零的整数 token 上下文窗口大小。"))
+                    .font(Airi.caption2Font)
+                    .foregroundStyle(Airi.danger)
             }
         }
     }
@@ -627,7 +764,7 @@ struct SettingsView: View {
     @ViewBuilder
     private var modelFields: some View {
         labeledField(L("Model"), field: .model) {
-            TextField(ai.vendor.defaultModel, text: $ai.model)
+            TextField(ai.vendor.defaultModel, text: activeModelBinding)
                 .textFieldStyle(.plain)
         }
         ModelCatalogEditor(vendor: ai.vendor)
@@ -1350,6 +1487,63 @@ private struct PetSizeSlider: View {
     }
 }
 
+private func modelContextText(_ english: String, _ chinese: String) -> String {
+    switch L10n.current {
+    case .chinese:
+        chinese
+    case .english:
+        english
+    case .system:
+        Locale.preferredLanguages.first?.hasPrefix("zh") == true ? chinese : english
+    }
+}
+
+private func modelContextStatus(_ tokens: Int?) -> String {
+    guard let tokens, tokens > 0 else {
+        return modelContextText("8192 · estimated", "8192 · 估算")
+    }
+    let amount = tokens.isMultiple(of: 1000) ? "\(tokens / 1000)k" : String(tokens)
+    return "\(amount) · \(modelContextText("configured", "已配置"))"
+}
+
+/// Shared exact-token editor for active models and built-in catalog rows.
+private struct ModelContextWindowEditor: View {
+    let tokens: Int?
+    let onSave: (Int) -> Void
+    @State private var draft = ""
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 2) {
+            HStack(spacing: 5) {
+                TextField(modelContextText("8192 (estimated)", "8192（估算）"), text: $draft)
+                    .textFieldStyle(.roundedBorder)
+                    .font(Airi.monoCaption2Font)
+                    .frame(width: 120)
+                    .accessibilityLabel(Text(modelContextText("Context window tokens", "上下文窗口（token）")))
+                    .onSubmit(save)
+                Button(action: save) {
+                    Image(systemName: "checkmark.circle")
+                        .foregroundStyle(Airi.primary)
+                }
+                .buttonStyle(.plain)
+                .disabled(AIModelCatalog.validatedContextWindow(draft) == nil)
+                .help(modelContextText("Save context window size", "保存上下文窗口大小"))
+                .accessibilityLabel(Text(modelContextText("Save context window size", "保存上下文窗口大小")))
+            }
+            Text(modelContextStatus(tokens))
+                .font(Airi.caption2Font)
+                .foregroundStyle(tokens == nil ? Airi.neutral500 : Airi.success)
+        }
+        .onAppear { draft = tokens.map(String.init) ?? "" }
+        .onChange(of: tokens) { _, value in draft = value.map(String.init) ?? "" }
+    }
+
+    private func save() {
+        guard let value = AIModelCatalog.validatedContextWindow(draft) else { return }
+        onSave(value)
+    }
+}
+
 /// One custom provider rendered as its own card (ZCode style): the provider
 /// NAME is the card title with a … menu (rename / delete), Base URL, API
 /// 格式, API key (show/hide) and the per-row model list are inline. New
@@ -1366,12 +1560,17 @@ struct ProfileCard: View {
     /// orphan the key.
     let onCommitDraft: (AIProviderProfile, String) -> Void
     let onDiscard: () -> Void
+    /// Render fixtures must never consult the user's API-key store.
+    var skipKeyReadForFixture = false
 
     @State private var name = ""
     @State private var baseURL = ""
     @State private var format: AIProviderFormat = .chatCompletions
     @State private var apiKey = ""
     @State private var modelRows: [String] = []
+    @State private var contextRows: [String] = []
+    @State private var importedModelIDs: Set<String> = []
+    @State private var contextMetadata: [String: Int] = [:]
     @State private var showKey = false
     @State private var renaming = false
     @State private var renameDraft = ""
@@ -1384,10 +1583,32 @@ struct ProfileCard: View {
         modelRows.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
     }
 
+    private var validModelContextWindows: Bool {
+        modelRows.indices.allSatisfy { index in
+            let model = modelRows[index].trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !model.isEmpty else { return true }
+            let text = contextRows.indices.contains(index) ? contextRows[index] : ""
+            return AIModelCatalog.validatedContextWindow(text) != nil
+                || (text.isEmpty && importedModelIDs.contains(model))
+        }
+    }
+
+    private var editedContextWindows: [String: Int] {
+        var values = contextMetadata
+        for index in modelRows.indices where contextRows.indices.contains(index) {
+            let model = modelRows[index].trimmingCharacters(in: .whitespacesAndNewlines)
+            if !model.isEmpty, let tokens = AIModelCatalog.validatedContextWindow(contextRows[index]) {
+                values[model] = tokens
+            }
+        }
+        return values
+    }
+
     private var canSave: Bool {
         !name.trimmingCharacters(in: .whitespaces).isEmpty
             && !baseURL.trimmingCharacters(in: .whitespaces).isEmpty
             && !models.isEmpty
+            && validModelContextWindows
             && nameError == nil
     }
 
@@ -1460,8 +1681,21 @@ struct ProfileCard: View {
                             TextField(L("model id, e.g. glm-4.6"), text: $modelRows[index])
                                 .textFieldStyle(.roundedBorder)
                                 .font(.system(size: 12, design: .monospaced))
+                            TextField(modelContextText("Context tokens", "上下文 token 数"), text: $contextRows[index])
+                                .textFieldStyle(.roundedBorder)
+                                .font(Airi.monoCaption2Font)
+                                .frame(width: 110)
+                                .accessibilityLabel(Text(modelContextText("Context window tokens", "上下文窗口（token）")))
+                            Text(modelContextStatus(
+                                AIModelCatalog.validatedContextWindow(contextRows[index]) ?? contextMetadata[modelRows[index].trimmingCharacters(in: .whitespacesAndNewlines)]))
+                                .font(Airi.caption2Font)
+                                .foregroundStyle(AIModelCatalog.validatedContextWindow(contextRows[index]) == nil
+                                    && contextMetadata[modelRows[index].trimmingCharacters(in: .whitespacesAndNewlines)] == nil
+                                    ? Airi.neutral500 : Airi.success)
+                                .lineLimit(1)
                             Button {
                                 modelRows.remove(at: index)
+                                contextRows.remove(at: index)
                             } label: {
                                 Image(systemName: "trash")
                                     .font(Airi.footnoteFont)
@@ -1475,7 +1709,11 @@ struct ProfileCard: View {
                     }
                     AiriButton(title: L("Add model"), icon: "plus", variant: .secondary) {
                         modelRows.append("")
+                        contextRows.append("")
                     }
+                    Text(modelContextText("Context size is a positive whole token count. Imported models without metadata use 8192; new manual models require a size.", "上下文大小使用大于零的整数 token 数。未提供容量信息的导入模型使用 8192；手动添加新模型时必须填写。"))
+                        .font(Airi.caption2Font)
+                        .foregroundStyle(validModelContextWindows ? Airi.neutral500 : Airi.danger)
                 }
 
                 HStack(spacing: Airi.space2) {
@@ -1486,10 +1724,14 @@ struct ProfileCard: View {
                             probe.baseURL = baseURL
                             probe.format = format
                             probe.models = models
+                            probe.modelContextWindows = editedContextWindows
                             let result = await AIModelCatalog.refreshProfile(probe)
                             if result.hasPrefix("✓"),
                                let refreshed = AIProviderRegistry.profile(id: profile.id) {
+                                contextMetadata = refreshed.modelContextWindows ?? [:]
+                                contextRows = refreshed.models.map { contextMetadata[$0].map(String.init) ?? "" }
                                 modelRows = refreshed.models
+                                importedModelIDs.formUnion(refreshed.models)
                             }
                             testResult = result
                             refreshing = false
@@ -1521,8 +1763,13 @@ struct ProfileCard: View {
             name = profile.name
             baseURL = profile.baseURL
             format = profile.effectiveFormat
+            contextMetadata = profile.modelContextWindows ?? [:]
+            contextRows = profile.models.map { contextMetadata[$0].map(String.init) ?? "" }
             modelRows = profile.models
-            apiKey = APIKeyStore.read(slot: AIProviderProfileKey(profile.id)) ?? ""
+            importedModelIDs = Set(profile.models)
+            apiKey = skipKeyReadForFixture
+                ? ""
+                : (APIKeyStore.read(slot: AIProviderProfileKey(profile.id)) ?? "")
         }
     }
 
@@ -1621,6 +1868,7 @@ struct ProfileCard: View {
     // MARK: save (draft creates; existing card persists fields)
 
     private func save() {
+        guard validModelContextWindows else { return }
         let candidate = name.trimmingCharacters(in: .whitespaces)
         guard !candidate.isEmpty else {
             nameError = L("Name cannot be empty")
@@ -1639,6 +1887,7 @@ struct ProfileCard: View {
         saved.baseURL = baseURL.trimmingCharacters(in: .whitespaces)
         saved.format = format
         saved.models = models
+        saved.modelContextWindows = editedContextWindows.isEmpty ? nil : editedContextWindows
         if isNew {
             // Slug collision → registry suffixes the id; display names are
             // the unique dimension users see.

@@ -23,12 +23,20 @@ final class TranscriptProjectionStore {
     private(set) var rows: [AssistantTranscriptRow] = []
 
     @ObservationIgnored private var cachedItems: [BrainResponseItem] = []
+    @ObservationIgnored private var cachedResultsOnly = false
+    @ObservationIgnored private var cachedIsWorking = false
 
-    /// items 未变（等值）→ 返回缓存；变化 → 重投影一次并缓存。
-    func rows(for items: [BrainResponseItem]) -> [AssistantTranscriptRow] {
-        if items != cachedItems {
+    /// Chat opts into results only; the default retains the complete projection.
+    func rows(for items: [BrainResponseItem], resultsOnly: Bool = false,
+              isWorking: Bool = false) -> [AssistantTranscriptRow] {
+        if items != cachedItems || resultsOnly != cachedResultsOnly || isWorking != cachedIsWorking {
             cachedItems = items
-            rows = AssistantTranscriptProjector.rows(from: items)
+            cachedResultsOnly = resultsOnly
+            cachedIsWorking = isWorking
+            let projected = AssistantTranscriptProjector.rows(from: items)
+            rows = resultsOnly
+                ? AssistantChatTranscriptProjector.rows(from: projected, items: items, isWorking: isWorking)
+                : projected
         }
         return rows
     }

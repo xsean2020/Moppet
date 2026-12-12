@@ -81,6 +81,38 @@ final class ClosureMenuItem: NSMenuItem {
     @objc private func fire() { handler() }
 }
 
+/// Visual tone of a speech-bubble message. `QuickChat` marks failed turns
+/// with a leading "✗"; the bubble renders that as a designed status badge
+/// instead of leaking the raw glyph into the prose.
+enum PetBubbleTone: Equatable {
+    case neutral
+    case error
+
+    init(message: String) {
+        self = message.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("✗")
+            ? .error : .neutral
+    }
+}
+
+/// Splits the bus message into a renderable body + tone. Error messages
+/// arrive as `✗ <detail>`; the badge supplies the glyph, so it is stripped
+/// from the prose (a raw "✗ " at 12pt reads as a pasted log line).
+private struct PetBubblePresentation {
+    let tone: PetBubbleTone
+    let body: String
+
+    init(_ message: String) {
+        tone = PetBubbleTone(message: message)
+        guard tone == .error else { body = message; return }
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        let stripped = String(trimmed.drop(while: { $0 == "✗" }))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        // A bare "✗" still has to say something: an empty row with a badge
+        // is the broken-card look this bubble must never show.
+        body = stripped.isEmpty ? trimmed : stripped
+    }
+}
+
 /// Markdown body of the speech bubble. Extracted so it can be laid out
 /// offscreen by `--probe-pet-bubble` (the bubble has regressed twice on
 /// sizing; the probe measures real laid-out heights).
@@ -93,16 +125,47 @@ struct PetBubbleContent: View {
         // this bubble must never show — fall back to the hint text.
         let text = message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? PetBus.emptyAnswerHint : message
-        Markdown(text)
-            .markdownTheme(.airiChat)
-            .markdownTextStyle {
-                FontSize(12)
-                ForegroundColor(Airi.neutral900)
+        let presentation = PetBubblePresentation(text)
+        Group {
+            switch presentation.tone {
+            case .error:
+                errorBody(presentation.body)
+            case .neutral:
+                // Answers arrive as markdown (bold, lists, code); the same
+                // engine as the chat transcript renders them.
+                Markdown(presentation.body)
+                    .markdownTheme(.airiChat)
+                    .markdownTextStyle {
+                        FontSize(12)
+                        ForegroundColor(Airi.neutral900)
+                    }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .frame(width: width, alignment: .leading)
-            .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .frame(width: width, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    /// Failed turns get a badge + a little more leading so the alert reads
+    /// as a status, not as another paragraph of the answer.
+    private func errorBody(_ text: String) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(Airi.danger)
+                .frame(width: 20, height: 20)
+                .background(Circle().fill(Airi.danger.opacity(0.16)))
+                // The icon carries the failed-turn state for VoiceOver; the
+                // detail text alone may read like an ordinary paragraph.
+                .accessibilityLabel(Text(L("Failed")))
+            Text(text)
+                .font(.system(size: 12))
+                .foregroundStyle(Airi.neutral900)
+                .lineSpacing(2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 }
 
@@ -163,7 +226,7 @@ struct SlimScrollView<Content: View>: View {
         .onPreferenceChange(BubbleViewportHeightKey.self) { viewportHeight = $0 }
         .overlay(alignment: .trailing) { indicator }
         // Scrolling content must not paint past the card's rounded corners.
-        .clipShape(RoundedRectangle(cornerRadius: Airi.radiusCard, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: Airi.radiusPetBubble, style: .continuous))
     }
 
     private var overflow: CGFloat { metrics.contentHeight - viewportHeight }
@@ -197,6 +260,7 @@ struct PetBubbleCard: View {
     let maxHeight: CGFloat
 
     var body: some View {
+        let tone = PetBubbleTone(message: message)
         ViewThatFits(in: .vertical) {
             content
             // Concrete height: a greedy ScrollView would make the whole
@@ -208,7 +272,12 @@ struct PetBubbleCard: View {
         .frame(width: width)
         // Marks the card as clickable content for PetPanelHostingView's
         // pass-through hit-testing (the panel is wider than the mole).
-        .petCardSurface(border: Airi.neutral200.opacity(0.6))
+        .petCardSurface(
+            border: tone == .error
+                ? Airi.danger.opacity(0.32)
+                : Airi.neutral200.opacity(0.55),
+            radius: Airi.radiusPetBubble,
+            fill: Airi.petBubbleBackground)
     }
 
     private var content: some View {
@@ -553,6 +622,10 @@ struct PetView: View {
     /// so the width is estimated per character (CJK/emoji/fullwidth ≈ 13pt
     /// at font 12, ASCII ≈ 7.2pt) over the longest line.
     ///
+    /// The +26 is the card's 12pt horizontal padding × 2 plus 2pt of slack;
+    /// error rows also reserve the badge + gap (28pt), and their minimum
+    /// keeps that gutter from squeezing a two-word message into a column.
+    ///
     /// The old version capped the card at the 250pt pet panel; a long answer
     /// wrapped into a skinny strip that was hard to read. `maxWidth` now
     /// derives from the room between the pet's right edge and the screen's
@@ -567,21 +640,24 @@ struct PetView: View {
             .split(separator: "\n", omittingEmptySubsequences: false)
             .map(lineWidth)
             .max() ?? 0
+        let gutter: CGFloat = PetBubbleTone(message: message) == .error ? 28 : 0
         let cap = max(96, maxWidth)
-        return min(cap, max(80, longest + 22))
+        return min(cap, max(80 + gutter, longest + 26 + gutter))
     }
 
     /// Widest the bubble TEXT may get: the room from the panel's right edge
     /// to 16pt from the screen's left edge — mirroring the pet's own 16pt
     /// right margin, so both sides stay consistent — with a readability
-    /// ceiling of 560pt (≈ 40 CJK characters per line at font 12). Falls
-    /// back to the base panel width when no screen can be resolved.
+    /// ceiling of 460pt (≈ 35 CJK / 60 Latin characters per line at font 12).
+    /// The old 560pt ceiling turned a two-sentence error into a full-width
+    /// banner; narrower cards read as a bubble instead of a notification bar.
+    /// Falls back to the base panel width when no screen can be resolved.
     private var maxBubbleTextWidth: CGFloat {
         let base = PetSettings.currentSize.width - 24
         guard let panel else { return base }
         let visible = panel.screen?.visibleFrame ?? panel.frame
         let room = panel.frame.maxX - visible.minX - 16 - 24
-        return max(base, min(560, room))
+        return max(base, min(460, room))
     }
 
     /// Never lay out a blank card: `PetBus` already substitutes a hint for an
@@ -717,16 +793,19 @@ struct PetView: View {
     /// Estimated laid-out height of `message` in the bubble (font 12
     /// MarkdownUI basic theme): wraps every line at the card's text width,
     /// charges 17.5pt per wrapped line, 3pt between blocks and the card's
-    /// 14pt vertical padding, then a 6% safety margin.
+    /// 20pt vertical padding, then a 6% safety margin. Error rows lose a
+    /// further 28pt to the status badge + gap, and must be measured that way
+    /// or the estimate under-reports and the panel clips the last line.
     ///
     /// A deterministic estimate is used on purpose: the panel resizes itself
     /// while SwiftUI lays it out, and preference-based measurement never
     /// updated past the first layout pass in that setup (verified with
     /// `--probe-pet-panel`), which left the card eating the mole's height.
     static func bubbleHeight(for message: String, width: CGFloat) -> CGFloat {
-        let textWidth = max(60, width - 20)
+        let errorGutter: CGFloat = PetBubbleTone(message: message) == .error ? 28 : 0
+        let textWidth = max(40, width - 24 - errorGutter)
         let lineHeight: CGFloat = 17.5
-        var height: CGFloat = 14          // card vertical padding (7 × 2)
+        var height: CGFloat = 20          // card vertical padding (10 × 2)
         var blocks = 0
         for line in message.split(separator: "\n", omittingEmptySubsequences: false) {
             let trimmed = line.drop(while: { $0 == " " || $0 == "\t" })
@@ -1044,25 +1123,40 @@ struct PetView: View {
 /// rounded fill + shadow, and a one-pixel tinted border.
 private struct PetCardSurface: ViewModifier {
     let border: Color
+    var radius: CGFloat = Airi.radiusCard
+    var fill: Color = Airi.cardBackground
 
     func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
         content
             .background(HitRegion())
             .background(
-                RoundedRectangle(cornerRadius: Airi.radiusCard, style: .continuous)
-                    .fill(Airi.cardBackground)
-                    .shadow(color: .black.opacity(0.1), radius: 8, y: 3)
+                shape
+                    .fill(fill)
+                    // A whisper of top light sells the glass edge without
+                    // turning the card into a gradient poster.
+                    .overlay(
+                        shape.fill(
+                            LinearGradient(colors: [Color.white.opacity(0.14), .clear],
+                                           startPoint: .top, endPoint: .center))
+                    )
+                    // Two shadows: a wide ambient one to lift the card off
+                    // the wallpaper and a tight one to keep the edge crisp.
+                    // Radius 10 stays inside the panel's 12pt side margin —
+                    // the transparent panel clips anything beyond its frame,
+                    // so a 14pt blur would end in a hard cut at the edges.
+                    .shadow(color: .black.opacity(0.16), radius: 10, y: 4)
+                    .shadow(color: .black.opacity(0.06), radius: 2, y: 1)
             )
-            .overlay(
-                RoundedRectangle(cornerRadius: Airi.radiusCard, style: .continuous)
-                    .strokeBorder(border, lineWidth: 1)
-            )
+            .overlay(shape.strokeBorder(border, lineWidth: 1))
     }
 }
 
 private extension View {
-    func petCardSurface(border: Color) -> some View {
-        modifier(PetCardSurface(border: border))
+    func petCardSurface(border: Color,
+                        radius: CGFloat = Airi.radiusCard,
+                        fill: Color = Airi.cardBackground) -> some View {
+        modifier(PetCardSurface(border: border, radius: radius, fill: fill))
     }
 }
 

@@ -14,6 +14,8 @@ final class AssistantWorkspaceStore: ObservableObject {
     private let mode: Mode
     private let runtimeFactory: @MainActor () -> WorkCodingRuntime
     private let settingsResolver: @MainActor (AssistantWorkConfiguration) -> AISettings
+    private let isolatedSkillsStore: SkillsStore?
+    private var skillsStore: SkillsStore { isolatedSkillsStore ?? .shared }
     private let persistenceURL: URL
     private var runtimes: [String: WorkCodingRuntime] = [:]
     private var projectQueues: [String: [String]] = [:]
@@ -49,6 +51,28 @@ final class AssistantWorkspaceStore: ObservableObject {
         var activeProjectID: String
     }
 
+    struct SkillPolicy: Codable, Equatable {
+        enum Mode: String, Codable {
+            case inherit, allowlist, blocklist
+        }
+        var mode: Mode = .inherit
+        var ids: Set<String> = []
+
+        func permits(_ id: String) -> Bool {
+            switch mode {
+            case .inherit: return true
+            case .allowlist: return ids.contains(id)
+            case .blocklist: return !ids.contains(id)
+            }
+        }
+
+        static func mcpID(_ serverID: String) -> String { "mcp:\(serverID)" }
+
+        func allowedMCPServerIDs(from configured: Set<String>) -> Set<String> {
+            Set(configured.filter { permits(Self.mcpID($0)) })
+        }
+    }
+
     struct Project: Identifiable, Codable {
         let id: String
         var name: String
@@ -59,11 +83,13 @@ final class AssistantWorkspaceStore: ObservableObject {
         var demoGrant: Bool
         var rootBookmarks: [String: Data] = [:]
         var modelConfiguration: AssistantWorkConfiguration? = nil
+        var skillPolicy: SkillPolicy = .init()
 
         init(id: String, name: String, authorizedRoots: [String], grants: Set<String>,
              conversations: [Conversation], activeSessionID: String, demoGrant: Bool,
              rootBookmarks: [String: Data] = [:],
-             modelConfiguration: AssistantWorkConfiguration? = nil) {
+             modelConfiguration: AssistantWorkConfiguration? = nil,
+             skillPolicy: SkillPolicy = .init()) {
             self.id = id
             self.name = name
             self.authorizedRoots = authorizedRoots
@@ -73,11 +99,12 @@ final class AssistantWorkspaceStore: ObservableObject {
             self.demoGrant = demoGrant
             self.rootBookmarks = rootBookmarks
             self.modelConfiguration = modelConfiguration
+            self.skillPolicy = skillPolicy
         }
 
         private enum CodingKeys: String, CodingKey {
             case id, name, authorizedRoots, grants, conversations, activeSessionID, demoGrant
-            case rootBookmarks, modelConfiguration
+            case rootBookmarks, modelConfiguration, skillPolicy
         }
 
         init(from decoder: Decoder) throws {
@@ -92,6 +119,7 @@ final class AssistantWorkspaceStore: ObservableObject {
             rootBookmarks = try c.decodeIfPresent([String: Data].self, forKey: .rootBookmarks) ?? [:]
             modelConfiguration = try c.decodeIfPresent(AssistantWorkConfiguration.self,
                                                         forKey: .modelConfiguration)
+            skillPolicy = try c.decodeIfPresent(SkillPolicy.self, forKey: .skillPolicy) ?? .init()
         }
 
         func encode(to encoder: Encoder) throws {
@@ -105,6 +133,7 @@ final class AssistantWorkspaceStore: ObservableObject {
             try c.encode(demoGrant, forKey: .demoGrant)
             try c.encode(rootBookmarks, forKey: .rootBookmarks)
             try c.encodeIfPresent(modelConfiguration, forKey: .modelConfiguration)
+            try c.encode(skillPolicy, forKey: .skillPolicy)
         }
     }
 
@@ -570,9 +599,11 @@ final class AssistantWorkspaceStore: ObservableObject {
 
     init(mode: Mode = .live, rootOverride: URL? = nil,
          runtimeFactory: @escaping @MainActor () -> WorkCodingRuntime = { WorkCodingRuntime() },
-         settingsResolver: (@MainActor (AssistantWorkConfiguration) -> AISettings)? = nil) {
+         settingsResolver: (@MainActor (AssistantWorkConfiguration) -> AISettings)? = nil,
+         skillsStore: SkillsStore? = nil) {
         self.mode = mode
         self.runtimeFactory = runtimeFactory
+        self.isolatedSkillsStore = skillsStore
         self.settingsResolver = settingsResolver ?? { configuration in
             guard mode == .live else {
                 var settings = AISettings()
@@ -698,6 +729,63 @@ final class AssistantWorkspaceStore: ObservableObject {
         }
         mutateProject(projectID) { $0.modelConfiguration = configuration }
         persist()
+    }
+
+    /// Updates one capability from current persisted project policy and saves a normalized blocklist.
+    /// `knownIDs` supplies the full UI set; IDs absent from an existing blocklist are preserved.
+    func setCapabilityEnabled(projectID: String, id: String, enabled: Bool,
+                              knownIDs: Set<String>) throws {
+        guard let project = workspaces.flatMap(\.projects).first(where: { $0.id == projectID }) else {
+            throw AssistantWorkStoreError.missingProject(projectID)
+        }
+        var normalizedIDs: Set<String>
+        var effectiveKnownIDs = knownIDs
+        effectiveKnownIDs.insert(id)
+        switch project.skillPolicy.mode {
+        case .inherit:
+            normalizedIDs = []
+        case .allowlist:
+            normalizedIDs = effectiveKnownIDs.subtracting(project.skillPolicy.ids)
+        case .blocklist:
+            normalizedIDs = project.skillPolicy.ids
+        }
+        if enabled {
+            normalizedIDs.remove(id)
+        } else {
+            normalizedIDs.insert(id)
+        }
+        try updateSkillPolicy(projectID: projectID,
+                              policy: .init(mode: .blocklist, ids: normalizedIDs))
+    }
+
+    /// Changes future submissions only; previously submitted capability snapshots stay frozen.
+    func updateSkillPolicy(projectID: String, policy: SkillPolicy) throws {
+        guard workspaces.flatMap(\.projects).contains(where: { $0.id == projectID }) else {
+            throw AssistantWorkStoreError.missingProject(projectID)
+        }
+        mutateProject(projectID) { $0.skillPolicy = policy }
+        persist()
+    }
+
+    func setInspectorOpen(_ open: Bool, conversationID: String, projectID: String) {
+        mutateConversation(conversationID, in: projectID) { $0.inspectorOpen = open }
+        persist()
+    }
+
+    /// Exact ownership comes from the live runtime, never a guessed session prefix.
+    func runtimeSource(for taskID: String) -> String? {
+        guard tasks.contains(where: { $0.id == taskID && $0.status == .running }) else { return nil }
+        return runtimes[taskID]?.requestSource
+    }
+
+    /// Derived from the centers' pending + queued requests; no second wait queue.
+    var awaitingUserTaskIDs: Set<String> {
+        Set(tasks.compactMap { task in
+            guard task.status == .running, let source = runtimes[task.id]?.requestSource,
+                  ApprovalCenter.shared.hasRequest(source: source)
+                    || UserInputCenter.shared.hasRequest(source: source) else { return nil }
+            return task.id
+        })
     }
 
     /// Changes only this conversation's cwd; selecting a cwd never grants access.
@@ -1332,7 +1420,15 @@ final class AssistantWorkspaceStore: ObservableObject {
         let roots = try resolveRoots(for: project)
         let cwd = try Self.resolveWorkingDirectory(
             URL(fileURLWithPath: conversation.workingDirectory ?? roots[0].path), within: roots)
-        let frozenConfiguration = configuration
+        var frozenConfiguration = configuration
+        if frozenConfiguration.contextWindowTokens == nil {
+            frozenConfiguration.contextWindowTokens = settingsResolver(configuration).contextWindowTokens
+        }
+        let configuredMCPServerIDs = Set(BrainMCPClient.loadConfig().keys)
+            .union(MCPHTTPClient.loadConfig().keys)
+        let capabilitySnapshot = CapabilitySnapshot(
+            modeIsWorkspace: true, skills: skillsStore.availableSkills(in: project),
+            allowedMCPServerIDs: project.skillPolicy.allowedMCPServerIDs(from: configuredMCPServerIDs))
         let titleSource = trimmed.isEmpty ? attachments.map(\.name).joined(separator: ", ") : trimmed
         let title = titleSource.count > 32 ? String(titleSource.prefix(32)) + "…" : titleSource
         var task = WorkTask(
@@ -1345,7 +1441,7 @@ final class AssistantWorkspaceStore: ObservableObject {
                           workspaceName: workspace.name, projectName: project.name,
                           rootCount: roots.count, workConfiguration: frozenConfiguration,
                           workingDirectory: cwd.path),
-            snapshotRoots: roots.map(\.path), capabilitySnapshot: nil,
+            snapshotRoots: roots.map(\.path), capabilitySnapshot: capabilitySnapshot,
             attachmentRefs: attachments)
         // 同一会话里的后续任务默认**接着上次的 runtime session 跑**：用户说
         // 「继续」时应当复用已经拿到的结果，而不是换模型/换配置后从头再跑。
@@ -1371,8 +1467,11 @@ final class AssistantWorkspaceStore: ObservableObject {
             }
             if !trimmed.isEmpty { $0.messages.append(Message(role: "user", text: trimmed)) }
             else { $0.messages.append(Message(role: "user", text: titleSource)) }
+            let provenance = [capabilitySnapshot.provenance,
+                              resumeID == nil ? "" : "Work runtime session resumed"]
+                .filter { !$0.isEmpty }.joined(separator: " · ")
             $0.messages.append(Message(role: "assistant", taskID: task.id,
-                                       provenance: resumeID == nil ? "" : "Work runtime session resumed"))
+                                       provenance: provenance))
             $0.selectedTaskID = task.id
             $0.planExpanded = false
             $0.sendKind = "new"
@@ -1508,6 +1607,8 @@ final class AssistantWorkspaceStore: ObservableObject {
                         sandboxMode: task.config.workConfiguration.sandboxMode,
                         approvalPolicy: task.config.workConfiguration.approvalPolicy,
                         networkAccess: task.config.workConfiguration.networkAccess,
+                        allowedMCPServerIDs: task.capabilitySnapshot?.allowedMCPServerIDs,
+                        turnInstructions: task.capabilitySnapshot?.turnInstructions,
                         onUpdate: { [weak self] value in
                             self?.applyRuntimeSnapshot(value, to: taskID,
                                                        expectedVersion: taskVersion,
@@ -1860,13 +1961,11 @@ final class AssistantWorkspaceStore: ObservableObject {
         // Demo-only compatibility surface for the render and interaction fixtures.
         // 原型：标题取前 32 字。
         let title = trimmed.count > 32 ? String(trimmed.prefix(32)) + "…" : trimmed
-        let skill = SkillsStore.shared.skill(selection.skillID)
-        let allowedSkill = skill.flatMap { $0.allowed(inWorkspace: true) ? $0 : nil }
-        let toolRefs: [CapabilitySnapshot.ToolRef] = selection.toolKey.isEmpty
-            ? [] : MCPCapabilityCenter.shared.connectedToolEntries
-                .filter { "\($0.server.id)/\($0.tool.id)" == selection.toolKey }
-                .map { .init(id: $0.tool.id, name: $0.tool.name, serverName: $0.server.name) }
-        let snapshot = CapabilitySnapshot(modeIsWorkspace: true, skill: allowedSkill, tools: toolRefs)
+        let configuredMCPServerIDs = Set(BrainMCPClient.loadConfig().keys)
+            .union(MCPHTTPClient.loadConfig().keys)
+        let snapshot = CapabilitySnapshot(
+            modeIsWorkspace: true, skills: skillsStore.availableSkills(in: project),
+            allowedMCPServerIDs: project.skillPolicy.allowedMCPServerIDs(from: configuredMCPServerIDs))
         var task = WorkTask(
             id: next("task"), title: title, prompt: trimmed,
             steps: Self.stepTemplates.map { Step(id: $0.0, label: $0.0, detail: $0.1) },

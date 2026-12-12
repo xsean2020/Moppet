@@ -110,7 +110,7 @@ enum WorkCodingSmoke {
                && BrainTools.isReadOnlyMCPTool("run_select_query")
                && !BrainTools.isReadOnlyMCPTool("drop_table"),
                "approval menu or MCP read-only classification drifted")
-        var planContext = BrainTools.Context(
+        let planContext = BrainTools.Context(
             turn: BrainTurnContext(cwd: project.path, sandboxMode: .workspaceWrite,
                                    approvalPolicy: .plan, model: "offline-plan"),
             workspaceRoot: project, plan: .empty, source: "smoke-work", workScope: scope)
@@ -131,7 +131,7 @@ enum WorkCodingSmoke {
             MCPToolTrust.shared.reload()
         }
         var approvalRequests = 0
-        var readOnlyContext = BrainTools.Context(
+        let readOnlyContext = BrainTools.Context(
             turn: BrainTurnContext(cwd: project.path, sandboxMode: .workspaceWrite,
                                    approvalPolicy: .onRequest, model: "offline-ro"),
             workspaceRoot: project, mcpClients: ["fixture": mcpTransport],
@@ -146,7 +146,7 @@ enum WorkCodingSmoke {
                "read-only MCP tool asked for approval: \(readOnlyOutput), asks=\(approvalRequests)")
 
         MCPToolTrust.shared.setTrusted("fixture", true)
-        var trustedContext = BrainTools.Context(
+        let trustedContext = BrainTools.Context(
             turn: BrainTurnContext(cwd: project.path, sandboxMode: .workspaceWrite,
                                    approvalPolicy: .onRequest, model: "offline-trust"),
             workspaceRoot: project, mcpClients: ["fixture": mcpTransport],

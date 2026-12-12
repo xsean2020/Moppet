@@ -12,152 +12,45 @@ extension AssistantView {
     var displayError: String? { preview.map(\.lastError) ?? brain.lastError }
 
     var transcript: some View {
-        ScrollViewReader { proxy in
-            ZStack(alignment: .bottomTrailing) {
-                ScrollView {
-                    // LazyVStack（A5）：长会话恢复（60+ rollout）时全部
-                    // 气泡一次性实例化+布局是主要卡顿源。前置条件已齐：
-                    // A2 稳定行 id（视图复用与 scrollTo 锚点）、A3 气泡
-                    // Equatable 隔离（非可视区行身份比较 O(1)）。
-                    // 保留 spacing/align 与原 VStack 一致。
-                    LazyVStack(spacing: 14) {
-                        if showsWelcome {
-                            assistantWelcome
-                        } else {
-                            brainTranscript
-                        }
-                        Color.clear.frame(height: 1)
-                            .id("brain-bottom")
-                            .onAppear { autoFollow = true }
-                            .onDisappear { autoFollow = false }
-                    }
-                    .frame(maxWidth: assistantColumnWidth)
-                    // PERF: no ancestor GeometryReader. `onGeometryChange`
-                    // below reads the ScrollView's own viewport once per
-                    // actual size change, so the scrolling subtree is laid
-                    // out once instead of twice per body evaluation.
-                    .frame(minHeight: max(0, transcriptViewportHeight - 40),
-                           alignment: showsWelcome ? .center : .top)
-                    .frame(maxWidth: .infinity)
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 16)
-                }
-                .onGeometryChange(for: CGFloat.self) { proxy in
-                    proxy.size.height
-                } action: { height in
-                    transcriptViewportHeight = height
-                }
-                if !autoFollow {
-                    Button {
-                        autoFollow = true
-                        withAnimation(Airi.controlAnimation) {
-                            proxy.scrollTo("brain-bottom", anchor: .bottom)
-                        }
-                    } label: {
-                        Image(systemName: "arrow.down.circle.fill")
-                            .font(.system(size: 22))
-                            .foregroundStyle(Airi.primary)
-                            .background(Circle().fill(Airi.cardBackground))
-                    }
-                    .buttonStyle(.plain)
-                    .padding(.trailing, Airi.space3)
-                    .padding(.bottom, Airi.space2)
-                    .help(L("Back to bottom"))
-                    .accessibilityLabel(Text(L("Back to bottom")))
-                    .transition(.opacity.combined(with: .scale(scale: 0.8)))
-                }
-            }
-            .airiAnimation(Airi.controlAnimation, value: autoFollow)
-            .onAppear {
-                scrollProxy = proxy
-                // R3：进入即处于工作中（如恢复进行中的会话）时补记起点。
-                if displayIsWorking && thinkingStartedAt == nil { thinkingStartedAt = Date() }
-            }
-            .onChange(of: displayIsWorking) { _, working in
-                if working {
-                    if thinkingStartedAt == nil { thinkingStartedAt = Date() }
+        let history = AssistantHistoryProjection.chat(rows: displayRows)
+        return AssistantHistoryScrollView(
+            sessionID: store.currentSessionID ?? "chat-empty",
+            coordinateSpace: "chat-transcript-scroll", bottomID: "brain-bottom",
+            entries: history.entries, navigation: chatTranscriptNavigation
+        ) { height in
+            LazyVStack(spacing: 14) {
+                if showsWelcome {
+                    assistantWelcome
                 } else {
-                    thinkingStartedAt = nil
+                    brainTranscript
                 }
+                Color.clear.frame(height: 1).id("brain-bottom")
             }
-            .onChange(of: displayItems.count) { _, _ in scrollToLatest(proxy) }
+            .frame(maxWidth: assistantColumnWidth)
+            .frame(minHeight: max(0, height - 32), alignment: showsWelcome ? .center : .top)
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 20)
+            .padding(.vertical, 16)
         }
+        .onAppear {
+            if displayIsWorking && thinkingStartedAt == nil { thinkingStartedAt = Date() }
+        }
+        .onChange(of: displayIsWorking) { _, working in
+            if working {
+                if thinkingStartedAt == nil { thinkingStartedAt = Date() }
+            } else {
+                thinkingStartedAt = nil
+            }
+            chatTranscriptNavigation.contentChanged()
+        }
+        .onChange(of: displayItems.count) { _, _ in chatTranscriptNavigation.contentChanged() }
     }
 
-    /// 投影后的可渲染行：连续思考/工具调用折叠成一行活动摘要
-    /// （见 AssistantActivity.swift）。正文、计划、图片、任务卡保持原样。
-    /// A1：投影经 TranscriptProjectionStore 缓存——items 等值时跳过重投影，
-    /// 流式期间 body 重求值不再全量重算。
+    /// Chat only presents results; original row identities and card indexes survive filtering.
     var displayRows: [AssistantTranscriptRow] {
-        projectionStore.rows(for: displayItems)
+        projectionStore.rows(for: displayItems, resultsOnly: true, isWorking: displayIsWorking)
     }
 
-    /// 当前 transcript 里的活动分组（用于全局展开/折叠）。
-    private var activityGroups: [AssistantActivityGroup] {
-        displayRows.compactMap { row in
-            if case .activity(let group) = row.content { return group }
-            return nil
-        }
-    }
-
-    private var allActivityExpanded: Bool {
-        !activityGroups.isEmpty && activityGroups.allSatisfy { expandedActivity.contains($0.id) }
-    }
-
-    /// 全局「全部展开 / 全部折叠」：多组活动时一次铺开（组 + 结果）或全部收回。
-    private var activityBulkBar: some View {
-        HStack(spacing: 10) {
-            Spacer(minLength: 0)
-            Button {
-                if allActivityExpanded {
-                    expandedActivity.removeAll()
-                    expandedActivityResults.removeAll()
-                } else {
-                    expandedActivity = Set(activityGroups.map(\.id))
-                    expandedActivityResults = Set(activityGroups.flatMap(\.outputEntryIDs))
-                }
-            } label: {
-                Text(allActivityExpanded
-                     ? PrototypeShell.text("Collapse all activity", "全部折叠")
-                     : PrototypeShell.text("Expand all activity", "全部展开"))
-                    .font(Airi.caption2Font)
-                    .foregroundStyle(PrototypeShell.muted)
-            }
-            .buttonStyle(.plain)
-            .help(PrototypeShell.text("Expand every activity group and its results",
-                                      "展开所有活动分组及其结果"))
-        }
-        .padding(.horizontal, 2)
-    }
-
-    private func scrollToLatest(_ proxy: ScrollViewProxy) {
-        guard autoFollow else { return }
-        if let last = displayRows.last {
-            // 不包 withAnimation（A4）：items 逐条 append 时每条都会触发本
-            // 回调，动画叠动画既掉帧又拖慢滚动落位；直接 scrollTo，ScrollView
-            // 自带的滚动表现已经足够顺。流式 token 滚动同样不带动画。
-            proxy.scrollTo(last.id, anchor: .bottom)
-        }
-    }
-
-    /// PERF: 流式期间每个 token 都调 scrollTo 会强制整个 LazyVStack 重新布局，
-    /// 是长回答掉帧/滚动抖动的直接原因。限速到 ~8 Hz，外加一次 trailing
-    /// 补位——token 停下来后仍能精确落到最新文本的底端。
-    private func throttledStreamFollow(_ proxy: ScrollViewProxy) {
-        guard autoFollow else { return }
-        let now = Date()
-        if now.timeIntervalSince(lastStreamFollow) >= 0.12 {
-            lastStreamFollow = now
-            proxy.scrollTo("brain-streaming", anchor: .bottom)
-        }
-        streamFollowTask?.cancel()
-        streamFollowTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 140_000_000)
-            guard !Task.isCancelled, autoFollow else { return }
-            proxy.scrollTo("brain-streaming", anchor: .bottom)
-            lastStreamFollow = Date()
-        }
-    }
 
     private var showsWelcome: Bool {
         displayItems.isEmpty && !hasStreamingText && displayError == nil && notices.isEmpty
@@ -171,25 +64,25 @@ extension AssistantView {
         if preview == nil, !TaskLedger.shared.unacknowledged().isEmpty {
             taskInboxBanner
         }
-        if activityGroups.count > 1 {
-            activityBulkBar
-        }
-        // 一次快照、一次投影：`isConsecutiveAssistantMessage` 原先每一行
-        // 气泡都重新调用 `displayItems`（itemsLock + @Observable 读 + 全量
-        // 缓冲比较），布局期间每行重入一次会把主线程拖进反复重算（实测
-        // 94% CPU / 转圈）。行内容只依赖这两份局部快照。
+        // Keep the original item snapshot for durable card selection callbacks.
         let items = displayItems
-        let rows = projectionStore.rows(for: items)
+        let rows = projectionStore.rows(for: items, resultsOnly: true, isWorking: displayIsWorking)
+        let cardOnlyIndices = AssistantChatTranscriptProjector.cardOnlyMessageIndices(
+            in: items, isWorking: displayIsWorking)
+        let latestMessageRowID = rows.last(where: { row in
+            if case .item(_, .message) = row.content { return true }
+            return false
+        })?.id
+        let history = AssistantHistoryProjection.chat(rows: rows)
         ForEach(rows) { row in
-            transcriptRow(row, items: items)
+            transcriptRow(row, items: items, cardOnlyIndices: cardOnlyIndices)
                 .id(row.id)
+                .modifier(AssistantHistoryRowMarker(id: row.id, entryID: history.rowEntries[row.id],
+                    coordinateSpace: "chat-transcript-scroll"))
+                .modifier(AssistantMessageEntrance(
+                    isLatestMessage: row.id == latestMessageRowID))
         }
-        if !store.scheduler.tasks.isEmpty {
-            taskStripHeader
-        }
-        let visibleTasks = taskStripExpanded || store.scheduler.tasks.count < 2
-            ? store.scheduler.tasks
-            : store.scheduler.tasks.filter { store.scheduler.stage(of: $0) == .awaitingUser }
+        let visibleTasks = store.scheduler.tasks.filter { store.scheduler.stage(of: $0) == .awaitingUser }
         ForEach(visibleTasks) { task in
             BrainTaskCard(
                 task: task,
@@ -204,11 +97,7 @@ extension AssistantView {
         AssistantStreamingSection(
             brain: brain,
             preview: preview,
-            thinkingStartedAt: thinkingStartedAt,
-            onTextPresenceChange: { hasStreamingText = $0 },
-            onStreamingUpdate: {
-                if let proxy = scrollProxy { throttledStreamFollow(proxy) }
-            }
+            thinkingStartedAt: thinkingStartedAt
         )
         if let error = displayError {
             let cancelled = error == BrainAgent.cancelledError
@@ -252,7 +141,7 @@ extension AssistantView {
 
     @ViewBuilder
     private func transcriptRow(_ row: AssistantTranscriptRow,
-                               items: [BrainResponseItem]) -> some View {
+                               items: [BrainResponseItem], cardOnlyIndices: Set<Int>) -> some View {
         switch row.content {
         case .activity(let group):
             AssistantActivityRow(
@@ -270,10 +159,10 @@ extension AssistantView {
                 // PERF: 活动组数据在流式期间不变；父 body 重求值时直接短路。
             .equatable()
         case .item(let index, let item):
-            brainBubble(item, index: index, items: items)
+            brainBubble(item, index: index, items: items, cardsOnly: cardOnlyIndices.contains(index))
                 .overlay {
                     // 定位落点：短暂描一圈主色，长会话里一眼认出跳到了哪。
-                    if highlightedAnchor == row.id {
+                    if chatTranscriptNavigation.highlightedID == row.id {
                         RoundedRectangle(cornerRadius: Airi.radiusCard, style: .continuous)
                             .strokeBorder(Color.accentColor, lineWidth: 2)
                             .padding(-3)
@@ -303,13 +192,14 @@ extension AssistantView {
 
     @ViewBuilder
     private func brainBubble(_ item: BrainResponseItem, index: Int,
-                             items: [BrainResponseItem]) -> some View {
+                             items: [BrainResponseItem], cardsOnly: Bool) -> some View {
         switch item {
         case .message(let role, let content):
             if role == "user" {
                 userBubble(content, provenance: nil)
             } else {
-                markdownBubble(content, showHeader: !isConsecutiveAssistantMessage(at: index, in: items))
+                markdownBubble(content, showHeader: !Self.isConsecutiveAssistantMessage(at: index, in: items),
+                               itemIndex: index, cardsOnly: cardsOnly)
             }
         case .reasoning:
             // 连续活动已被投影折叠成 AssistantActivityRow；这两条分支只在
@@ -348,6 +238,7 @@ extension AssistantView {
                         // 文字随之切换——深色下浅蓝底 + 深蓝字，保证对比度。
                         .foregroundStyle(Airi.dynamicColor(light: "#FFFFFF", dark: "#1E3A8A"))
                         .textSelection(.enabled)
+                        .frame(maxWidth: Airi.bubbleMaxWidth, alignment: .leading)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 8)
                         .background(
@@ -367,9 +258,20 @@ extension AssistantView {
         }
     }
 
-    private func markdownBubble(_ content: String, showHeader: Bool = true) -> some View {
-        AssistantMarkdownBubble(content: content, authorName: preview == nil ? PetIdentity.name : "Moppet",
-                                showHeader: showHeader)
+    private func markdownBubble(_ content: String, showHeader: Bool = true,
+                                itemIndex: Int? = nil, cardsOnly: Bool = false) -> some View {
+        let sessionID = brain.sessionID
+        let displayedContent = cardsOnly ? A2UICardState.cardsOnlyMarkdown(content) : content
+        return AssistantMarkdownBubble(
+            content: displayedContent, authorName: preview == nil ? PetIdentity.name : "Moppet",
+            showHeader: showHeader,
+            cardContextID: "\(sessionID):\(itemIndex ?? -1):\(content.hashValue)",
+            onCardSelection: { blockIndex, source, selection in
+                guard preview == nil, let itemIndex else { return false }
+                return brain.recordA2UISelection(
+                    sessionID: sessionID, at: itemIndex, expectedContent: content,
+                    blockIndex: blockIndex, source: source, selection: selection)
+            })
             .equatable()
     }
 
@@ -378,9 +280,9 @@ extension AssistantView {
     ///
     /// 传入调用方已经取好的快照：这个方法在布局期间按行调用，之前每行
     /// 重新读 `displayItems`（锁 + @Observable + 全量比较）会被布局循环放大。
-    private func isConsecutiveAssistantMessage(at index: Int,
-                                               in items: [BrainResponseItem]) -> Bool {
-        guard index > 0, index < items.count + 1 else { return false }
+    static func isConsecutiveAssistantMessage(at index: Int,
+                                              in items: [BrainResponseItem]) -> Bool {
+        guard index > 0, index < items.count else { return false }
         if case .message(let prevRole, _) = items[index - 1], prevRole != "user" {
             return true
         }
@@ -786,14 +688,16 @@ extension AssistantView {
                     onSend: sendChat)
                 chatComposerActions
             }
-            .background(assistantComposerFill,
-                        in: RoundedRectangle(cornerRadius: assistantComposerRadius, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: assistantComposerRadius, style: .continuous)
-                    .strokeBorder(assistantComposerBorder, lineWidth: inputFocused ? 1.5 : 1)
-                    .allowsHitTesting(false)
-            }
-            .shadow(color: Color.black.opacity(0.05), radius: 10, y: 3)
+            .assistantComposerSurface(focused: inputFocused,
+                                      fill: assistantComposerFill,
+                                      border: assistantComposerBorder,
+                                      radius: assistantComposerRadius)
+            // The card grows when the slash palette or an attachment chip
+            // appears. A size change on glass is a *material* change, so it
+            // has to travel through the system animation instead of snapping
+            // to the new height on the next frame.
+            .animation(Airi.panel(reduceMotion), value: attachments.count)
+            .animation(Airi.panel(reduceMotion), value: chatSlashMatches.count)
         }
         .frame(maxWidth: assistantColumnWidth)
         .frame(maxWidth: .infinity)
@@ -820,7 +724,7 @@ extension AssistantView {
             chatModelMenu
             chatSettingsButton
             composerToolbarDivider
-            skillMenu(workspaceMode: false)
+            chatCapabilityMenu
             manageCapabilitiesButton
         }
         .padding(.horizontal, 4)
@@ -1103,12 +1007,16 @@ extension AssistantView {
         return options
     }
 
-    func skillMenu(workspaceMode: Bool) -> some View {
-        ChipPicker(label: {
-            AnyView(HStack(spacing: 4) {
+    /// Chat 的 Skills / MCP 开关：与 Work 项目策略同一套平铺开关，
+    /// 但作用于当前 Chat 会话，默认全部启用。
+    var chatCapabilityMenu: some View {
+        Button {
+            chatCapabilitiesPresented = true
+        } label: {
+            HStack(spacing: 4) {
                 PrototypeIcon(name: .code, size: 12)
                     .foregroundStyle(PrototypeShell.muted)
-                Text(selectedSkillTitle(workspaceMode))
+                Text("Skills / MCP")
                     .font(Airi.captionFont)
                     .foregroundStyle(PrototypeShell.ink)
                     .lineLimit(1)
@@ -1117,61 +1025,131 @@ extension AssistantView {
             }
             .padding(.horizontal, 6)
             .frame(minHeight: 28)
-            .contentShape(Rectangle()))
-        }, items: [ChipPicker.Item(
-            id: "", title: PrototypeShell.text("No skill", "不使用 Skill"),
-            selected: chatSelectionKey(workspaceMode).isEmpty)]
-            + skills.skills.filter { $0.enabled }.map { skill in
-                let allowed = skill.allowed(inWorkspace: workspaceMode)
-                return ChipPicker.Item(
-                    id: skill.id,
-                    title: skill.name + (skill.isWorkspaceOnly ? " · Workspace" : ""),
-                    selected: chatSelectionKey(workspaceMode) == skill.id,
-                    disabled: !allowed)
-            },
-        onSelect: { id in
-            if id.isEmpty {
-                setSelection(workspaceMode: workspaceMode) { $0.skillID = "" }
-            } else {
-                setSelection(workspaceMode: workspaceMode) { $0.skillID = id }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .popover(isPresented: $chatCapabilitiesPresented, arrowEdge: .bottom) {
+            ScrollView {
+                chatCapabilityPolicyContent
+                    .padding(14)
             }
-        })
-        .help(workspaceMode
-              ? PrototypeShell.text(
-                    "The selected skill is saved with this Work conversation but is not applied by the live Work runtime yet.",
-                    "所选 Skill 会保存到此 Work 会话，但目前不会应用于真实 Work 运行时。")
-              : PrototypeShell.text("Pick a reusable skill", "选择可复用技能"))
+            .frame(width: 380)
+            .frame(maxHeight: 480)
+            .background(PrototypeShell.surface)
+        }
+        .help(PrototypeShell.text(
+            "Configure Skills and MCP servers for this chat",
+            "设置当前聊天使用的 Skill 与 MCP"))
+        .accessibilityLabel(Text(PrototypeShell.text(
+            "Chat Skills and MCP", "Chat Skill 与 MCP")))
     }
 
-    // MARK: - Selection helpers
+    private var chatCapabilityPolicyContent: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Skills / MCP")
+                .font(Airi.bodyFont.weight(.semibold))
+                .foregroundStyle(PrototypeShell.ink)
+            Text(PrototypeShell.text(
+                "Enabled by default. Turn off anything you don't need for this chat. Changes apply to new messages.",
+                "默认全部启用，关闭当前聊天不需要的项即可。更改对新消息生效。"))
+                .font(Airi.captionFont)
+                .foregroundStyle(PrototypeShell.muted)
+                .fixedSize(horizontal: false, vertical: true)
 
-    private func setSelection(workspaceMode: Bool, _ mutate: (inout CapabilitySelection) -> Void) {
-        if workspaceMode {
-            guard let conversation = wsStore.activeConversation,
-                  let project = wsStore.activeProject else { return }
-            wsStore.mutateConversation(conversation.id, in: project.id) {
-                mutate(&$0.capabilitySelection)
+            if skills.skills.isEmpty && mcp.servers.isEmpty {
+                Text(PrototypeShell.text("No Skills or MCP servers yet.", "暂无 Skill 或 MCP。"))
+                    .font(Airi.captionFont)
+                    .foregroundStyle(PrototypeShell.muted)
+                    .padding(.vertical, 6)
             }
+            VStack(spacing: 0) {
+                ForEach(skills.skills, id: \.id) { skill in
+                    chatSkillRow(skill)
+                }
+                ForEach(mcp.servers) { server in
+                    chatMCPRow(server)
+                }
+            }
+        }
+        .padding(.top, 2)
+    }
+
+    private func chatSkillRow(_ skill: AssistantSkill) -> some View {
+        let eligible = skill.enabled && skill.allowed(inWorkspace: false)
+        let detail: String
+        if !skill.enabled {
+            detail = PrototypeShell.text("Disabled in the Skill library", "已在 Skill 库停用")
+        } else if !skill.allowed(inWorkspace: false) {
+            detail = PrototypeShell.text("Not available in Chat", "不适用于 Chat")
         } else {
-            mutate(&chatSelection)
+            detail = skills.isBuiltin(skill.id)
+                ? PrototypeShell.text("Skill · Built-in", "Skill · 内置") : "Skill"
+        }
+        return capabilityToggle(
+            name: skill.name, detail: detail,
+            enabled: Binding(
+                get: { eligible && !chatDisabledSkillIDs.contains(skill.id) },
+                set: { enabled in
+                    if enabled { chatDisabledSkillIDs.remove(skill.id) }
+                    else { chatDisabledSkillIDs.insert(skill.id) }
+                }))
+            .disabled(!eligible)
+    }
+
+    private func chatMCPRow(_ server: MCPServerEntry) -> some View {
+        capabilityToggle(
+            name: server.name, detail: "MCP · \(server.transport.rawValue.uppercased())",
+            enabled: Binding(
+                get: { !chatDisabledMCPServerIDs.contains(server.id) },
+                set: { enabled in
+                    if enabled { chatDisabledMCPServerIDs.remove(server.id) }
+                    else { chatDisabledMCPServerIDs.insert(server.id) }
+                }))
+    }
+
+    /// 当前 Chat 生效的 Skill：全局启用、适用于 Chat、且本会话未关闭。
+    func chatEnabledSkills() -> [AssistantSkill] {
+        skills.skills.filter {
+            $0.enabled && $0.allowed(inWorkspace: false)
+                && !chatDisabledSkillIDs.contains($0.id)
         }
     }
 
-    private func chatSelectionKey(_ workspaceMode: Bool) -> String {
-        workspaceMode
-            ? (wsStore.activeConversation?.capabilitySelection.skillID ?? "")
-            : chatSelection.skillID
+    /// `/skill` 与能力页的「使用」仍保持单选语义：只启用指定 Skill。
+    func focusChatSkill(_ skillID: String) {
+        let eligible = skills.skills
+            .filter { $0.enabled && $0.allowed(inWorkspace: false) }
+            .map(\.id)
+        chatDisabledSkillIDs = Set(eligible.filter { $0 != skillID })
+        chatSelection.skillID = skillID
     }
 
-    private func selectedSkillTitle(_ workspaceMode: Bool) -> String {
-        let id = chatSelectionKey(workspaceMode)
-        guard let skill = skills.skill(id), skill.enabled else {
-            return PrototypeShell.text("No skill", "不使用 Skill")
-        }
-        if !skill.allowed(inWorkspace: workspaceMode) {
-            return PrototypeShell.text("Previous skill out of scope", "原 Skill 已停用或超出范围")
-        }
-        return skill.name
+    /// 把本会话关闭的 MCP 服务同步给 Chat agent；技能过滤在发送时生效。
+    func applyChatMCPPolicy() {
+        guard preview == nil else { return }
+        brain.setDeniedMCPServerIDs(chatDisabledMCPServerIDs)
+    }
+
+    #if DEBUG
+    /// Probe-only inline rendering of the Chat capability panel (popovers are
+    /// not part of an offscreen hosting view's display tree).
+    func debugChatCapabilityPolicyFixture() -> some View {
+        chatCapabilityPolicyContent
+            .padding(14)
+            .frame(width: 380, alignment: .topLeading)
+            .background(PrototypeShell.surface,
+                        in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .padding(20)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(PrototypeShell.canvas)
+    }
+    #endif
+
+    private func isSkillAvailable(_ skill: AssistantSkill, workspaceMode: Bool) -> Bool {
+        skills.isAvailable(
+            skill,
+            in: workspaceMode ? wsStore.activeProject : nil,
+            workspaceMode: workspaceMode)
     }
 
     var selectedWorkspaceTaskIsActive: Bool {
@@ -1204,15 +1182,17 @@ extension AssistantView {
                 "Configure a model before sending.", "请先配置模型后再发送。"))
             return
         }
-        let skill = skills.skill(chatSelection.skillID)
-        let allowedSkill = skill.flatMap { $0.allowed(inWorkspace: false) ? $0 : nil }
-        let instructions = allowedSkill.map {
+        // Chat 的开关是会话级的：每次发送前把 MCP 过滤同步给 agent，
+        // 多个 Skill 的指令合并进本回合的 instructions。
+        applyChatMCPPolicy()
+        let enabledSkills = chatEnabledSkills()
+        let instructions = enabledSkills.isEmpty ? nil : enabledSkills.map {
             "本次回复请遵循已选技能「\($0.name)」的指令：\($0.instructions)"
-        }
+        }.joined(separator: "\n\n")
         draft = ""
         attachments = []
         lastChatProvenance = CapabilitySnapshot(
-            modeIsWorkspace: false, skill: allowedSkill, tools: []).provenance
+            modeIsWorkspace: false, skills: enabledSkills, tools: []).provenance
         if brain.isRunning {
             let isShortFollowUp = trimmed.count <= 6
                 && BrainTaskScheduler.dependencyMarkers.contains { trimmed.contains($0) }
@@ -1356,12 +1336,17 @@ extension AssistantView {
     }
 
     private func handleSkillCommand(_ raw: String, workspaceMode: Bool) {
+        if workspaceMode {
+            workSkillsPresented = wsStore.activeProject != nil
+            addWorkNotice("info.circle", PrototypeShell.text(
+                "Work automatically loads Skills and MCP servers allowed by the project policy. Configure them in Skills / MCP.",
+                "Work 按项目策略自动加载 Skill 与 MCP，请在 Skills / MCP 中设置。"))
+            return
+        }
         let parts = raw.split(maxSplits: 1, whereSeparator: { $0.isWhitespace }).map(String.init)
-        let feedback: (String, String) -> Void = workspaceMode ? addWorkNotice : notice
+        let feedback: (String, String) -> Void = notice
         guard parts.count == 2 else {
-            feedback("info.circle", workspaceMode ? PrototypeShell.text(
-                "Pick a skill in the selector, or type /skill clear-writing. Work saves this selection only; the live runtime does not apply skill instructions yet.",
-                "请在选择器中选择技能，或输入 /skill clear-writing。Work 仅保存选择，真实运行时暂不应用 Skill 指令。") : PrototypeShell.text(
+            feedback("info.circle", PrototypeShell.text(
                 "Pick a skill in the selector, or type /skill clear-writing.",
                 "请在 Skill 选择器选择技能；或输入 /skill clear-writing。"))
             return
@@ -1370,18 +1355,13 @@ extension AssistantView {
         guard let skill = skills.skills.first(where: {
             $0.command.caseInsensitiveCompare(command) == .orderedSame
                 || $0.id.caseInsensitiveCompare(command) == .orderedSame
-        }), skill.allowed(inWorkspace: workspaceMode) else {
+        }), isSkillAvailable(skill, workspaceMode: workspaceMode) else {
             feedback("exclamationmark.triangle", PrototypeShell.text(
                 "This skill is disabled or unavailable in this mode.",
                 "此 Skill 未启用或不适用于当前模式。"))
             return
         }
-        setSelection(workspaceMode: workspaceMode) { $0.skillID = skill.id }
-        if workspaceMode {
-            addWorkNotice("wand", PrototypeShell.text(
-                "Selected \(skill.name) for this Work conversation. Selection is saved only; the live Work runtime does not apply skill instructions yet.",
-                "已为当前 Work 对话选择 \(skill.name)。仅保存选择，真实 Work 运行时暂不应用 Skill 指令。"))
-        }
+        focusChatSkill(skill.id)
         focusChatComposer()
     }
 
@@ -1423,9 +1403,7 @@ extension AssistantView {
         }
         .padding(.vertical, 4)
         .background { assistantChrome }
-        .overlay(alignment: .bottom) {
-            Rectangle().fill(assistantHairline).frame(height: 1).allowsHitTesting(false)
-        }
+        .overlay(alignment: .bottom) { AiriLegacyHairline(color: assistantHairline) }
     }
 
     private var attachmentChips: some View {
@@ -1825,5 +1803,33 @@ struct AssistantImageThumbnail: View {
                 .font(Airi.captionFont)
                 .foregroundStyle(Airi.neutral500)
         }
+    }
+}
+
+/// Entrance for a newly appended message row: 4pt rise + fade, using the
+/// shared `Airi.entranceCurve`. Only the newest message row gets it; existing
+/// rows, activity groups and task cards keep their normal appearance.
+private struct AssistantMessageEntrance: ViewModifier {
+    let isLatestMessage: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var appeared = false
+
+    func body(content: Content) -> some View {
+        content
+            .opacity(isLatestMessage && !appeared && !reduceMotion ? 0 : 1)
+            .offset(y: isLatestMessage && !appeared && !reduceMotion ? 4 : 0)
+            .onAppear {
+                if isLatestMessage && !reduceMotion {
+                    // Let the initial hidden state render once, then animate
+                    // through the `.animation(..., value:)` below.
+                    DispatchQueue.main.async { appeared = true }
+                } else {
+                    appeared = true
+                }
+            }
+            .animation(isLatestMessage
+                       ? Airi.motion(Airi.entranceCurve, reduceMotion: reduceMotion)
+                       : nil,
+                       value: appeared)
     }
 }

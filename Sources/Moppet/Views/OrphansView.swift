@@ -83,7 +83,9 @@ struct OrphansView: View {
                 .frame(maxWidth: 680)
                 .frame(maxWidth: .infinity)
             }
-            bottomBar
+            // Rows scroll under the bar so the glass has real content to
+            // refract; `safeAreaInset` keeps the last row clear of it.
+            .safeAreaInset(edge: .bottom, spacing: 0) { bottomBar }
         }
         .background(Airi.pageBackground.opacity(0.001))
         .overlay {
@@ -300,7 +302,6 @@ struct OrphansView: View {
             }
         }
         .padding(Airi.space4)
-        .background(.ultraThinMaterial)
-        .overlay(alignment: .top) { Divider().overlay(Airi.neutral200.opacity(0.5)) }
+        .airiFloatingGlassBar()
     }
 }

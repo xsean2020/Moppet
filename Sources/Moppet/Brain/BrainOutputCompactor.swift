@@ -78,13 +78,13 @@ final class BrainOutputCompactor {
             let summary = await Self.compress(raw: raw, model: model)
             guard let self else { return }
 
-            self.lock.lock()
-            self.pending.remove(key)
-            self.inFlight -= 1
-            if let summary, Self.keepsPrecision(raw: raw, summary: summary) {
-                self.store(key: key, summary: summary)
+            self.lock.withLock {
+                self.pending.remove(key)
+                self.inFlight -= 1
+                if let summary, Self.keepsPrecision(raw: raw, summary: summary) {
+                    self.store(key: key, summary: summary)
+                }
             }
-            self.lock.unlock()
         }
     }
 

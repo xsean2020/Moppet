@@ -90,6 +90,189 @@ enum AssistantWorkSmoke {
             return condition()
         }
 
+        // MARK: Pure layout / capsule math (no fixture, provider or disk)
+
+        func capsuleTask(_ id: String,
+                         _ status: AssistantWorkspaceStore.TaskStatus)
+            -> AssistantWorkspaceStore.WorkTask {
+            AssistantWorkspaceStore.WorkTask(
+                id: id, title: id, prompt: id, status: status, steps: [], response: "",
+                config: .init(sessionID: "session", projectID: "project", model: "offline",
+                              depth: "low", workspaceName: "workspace",
+                              projectName: "project", rootCount: 1),
+                snapshotRoots: [], capabilitySnapshot: nil)
+        }
+
+        let hiddenCapsule = WorkCapsuleReducer.summarize(
+            tasks: [], awaitingTaskIDs: [], focusID: nil)
+        expect(hiddenCapsule.mode == .hidden && hiddenCapsule.dots.isEmpty,
+               "capsule: zero tasks hides the capsule")
+
+        let singleCapsule = WorkCapsuleReducer.summarize(
+            tasks: [capsuleTask("single", .running)], awaitingTaskIDs: [], focusID: nil)
+        expect(singleCapsule.mode == .single
+                && singleCapsule.running == 1
+                && singleCapsule.focusTaskID == "single"
+                && singleCapsule.dots.count == 1,
+               "capsule: one task keeps the existing single-task shape")
+
+        let allDoneCapsule = WorkCapsuleReducer.summarize(
+            tasks: [capsuleTask("a", .success), capsuleTask("b", .success),
+                    capsuleTask("c", .cancelled)],
+            awaitingTaskIDs: [], focusID: nil)
+        expect(allDoneCapsule.mode == .allDone
+                && allDoneCapsule.finished == 3
+                && allDoneCapsule.dots.allSatisfy { $0.kind == .done || $0.kind == .cancelled },
+               "capsule: terminal sessions collapse into allDone")
+
+        var many: [AssistantWorkspaceStore.WorkTask] = []
+        for index in 0..<12 { many.append(capsuleTask("t\(index)", .running)) }
+        let manyCapsule = WorkCapsuleReducer.summarize(
+            tasks: many, awaitingTaskIDs: [], focusID: "t11")
+        expect(manyCapsule.mode == .multi
+                && manyCapsule.running == 12
+                && manyCapsule.dots.count == WorkCapsuleReducer.maxDots
+                && manyCapsule.overflow == 4
+                && manyCapsule.dots.contains { $0.id == "t11" && $0.isFocus },
+               "capsule: dots cap at 8, report overflow, and keep the focus task visible")
+
+        let mixedCapsule = WorkCapsuleReducer.summarize(
+            tasks: [capsuleTask("running", .running),
+                    capsuleTask("waiting", .paused),
+                    capsuleTask("failed", .partial),
+                    capsuleTask("queued", .pending)],
+            awaitingTaskIDs: ["running"], focusID: nil)
+        expect(mixedCapsule.mode == .multi
+                && mixedCapsule.running == 1
+                && mixedCapsule.queued == 1
+                && mixedCapsule.paused == 1
+                && mixedCapsule.failed == 1
+                && mixedCapsule.awaitingUser == 2
+                && mixedCapsule.orderedTaskIDs.first == "running"
+                && mixedCapsule.orderedTaskIDs.last == "queued",
+               "capsule: attention waits sort ahead of running and queued")
+
+        let fallbackCapsule = WorkCapsuleReducer.summarize(
+            tasks: [capsuleTask("done", .success), capsuleTask("active", .running)],
+            awaitingTaskIDs: [], focusID: "missing")
+        expect(fallbackCapsule.focusTaskID == "active",
+               "capsule: an invalid selected task falls back to the task needing attention")
+
+        let reloadedCapsule = WorkCapsuleReducer.summarize(
+            tasks: [capsuleTask("running", .running),
+                    capsuleTask("waiting", .paused),
+                    capsuleTask("failed", .partial),
+                    capsuleTask("queued", .pending)],
+            awaitingTaskIDs: ["running"], focusID: nil)
+        expect(reloadedCapsule == mixedCapsule,
+               "capsule: repeated summaries are stable and Equatable-friendly")
+
+        // Presentation helpers use task facts, without inventing progress or diff totals.
+        let emptyPresentationTask = capsuleTask("empty-presentation", .pending)
+        expect(hiddenCapsule == WorkCapsuleSummary()
+                && WorkCapsulePresentation.completedSteps(emptyPresentationTask) == 0
+                && WorkCapsulePresentation.preview(emptyPresentationTask).isEmpty
+                && !WorkCapsulePresentation.snapshotIsComplete(emptyPresentationTask),
+               "capsule presentation: empty tasks have no progress, preview, or complete snapshot")
+
+        var progressTask = capsuleTask("progress", .running)
+        progressTask.steps = [
+            .init(id: "done-a", label: "Read", detail: "", status: .success),
+            .init(id: "active", label: "Edit", detail: "", status: .running),
+            .init(id: "next", label: "Verify", detail: "", status: .pending),
+            .init(id: "failed", label: "Check", detail: "", status: .failed),
+            .init(id: "cancelled", label: "Skip", detail: "", status: .cancelled),
+            .init(id: "paused", label: "Wait", detail: "", status: .paused),
+            .init(id: "done-b", label: "Inspect", detail: "", status: .success)
+        ]
+        progressTask.stepIndex = progressTask.steps.count
+        expect(WorkCapsulePresentation.completedSteps(progressTask) == 2,
+               "capsule presentation: progress counts successful steps rather than cursor or terminal steps")
+        progressTask.status = .success
+        expect(WorkCapsulePresentation.completedSteps(progressTask) == 2,
+               "capsule presentation: task success does not fabricate completed steps")
+
+        let presentationGroups: [(AssistantWorkspaceStore.TaskStatus, Int, Int)] = [
+            (.pending, 1, 0), (.running, 1, 0), (.paused, 0, 0),
+            (.partial, 0, 0), (.interrupted, 0, 0),
+            (.success, 2, 2), (.cancelled, 2, 2)
+        ]
+        for (status, group, awaitingGroup) in presentationGroups {
+            let task = capsuleTask("group-\(status.rawValue)", status)
+            expect(WorkCapsulePresentation.group(task, awaitingTaskIDs: ["unrelated"]) == group
+                    && WorkCapsulePresentation.needsAttention(task, awaitingTaskIDs: []) == (group == 0),
+                   "capsule presentation: \(status.rawValue) uses its attention/live/ended group")
+            expect(WorkCapsulePresentation.group(task, awaitingTaskIDs: [task.id]) == awaitingGroup
+                    && WorkCapsulePresentation.needsAttention(task, awaitingTaskIDs: [task.id])
+                        == (awaitingGroup == 0),
+                   "capsule presentation: \(status.rawValue) only honors a live explicit wait")
+        }
+
+        let snapshotCases: [(Bool, Bool, Bool)] = [
+            (false, false, false), (true, false, false),
+            (false, true, false), (true, true, true)
+        ]
+        for (baselineComplete, snapshotComplete, expected) in snapshotCases {
+            var task = capsuleTask("snapshot", .success)
+            task.changeBaselineComplete = baselineComplete
+            task.changeSnapshotComplete = snapshotComplete
+            expect(WorkCapsulePresentation.snapshotIsComplete(task) == expected,
+                   "capsule presentation: snapshot completeness requires baseline=\(baselineComplete) and snapshot=\(snapshotComplete)")
+        }
+
+        var previewTask = capsuleTask("preview", .partial)
+        previewTask.response = "  Response\n\twith   spacing  "
+        expect(WorkCapsulePresentation.preview(previewTask) == "Response with spacing",
+               "capsule presentation: response preview collapses whitespace")
+        previewTask.error = "  Error\n\tneeds   attention  "
+        expect(WorkCapsulePresentation.preview(previewTask) == "Error needs attention",
+               "capsule presentation: nonempty errors take precedence over response text")
+        previewTask.error = " \n\t "
+        expect(WorkCapsulePresentation.preview(previewTask) == "Response with spacing",
+               "capsule presentation: blank errors fall back to the response")
+        previewTask.response = " \n\t "
+        expect(WorkCapsulePresentation.preview(previewTask).isEmpty,
+               "capsule presentation: whitespace-only content has an empty preview")
+        previewTask.error = nil
+        previewTask.response = String(repeating: "界", count: 180)
+        expect(WorkCapsulePresentation.preview(previewTask) == previewTask.response,
+               "capsule presentation: an exact-length preview is not truncated")
+        previewTask.response = String(repeating: "👩🏽‍💻", count: 181)
+        let truncatedPreview = WorkCapsulePresentation.preview(previewTask)
+        expect(truncatedPreview == String(repeating: "👩🏽‍💻", count: 179) + "…"
+                && truncatedPreview.count == 180,
+               "capsule presentation: long previews are bounded without splitting grapheme clusters")
+
+        let statusSummary = WorkCapsuleReducer.summarize(
+            tasks: [capsuleTask("succeeded", .success), capsuleTask("cancelled", .cancelled),
+                    capsuleTask("partial", .partial), capsuleTask("interrupted", .interrupted),
+                    capsuleTask("paused", .paused), capsuleTask("running", .running),
+                    capsuleTask("pending", .pending)],
+            awaitingTaskIDs: ["succeeded", "cancelled", "partial", "interrupted", "paused", "running", "missing"],
+            focusID: nil)
+        expect(statusSummary.total == 7
+                && statusSummary.running == 1 && statusSummary.queued == 1
+                && statusSummary.paused == 1 && statusSummary.failed == 2
+                && statusSummary.finished == 2 && statusSummary.awaitingUser == 2
+                && statusSummary.focusTaskID == "partial"
+                && statusSummary.orderedTaskIDs == ["partial", "interrupted", "paused", "running", "pending", "succeeded", "cancelled"],
+               "capsule: summary counts each status once and ignores stale or missing waits")
+
+        expect(AssistantPaneMetrics.clampRailWidth(
+            500, windowWidth: 1440, inspectorWidth: 300, inspectorVisible: true) == 360
+                && AssistantPaneMetrics.clampRailWidth(
+                    500, windowWidth: 980, inspectorWidth: 300, inspectorVisible: true) == 260
+                && AssistantPaneMetrics.clampRailWidth(
+                    500, windowWidth: 980, inspectorWidth: 300, inspectorVisible: false) == 360
+                && AssistantPaneMetrics.clampRailWidth(
+                    50, windowWidth: 1440, inspectorWidth: 300, inspectorVisible: true) == 180,
+               "panes: rail clamps to range and to the 420pt center reserve")
+
+        expect(AssistantPaneMetrics.clampInspectorWidth(600, availableWidth: 1000) == 480
+                && AssistantPaneMetrics.clampInspectorWidth(600, availableWidth: 748) == 327
+                && AssistantPaneMetrics.clampInspectorWidth(100, availableWidth: 1000) == 260,
+               "panes: inspector clamps to range and to the 420pt center reserve")
+
         func submit(_ store: AssistantWorkspaceStore, prompt: String,
                     projectID: String, workspaceID: String,
                     configuration: AssistantWorkConfiguration) throws -> String {

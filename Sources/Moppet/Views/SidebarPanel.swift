@@ -209,7 +209,6 @@ extension Route {
         case .analyze: .chart
         case .network: .wifi
         case .history: .clock
-        case .tasks: .box
         case .tasks: .checkcircle
         case .skillsMcp: .box
         case .settings: .settings

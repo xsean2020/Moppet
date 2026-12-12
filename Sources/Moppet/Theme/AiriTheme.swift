@@ -42,6 +42,15 @@ enum Airi {
         light: NSColor.white.withAlphaComponent(0.6),
         dark: NSColor.black.withAlphaComponent(0.3)
     )
+
+    /// Desktop speech-bubble fill. Deliberately near-opaque: the 0.6 card
+    /// glass let a bright/dark wallpaper bleed through until 12pt prose read
+    /// as a muddy gray sheet with unstable contrast. A small amount of
+    /// translucency is kept so the card still belongs to the desktop.
+    static let petBubbleBackground = dynamicColor(
+        light: NSColor.white.withAlphaComponent(0.93),
+        dark: NSColor(srgbRed: 24.0 / 255, green: 28.0 / 255, blue: 34.0 / 255, alpha: 0.9)
+    )
     static let pageBackground = dynamicColor(light: "#FFFFFF", dark: "#121212")
 
     // PrototypeShell-aligned surfaces for shared feature-page components. These
@@ -115,6 +124,20 @@ enum Airi {
 
     static let radiusControl: CGFloat = 8    // buttons / inputs
     static let radiusCard: CGFloat = 12     // cards / popovers
+    /// Desktop pet speech bubble: one step softer than the app's cards so the
+    /// floating quote reads as its own surface, not a shrunken settings card.
+    static let radiusPetBubble: CGFloat = 16
+    /// The assistant bubble family. Deliberately separate from `radiusCard`:
+    /// the transcript bubble reads as a softer, slightly larger card than the
+    /// 12pt plan/task cards. User bubbles use a 12/4 directional shape, not 14.
+    static let radiusBubble: CGFloat = 14
+    /// Assistant + streaming bubble inner padding (12 horizontal, 10 vertical).
+    /// The user bubble is 12/8 and the plan/task cards have their own padding;
+    /// those are left alone rather than forced into this token.
+    static let bubblePadding = EdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12)
+    /// 聊天气泡内文本的最大阅读行宽（≈ 中文 45 字/行）。助手气泡、用户气泡、
+    /// 流式气泡统一遵守，避免出现「一个受限、一个不定宽」的两套排版。
+    static let bubbleMaxWidth: CGFloat = 640
     static let radiusSheet: CGFloat = 32    // bottom sheets
 
     // MARK: - Spacing rhythm (4 / 8 / 16 / 20)
@@ -188,6 +211,17 @@ enum Airi {
     /// re-implementing the check (and forgetting it).
     static func motion(_ animation: Animation, reduceMotion: Bool) -> Animation? {
         reduceMotion ? nil : animation
+    }
+
+    /// Tap-driven layout change — a rail collapsing, a composer growing.
+    /// Critically damped on purpose: bounce is earned by momentum, and a click
+    /// carries none. 0.34s sits in the 0.3–0.4s band native panels use.
+    static let panelAnimation = Animation.smooth(duration: 0.34)
+
+    /// Reduce Motion *substitutes* rather than removes: the state change still
+    /// needs to read, so it keeps a short no-bounce curve instead of vanishing.
+    static func panel(_ reduceMotion: Bool) -> Animation {
+        reduceMotion ? .easeInOut(duration: 0.15) : panelAnimation
     }
 
     // MARK: - Typography

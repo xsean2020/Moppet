@@ -6,6 +6,8 @@ extension AssistantView {
         value.draft = draft
         value.attachmentDataURLs = attachments.map(\.dataURL)
         value.skillID = chatSelection.skillID
+        value.disabledSkillIDs = chatDisabledSkillIDs.sorted()
+        value.disabledMCPServerIDs = chatDisabledMCPServerIDs.sorted()
         return value
     }
 
@@ -23,6 +25,20 @@ extension AssistantView {
         draft = saved.draft
         attachments = saved.attachmentDataURLs.compactMap(attachment(from:))
         chatSelection = CapabilitySelection(skillID: saved.skillID)
+        // 旧数据只有单选 skillID：迁移为「只启用该 Skill」；新数据用关闭集合，
+        // 空集合表示全部启用，新安装的 Skill 也会自动可用。
+        if let disabled = saved.disabledSkillIDs {
+            chatDisabledSkillIDs = Set(disabled)
+        } else if !saved.skillID.isEmpty {
+            let eligible = skills.skills
+                .filter { $0.enabled && $0.allowed(inWorkspace: false) }
+                .map(\.id)
+            chatDisabledSkillIDs = Set(eligible.filter { $0 != saved.skillID })
+        } else {
+            chatDisabledSkillIDs = []
+        }
+        chatDisabledMCPServerIDs = Set(saved.disabledMCPServerIDs ?? [])
+        applyChatMCPPolicy()
         applyChatSettings(saved: saved, applyToAgent: applyToAgent)
     }
 

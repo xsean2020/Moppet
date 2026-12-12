@@ -85,7 +85,7 @@ final class BrainExecSession: @unchecked Sendable {
     /// The EOF grace is only an output-capture bound: a descendant may inherit
     /// the pipe, so EOF is not evidence that the process tree has terminated.
     func waitForTerminationAndOutput() async {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Int32, Never>) in
+        _ = await withCheckedContinuation { (continuation: CheckedContinuation<Int32, Never>) in
             lock.lock()
             if let terminationStatus {
                 lock.unlock()

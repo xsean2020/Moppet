@@ -851,7 +851,11 @@ struct CleanView: View {
         }
         .padding(.horizontal, Airi.space4)
         .padding(.vertical, 10)
-        .background(.ultraThinMaterial)
+        // Attached header chrome, not a floating control: the configure bar is
+        // pinned above the list with a flat canvas behind it, so glass here has
+        // nothing to refract and would only read as a tint. Material is the
+        // honest choice.
+        .background { Rectangle().fill(.ultraThinMaterial) }
         .overlay(alignment: .top) { Rectangle().fill(Airi.hairline).frame(height: 1) }
     }
 
@@ -1162,8 +1166,7 @@ struct CleanView: View {
         }
         .padding(.horizontal, Airi.space4)
         .padding(.vertical, 10)
-        .background(.ultraThinMaterial)
-        .overlay(alignment: .top) { Rectangle().fill(Airi.hairline).frame(height: 1) }
+        .airiFloatingGlassBar()
     }
 
     private var totalBanner: some View {
@@ -1442,10 +1445,14 @@ struct CleanView: View {
                 .frame(maxWidth: 720)
                 .frame(maxWidth: .infinity)
             }
-            bottomBar {
-                AiriButton(title: L("Back to start"), icon: "arrow.counterclockwise",
-                           variant: .secondary) { viewModel.reset() }
-                AiriButton(title: L("Done"), icon: "checkmark") { onClose?() }
+            // Rows scroll under the bar so the glass refracts real content;
+            // `safeAreaInset` keeps the last row clear of it.
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                bottomBar {
+                    AiriButton(title: L("Back to start"), icon: "arrow.counterclockwise",
+                               variant: .secondary) { viewModel.reset() }
+                    AiriButton(title: L("Done"), icon: "checkmark") { onClose?() }
+                }
             }
         }
     }
@@ -1458,9 +1465,7 @@ struct CleanView: View {
             content()
         }
         .padding(Airi.space4)
-        // Glass, not a solid neutral100 slab — the bar sits on the vibrancy
-        // window and a hard fill broke the frosted-card language.
-        .background(.ultraThinMaterial)
-        .overlay(alignment: .top) { Divider().overlay(Airi.neutral200.opacity(0.5)) }
+        // Floating, rounded, inset — the shape that lets glass read as glass.
+        .airiFloatingGlassBar()
     }
 }

@@ -144,21 +144,13 @@ struct AssistantView: View {
     @State var notices: [ChatNotice] = []
     /// UI-only command/error feedback stays with its Work project and conversation.
     @State var workNotices: [String: [ChatNotice]] = [:]
-    @State var autoFollow = true
-    /// 流式滚动节流：token 到达频率远高于布局完成频率，逐 token scrollTo
-    /// 会强制 LazyVStack 反复布局。节流到 ~8 Hz 并用尾部补位保证落点。
-    @State var streamFollowTask: Task<Void, Never>?
-    @State var lastStreamFollow = Date.distantPast
-    /// Measured viewport height of the transcript ScrollView. Replaces the
-    /// ancestor GeometryReader that forced a two-pass layout of the whole
-    /// scrolling subtree on every body evaluation.
-    @State var transcriptViewportHeight: CGFloat = 0
+    @State var chatTranscriptNavigation = AssistantTranscriptNavigationStore()
+    @State var workTranscriptNavigation = AssistantTranscriptNavigationStore()
     /// 由 AssistantStreamingSection 在空↔非空切换时回填。父视图不再读取
     /// 流式 token，避免每个 token 重算整棵 AssistantView。
     @State var hasStreamingText = false
     /// R3 思考耗时起点：isWorking 上升沿记录，回落清零。
     @State var thinkingStartedAt: Date?
-    @State var scrollProxy: ScrollViewProxy?
     @State var expandedTaskResults: Set<String> = []
     @State var expandedActivity: Set<String> = []
     /// 活动分组里已展开的工具输出（二级展开）。
@@ -188,7 +180,6 @@ struct AssistantView: View {
     @State var pendingAnchor: String?
     @State var pendingAnchorSessionID: String?
     /// 刚被定位到的行（短暂高亮，方便在长会话里认出落点）。
-    @State var highlightedAnchor: String?
     @State var selectedSessionIDs: Set<String> = []
     @State var batchDeletion: HistoryDeletion?
 
@@ -199,12 +190,18 @@ struct AssistantView: View {
     }
     @State var confirmingSessionSwitch: SessionSwitchIntent?
     @State var railVisible = true
+    /// Persisted collapse state for the rail. Owned here (not inside
+    /// `AssistantRailWidthModifier`) so the chevron and the drag handle drive
+    /// the same flag — and therefore the same morph.
+    @AppStorage(AssistantPaneMetrics.railCollapsedKey) var railCollapsed = false
     // Workspace 弹窗与检查器（原型 openDirectoryManager / creator / inspector tab）
     @State var directoryManagerPresented = false
     @State var directoryManagerOtherProject = false
     @State var workspaceCreatorPresented = false
     @State var directoriesOpenFallback = false
     @State var inspectorTab = "changes"
+    @State var workSkillsPresented = false
+    @State var chatCapabilitiesPresented = false
     /// 上一条注入的技能来源（渲染在用户气泡下方）。
     @State var lastChatProvenance = ""
 
@@ -217,6 +214,7 @@ struct AssistantView: View {
     @Environment(\.openWindow) private var openWindow
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.accessibilityReduceMotion) var reduceMotion
     @Environment(\.colorSchemeContrast) var assistantContrast
 
     /// Keep the reading column and composer on the same horizontal rhythm.
@@ -248,12 +246,17 @@ struct AssistantView: View {
             .accessibilityHidden(true)
     }
 
+    /// The chat window's rail backing and its toolbars.
+    ///
+    /// Deliberately MATERIAL, not glass. A full-height column has no rounded
+    /// edge to lens at, and these toolbars sit on a flat canvas — `glassEffect`
+    /// there renders correctly and is completely invisible, so glass is spent
+    /// on the floating composer instead.
     @ViewBuilder
     var assistantChrome: some View {
         if assistantUsesOpaqueSurfaces { PrototypeShell.chrome }
         else { Rectangle().fill(.ultraThinMaterial) }
     }
-
     // MARK: - Composer focus
 
     /// The ONLY entrance for programmatic composer focus. Welcome/slash
@@ -447,7 +450,20 @@ struct AssistantView: View {
                     .accessibilityIdentifier("assistant.capabilities")
             }
         }
-        .background(Color(nsColor: .windowBackgroundColor))
+        // The chat window used to paint an opaque `windowBackgroundColor` behind
+        // everything. That single flat fill is why the glass composer read as a
+        // tint: there was nothing behind it to refract. Window vibrancy + a soft
+        // wash instead, matching the main window's language.
+        .background {
+            if reduceTransparency {
+                Color(nsColor: .windowBackgroundColor)
+            } else {
+                ZStack {
+                    WindowVibrancy()
+                    AiriGlowBackdrop()
+                }
+            }
+        }
         .tint(.accentColor)
         .background(WindowIdentifierTagger(id: WindowRouter.chatWindowID))
         .frame(minWidth: 980, minHeight: 620)
@@ -595,6 +611,17 @@ struct AssistantView: View {
             persistChatPresentation()
             captureNavigation()
         }
+        .onChange(of: chatDisabledSkillIDs) { _, _ in
+            chatPresentation.disabledSkillIDs = chatDisabledSkillIDs.sorted()
+            persistChatPresentation()
+            captureNavigation()
+        }
+        .onChange(of: chatDisabledMCPServerIDs) { _, _ in
+            chatPresentation.disabledMCPServerIDs = chatDisabledMCPServerIDs.sorted()
+            applyChatMCPPolicy()
+            persistChatPresentation()
+            captureNavigation()
+        }
         .onChange(of: skills.pendingSkillID) { _, _ in
             guard preview == nil || navigationProbe != nil else { return }
             returnToChat()
@@ -604,18 +631,12 @@ struct AssistantView: View {
             expandedTaskResults = []
             expandedActivity = []
             expandedActivityResults = []
-            autoFollow = true
             if let anchor = pendingAnchor,
                let target = pendingAnchorSessionID,
                target == store.currentSessionID {
                 pendingAnchor = nil
                 pendingAnchorSessionID = nil
                 scrollToAnchor(anchor)
-            } else {
-                Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 50_000_000)
-                    scrollProxy?.scrollTo("brain-bottom", anchor: .bottom)
-                }
             }
         }
     }
@@ -624,10 +645,19 @@ struct AssistantView: View {
 
     @ViewBuilder
     private var chatRoot: some View {
-        HStack(spacing: 0) {
-            if railVisible { rail; Divider() }
-            if isWorkspaceSurface { workspaceSurface }
-            else { normalChatSurface }
+        GeometryReader { geometry in
+            HStack(spacing: 0) {
+                if railVisible {
+                    rail.modifier(AssistantRailWidthModifier(
+                        collapsed: $railCollapsed,
+                        windowWidth: geometry.size.width,
+                        inspectorVisible: isWorkspaceSurface && inspectorOpenFlag,
+                        compactContent: { expand in compactRail(onExpand: expand) }))
+                    Divider()
+                }
+                if isWorkspaceSurface { workspaceSurface }
+                else { normalChatSurface }
+            }
         }
     }
 
@@ -643,7 +673,11 @@ struct AssistantView: View {
                     .foregroundStyle(PrototypeShell.ink)
                 Spacer(minLength: 0)
                 assistantAction("assistant.rail.collapse", action: {
-                    withAnimation(Airi.controlAnimation) { railVisible = false }
+                    // Collapse to the 56pt strip rather than removing the rail:
+                    // the surface stays in the hierarchy, so the width
+                    // interpolates and the content crossfades instead of the
+                    // whole column cutting out.
+                    railCollapsed = true
                 }) {
                     PrototypeIcon(name: .chevrondown, size: 14)
                         .rotationEffect(.degrees(90))
@@ -678,9 +712,66 @@ struct AssistantView: View {
                 chatHistory
             }
         }
-        .frame(width: 232)
-        .background { assistantChrome }
+        // The glass lives in AssistantRailWidthModifier, not here: the rail and
+        // its compact form are one surface that never leaves the hierarchy, so
+        // the collapse can morph instead of cutting.
         .accessibilityIdentifier("assistant.rail")
+    }
+
+    private func compactRail(onExpand: @escaping () -> Void) -> some View {
+        VStack(spacing: 12) {
+            assistantAction("assistant.rail.expand", action: onExpand) {
+                PrototypeIcon(name: .menu, size: 17)
+                    .frame(width: 36, height: 36)
+                    .contentShape(Rectangle())
+            }
+            .help(PrototypeShell.text("Expand sidebar", "展开侧栏"))
+            .accessibilityLabel(PrototypeShell.text("Expand sidebar", "展开侧栏"))
+
+            compactSurfaceTab("chat", title: "Chat", icon: .chat)
+            compactSurfaceTab("workspace", title: "Workspace", icon: .folder)
+
+            assistantAction("assistant.rail.compact.new", action: {
+                if isWorkspaceSurface { workspaceCreatorPresented = true }
+                else { confirmSessionSwitch(.new) }
+            }) {
+                PrototypeIcon(name: .plus, size: 17)
+                    .frame(width: 36, height: 36)
+                    .contentShape(Rectangle())
+            }
+            .keyboardShortcut(isWorkspaceSurface ? nil : KeyboardShortcut("k", modifiers: .command))
+            .help(isWorkspaceSurface
+                  ? PrototypeShell.text("New Workspace", "新建 Workspace")
+                  : PrototypeShell.text("New chat", "新对话"))
+            .accessibilityLabel(isWorkspaceSurface
+                                ? PrototypeShell.text("New Workspace", "新建 Workspace")
+                                : PrototypeShell.text("New chat", "新对话"))
+            Spacer(minLength: 0)
+        }
+        .foregroundStyle(PrototypeShell.muted)
+        .padding(.top, 10)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        // Glass is supplied by AssistantRailWidthModifier (see the full rail).
+        .accessibilityIdentifier("assistant.rail.compact")
+    }
+
+    private func compactSurfaceTab(_ mode: String, title: String,
+                                   icon: PrototypeIconName) -> some View {
+        let selected = surfaceMode == mode
+        return assistantAction("assistant.compact.tab.\(mode)", action: {
+            if mode == "workspace" { enterWorkspace() }
+            else { surfaceMode = "chat" }
+        }) {
+            PrototypeIcon(name: icon, size: 17)
+                .frame(width: 36, height: 36)
+                .foregroundStyle(selected ? Color.accentColor : PrototypeShell.muted)
+                .background(selected ? PrototypeShell.surface : .clear,
+                            in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .contentShape(Rectangle())
+        }
+        .help(title)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(selected ? [.isSelected] : [])
     }
 
     private var newWorkspaceButton: some View {
@@ -730,7 +821,10 @@ struct AssistantView: View {
         }) {
             HStack(spacing: 5) {
                 PrototypeIcon(name: icon, size: 13)
-                Text(title).font(Airi.captionFont.weight(.medium))
+                Text(title)
+                    .font(Airi.captionFont.weight(.medium))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 7)
@@ -828,8 +922,12 @@ struct AssistantView: View {
                 icon: .chat,
                 title: currentSessionTitle,
                 subtitle: PrototypeShell.text("Normal chat", "普通聊天") + " · " + modelSummary)
+            // The composer floats over the transcript instead of sitting below
+            // it. Glass needs content behind it to refract, and message text
+            // scrolling under the card is the only detailed content in this
+            // window — without it the material renders as a plain tint.
             transcript
-            chatComposer
+                .safeAreaInset(edge: .bottom, spacing: 0) { chatComposer }
         }
     }
 
@@ -954,9 +1052,7 @@ struct AssistantView: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
         .background { assistantChrome }
-        .overlay(alignment: .bottom) {
-            Rectangle().fill(assistantHairline).frame(height: 1).allowsHitTesting(false)
-        }
+        .overlay(alignment: .bottom) { AiriLegacyHairline(color: assistantHairline) }
     }
 
     private var statusPill: some View {
@@ -1124,26 +1220,19 @@ struct AssistantView: View {
     /// 普通聊天不自动选中，等待进入 Workspace）。
     private func selectPendingSkill(_ id: String) {
         guard let skill = skills.skill(id), skill.enabled else { return }
-        if skill.isWorkspaceOnly {
-            surfaceMode = "workspace"
-            if let conversation = wsStore.activeConversation, let project = wsStore.activeProject {
-                wsStore.mutateConversation(conversation.id, in: project.id) {
-                    $0.capabilitySelection.skillID = skill.id
-                }
-            }
-        } else if isWorkspaceSurface {
-            guard let conversation = wsStore.activeConversation,
-                  let project = wsStore.activeProject else { return }
-            wsStore.mutateConversation(conversation.id, in: project.id) {
-                $0.capabilitySelection.skillID = skill.id
-            }
+        if skill.isWorkspaceOnly { surfaceMode = "workspace" }
+        if isWorkspaceSurface || skill.isWorkspaceOnly {
+            workSkillsPresented = wsStore.activeProject != nil
         } else {
-            chatSelection.skillID = skill.id
+            focusChatSkill(skill.id)
         }
     }
 
     /// 普通聊天的能力选择（原型 session.capabilitySelection）。
     @State var chatSelection = CapabilitySelection()
+    /// Chat 会话级开关；空集合表示默认全部启用。
+    @State var chatDisabledSkillIDs: Set<String> = []
+    @State var chatDisabledMCPServerIDs: Set<String> = []
 
     // MARK: - Session switching (§5.10 confirm port)
 
@@ -1160,6 +1249,8 @@ struct AssistantView: View {
         case .new:
             store.newSession()
             chatSelection = CapabilitySelection()
+            chatDisabledSkillIDs = []
+            chatDisabledMCPServerIDs = []
         case .resume(let info):
             store.resume(info)
         }
@@ -1201,22 +1292,9 @@ struct AssistantView: View {
         jumpToAnchor(jump.anchor, sessionID: jump.sessionID)
     }
 
-    /// 滚动到锚点并短暂高亮。会话刚切换/刚恢复时行还没布局，做几次重试。
+    /// The transcript host retries after layout and cancels on user input or session changes.
     func scrollToAnchor(_ anchor: String) {
-        autoFollow = false
-        highlightedAnchor = anchor
-        Task { @MainActor in
-            for delay in [40, 140, 320] as [UInt64] {
-                try? await Task.sleep(nanoseconds: delay * 1_000_000)
-                withAnimation(Airi.controlAnimation) {
-                    scrollProxy?.scrollTo(anchor, anchor: .center)
-                }
-            }
-            try? await Task.sleep(nanoseconds: 1_800_000_000)
-            if highlightedAnchor == anchor {
-                withAnimation(.easeOut(duration: 0.4)) { highlightedAnchor = nil }
-            }
-        }
+        chatTranscriptNavigation.jump(to: anchor, sessionID: store.currentSessionID ?? "chat-empty")
     }
 
     private func sessionSwitchConfirm(_ intent: SessionSwitchIntent) -> some View {
@@ -1318,5 +1396,52 @@ struct AssistantView: View {
                 }
             }
         )
+    }
+}
+
+// MARK: - Composer surface (shared by the chat and workspace composers)
+
+/// The composer's floating card. On macOS 26 this is real glass; below that
+/// it keeps the near-opaque surface the app shipped (a 0.88 white card, which
+/// is what kept 12pt prose readable over a bright wallpaper).
+///
+/// The focus ring survives both branches — it is a state cue, not a decorative
+/// edge. The drop shadow exists only in the pre-26 branch: glass owns its own
+/// edge treatment, and a hand-added shadow fights it and does not adapt under
+/// Increase Contrast.
+struct ComposerSurface: ViewModifier {
+    var focused: Bool
+    var fill: Color
+    var border: Color
+    var radius: CGFloat
+
+    func body(content: Content) -> some View {
+        if #available(macOS 26.0, *) {
+            content
+                .airiGlassPanel(cornerRadius: radius, interactive: true)
+                .overlay {
+                    if focused {
+                        RoundedRectangle(cornerRadius: radius, style: .continuous)
+                            .strokeBorder(border, lineWidth: 1.5)
+                            .allowsHitTesting(false)
+                    }
+                }
+        } else {
+            content
+                .background(fill, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: radius, style: .continuous)
+                        .strokeBorder(border, lineWidth: focused ? 1.5 : 1)
+                        .allowsHitTesting(false)
+                }
+                .shadow(color: Color.black.opacity(0.05), radius: 10, y: 3)
+        }
+    }
+}
+
+extension View {
+    func assistantComposerSurface(focused: Bool, fill: Color, border: Color,
+                                  radius: CGFloat) -> some View {
+        modifier(ComposerSurface(focused: focused, fill: fill, border: border, radius: radius))
     }
 }

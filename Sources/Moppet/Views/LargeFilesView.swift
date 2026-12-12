@@ -122,7 +122,9 @@ struct LargeFilesView: View {
                 .frame(maxWidth: 680)
                 .frame(maxWidth: .infinity)
             }
-            bottomBar
+            // Files scroll under the bar so the glass refracts real rows;
+            // `safeAreaInset` keeps the last row clear of it.
+            .safeAreaInset(edge: .bottom, spacing: 0) { bottomBar }
         }
         .background(Airi.pageBackground.opacity(0.001))
         .overlay {
@@ -582,8 +584,7 @@ struct LargeFilesView: View {
             }
         }
         .padding(Airi.space4)
-        .background(.ultraThinMaterial)
-        .overlay(alignment: .top) { Divider().overlay(Airi.neutral200.opacity(0.5)) }
+        .airiFloatingGlassBar()
     }
 
     // Deletions here are user-initiated (rows are hand-picked, then a

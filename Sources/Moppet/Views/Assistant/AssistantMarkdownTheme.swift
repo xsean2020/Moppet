@@ -160,8 +160,21 @@ private struct AiriCodeBlockView: View {
 // 失败回退：编译抛错或 processor 未产出 surface 时，原样显示代码块——
 // 用户始终看到模型写的内容，不炸 UI、不丢信息。
 
+private struct A2UICardSelectionHandlerKey: EnvironmentKey {
+    static let defaultValue: ((Int, String, A2UICardSelection) -> Bool)? = nil
+}
+
+extension EnvironmentValues {
+    var a2uiCardSelectionHandler: ((Int, String, A2UICardSelection) -> Bool)? {
+        get { self[A2UICardSelectionHandlerKey.self] }
+        set { self[A2UICardSelectionHandlerKey.self] = newValue }
+    }
+}
+
 struct A2UIBlockView: View {
     let source: String
+
+    @Environment(\.a2uiCardSelectionHandler) private var saveSelection
 
     @State private var surfaceID = "a2ui-" + UUID().uuidString.lowercased()
     @State private var surfaceVM: SurfaceViewModel?
@@ -172,7 +185,8 @@ struct A2UIBlockView: View {
 
     var body: some View {
         Group {
-            if let chosen = A2UIActionRegistry.shared.selections[surfaceID] {
+            if let chosen = A2UICardState.selection(in: source)?.label
+                ?? A2UIActionRegistry.shared.selections[surfaceID] {
                 // 已选择：卡片收起成一行确认，避免重复点击/以为没生效。
                 HStack(spacing: 6) {
                     Image(systemName: "checkmark.circle.fill")
@@ -226,6 +240,12 @@ struct A2UIBlockView: View {
         let trimmed = effective.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { surfaceVM = nil; failed = false; compiled = false; return }
 
+        actionBridge.saveSelection = { selection in
+            guard A2UICardState.selection(in: source) == nil else { return false }
+            guard let saveSelection else { return true }
+            guard let index = A2UICardState.blockIndex(in: source) else { return false }
+            return saveSelection(index, source, selection)
+        }
         do {
             let messages = try A2UIDSL.compile(trimmed + "\n", surfaceID: surfaceID)
             let processor = MessageProcessor(catalogs: A2UIMoppetCatalog.all,
@@ -256,13 +276,12 @@ struct A2UIBlockView: View {
 // 卡片按钮点击 → ResolvedAction(.event) → 静态钩子 → 宿主把它转成一条用户
 // 消息发回聊天，Brain 下一轮就能读到「用户点了什么」。
 //
-// 为什么是静态钩子：渲染链路是 MarkdownUI codeBlock → 主题 → A2UIBlockView，
-// 中间没有贯穿的环境对象通道（AssistantViewChat.markdownBubble →
-// AssistantMarkdownBubble → Theme），逐层加参数会污染整条 Markdown 渲染链。
-// 钩子由 AssistantView 在 onAppear 安装、onDisappear 清除，只在主线程读写。
+// 卡片选择通过环境回调交给原消息保存，成功后才回传用户消息。
+// 静态钩子只负责发送，持久选择从消息内的元数据恢复。
 final class A2UIActionBridge: ActionHandling, @unchecked Sendable {
     /// 宿主安装的动作回调：(动作名, context 扁平化字符串)。主线程调用。
     nonisolated(unsafe) static var onAction: (@MainActor (String, [String: String]) -> Void)?
+    var saveSelection: (@MainActor (A2UICardSelection) -> Bool)?
 
     func handle(action: ResolvedAction, from surfaceID: String) {
         // 只有 .event（按钮）需要回传；.function 是客户端本地函数调用。
@@ -286,6 +305,8 @@ final class A2UIActionBridge: ActionHandling, @unchecked Sendable {
         let hook = Self.onAction
         let deliver: @MainActor () -> Void = {
             let label = flat["label"] ?? name
+            guard A2UIActionRegistry.shared.selections[surfaceID] == nil,
+                  self.saveSelection?(A2UICardSelection(action: name, label: label)) != false else { return }
             A2UIActionRegistry.shared.selections[surfaceID] = label
             if let hook {
                 hook(name, flat)

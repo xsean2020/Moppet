@@ -37,6 +37,209 @@ enum SmokeTest {
         // forcing it here fails the suite instead of crashing the GUI.
         expect("L10n zh table sane (no duplicate keys, known mappings)", L10n.selfCheck())
 
+        // MARK: Theme contrast (WCAG AA on the chat bubble pairs)
+
+        // The user bubble flips its fill and text together: light is white text
+        // on primary600, dark is a deep blue on the light primary600. Both are
+        // small-body text, so both must clear 4.5:1.
+        expect("contrast: user bubble light — #FFFFFF on #2563EB ≥ 4.5",
+               AiriContrast.passesAA("#FFFFFF", on: "#2563EB"),
+               String(format: "%.2f:1",
+                      AiriContrast.contrastRatio("#FFFFFF", on: "#2563EB") ?? 0))
+        expect("contrast: user bubble dark — #1E3A8A on #93C5FD ≥ 4.5",
+               AiriContrast.passesAA("#1E3A8A", on: "#93C5FD"),
+               String(format: "%.2f:1",
+                      AiriContrast.contrastRatio("#1E3A8A", on: "#93C5FD") ?? 0))
+        expect("contrast: unparseable hex is rejected",
+               AiriContrast.contrastRatio("#xyz", on: "#FFFFFF") == nil)
+
+        // MARK: Pet-shot pixel analysis (synthetic, no window/permission)
+
+        do {
+            func canvas(_ rect: CGRect?) -> CGImage? {
+                let size = 200
+                guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+                      let context = CGContext(
+                        data: nil, width: size, height: size,
+                        bitsPerComponent: 8, bytesPerRow: size * 4,
+                        space: space,
+                        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+                else { return nil }
+                context.clear(CGRect(x: 0, y: 0, width: size, height: size))
+                if let rect {
+                    context.setFillColor(CGColor(red: 0.2, green: 0.6, blue: 0.9, alpha: 1))
+                    context.fill(rect)
+                }
+                return context.makeImage()
+            }
+
+            let centered = canvas(CGRect(x: 60, y: 40, width: 80, height: 120))
+                .flatMap { PetShotAnalysis.analyze($0, edge: 4) }
+            expect("pet-shot: a centered model has no opaque edge pixels",
+                   centered?.edgeOpaquePixels == 0,
+                   "\(centered?.edgeOpaquePixels ?? -1)")
+            expect("pet-shot: a centered model's bbox fraction is plausible",
+                   (centered?.bboxFraction ?? 0) > 0.10
+                       && (centered?.bboxFraction ?? 0) < 0.90,
+                   String(format: "%.3f", centered?.bboxFraction ?? 0))
+
+            let fullBleed = canvas(CGRect(x: 0, y: 0, width: 200, height: 200))
+                .flatMap { PetShotAnalysis.analyze($0, edge: 4) }
+            expect("pet-shot: a full-bleed image trips the edge check",
+                   (fullBleed?.edgeOpaquePixels ?? 0) > 0,
+                   "\(fullBleed?.edgeOpaquePixels ?? -1)")
+            expect("pet-shot: a full-bleed image reports all four sides",
+                   (fullBleed?.edgeTop ?? 0) > 0
+                       && (fullBleed?.edgeBottom ?? 0) > 0
+                       && (fullBleed?.edgeLeft ?? 0) > 0
+                       && (fullBleed?.edgeRight ?? 0) > 0)
+
+            let topEdge = canvas(CGRect(x: 85, y: 180, width: 30, height: 20))
+                .flatMap { PetShotAnalysis.analyze($0, edge: 4) }
+            expect("pet-shot: a top-edge rect reports only the top side",
+                   (topEdge?.edgeTop ?? 0) > 0
+                       && (topEdge?.edgeBottom ?? 1) == 0
+                       && (topEdge?.edgeLeft ?? 1) == 0
+                       && (topEdge?.edgeRight ?? 1) == 0,
+                   "T\(topEdge?.edgeTop ?? -1)/B\(topEdge?.edgeBottom ?? -1)"
+                       + "/L\(topEdge?.edgeLeft ?? -1)/R\(topEdge?.edgeRight ?? -1)")
+
+            let blank = canvas(nil).flatMap { PetShotAnalysis.analyze($0, edge: 4) }
+            expect("pet-shot: a blank canvas is detected", blank?.isBlank == true)
+        }
+
+        // MARK: Chat bubble width (one token, no bare literals)
+
+        do {
+            let assistantSources = URL(fileURLWithPath: #filePath)
+                .deletingLastPathComponent()   // Core
+                .deletingLastPathComponent()   // Sources/Moppet
+                .appendingPathComponent("Views/Assistant")
+            var literalFiles: [String] = []
+            if let files = try? FileManager.default.contentsOfDirectory(
+                at: assistantSources, includingPropertiesForKeys: nil) {
+                for file in files where file.pathExtension == "swift" {
+                    if let text = try? String(contentsOf: file, encoding: .utf8),
+                       text.contains("maxWidth: 640") {
+                        literalFiles.append(file.lastPathComponent)
+                    }
+                }
+            }
+            expect("bubble width: the shared token is 640pt", Airi.bubbleMaxWidth == 640,
+                   "\(Airi.bubbleMaxWidth)")
+            expect("bubble width: no bare `maxWidth: 640` literal remains",
+                   literalFiles.isEmpty, literalFiles.joined(separator: ", "))
+        }
+
+        // MARK: Consecutive assistant messages (header suppression boundaries)
+
+        do {
+            let items: [BrainResponseItem] = [
+                .message(role: "user", content: "q"),
+                .message(role: "assistant", content: "a1"),
+                .message(role: "assistant", content: "a2"),
+                .functionCall(callID: "c1", name: "shell", arguments: "{}"),
+                .message(role: "assistant", content: "a3"),
+            ]
+            expect("consecutive: index 0 has no predecessor",
+                   !AssistantView.isConsecutiveAssistantMessage(at: 0, in: items))
+            expect("consecutive: index == items.count is out of range",
+                   !AssistantView.isConsecutiveAssistantMessage(at: items.count, in: items))
+            expect("consecutive: a user message breaks the run",
+                   !AssistantView.isConsecutiveAssistantMessage(at: 1, in: items))
+            expect("consecutive: an assistant message continues the run",
+                   AssistantView.isConsecutiveAssistantMessage(at: 2, in: items))
+            expect("consecutive: an activity group breaks the run",
+                   !AssistantView.isConsecutiveAssistantMessage(at: 4, in: items))
+        }
+
+        // MARK: Reasoning note anchors (delete a middle item, keep the position)
+
+        do {
+            // Note produced after a1, when the history was [u0, u1, a1].
+            let a1 = BrainResponseItem.message(role: "assistant", content: "第一轮")
+            let q2 = BrainResponseItem.message(role: "user", content: "第二问")
+            let a2 = BrainResponseItem.message(role: "assistant", content: "第二轮")
+            // Drop the middle u1: every index after it shifts down one.
+            let afterDelete = [
+                BrainResponseItem.message(role: "user", content: "开场"),
+                a1, q2, a2,
+            ]
+            let anchor = AssistantTranscriptProjector.anchorHash(for: a1)
+            let note = BrainReasoningNote(afterIndex: 3, text: "思考",
+                                          anchorBefore: anchor)
+            let resolved = BrainAgent.resolvedInsertIndex(for: note, in: afterDelete)
+            let legacyIndex = min(max(note.afterIndex, 0), afterDelete.count)
+            expect("reasoning anchor: resolves right after the anchored item", resolved == 2,
+                   "\(resolved)")
+            expect("reasoning anchor: control — old afterIndex drifts past q2",
+                   legacyIndex == 3 && resolved != legacyIndex,
+                   "old=\(legacyIndex) new=\(resolved)")
+
+            let legacyNote = BrainReasoningNote(afterIndex: 3, text: "旧笔记")
+            expect("reasoning anchor: notes without an anchor keep the old clamp",
+                   BrainAgent.resolvedInsertIndex(for: legacyNote, in: afterDelete) == 3)
+            let missing = BrainReasoningNote(afterIndex: 3, text: "锚点被删",
+                                             anchorBefore: "0000000000000000")
+            expect("reasoning anchor: a missing anchor falls back to the clamp",
+                   BrainAgent.resolvedInsertIndex(for: missing, in: afterDelete) == 3)
+        }
+
+        // MARK: Bone ownership (spring bones vs procedural rotation writers)
+
+        do {
+            let procedural: [String: BoneOwnership] = [
+                "Spine": .skeletal,
+                "Wing_A1_l": .procedural(owner: "wingFold"),
+                "Wing_A2_l": .procedural(owner: "wingFold"),
+            ]
+            let clean = [
+                BoneOwnershipAudit.SpringGroup(name: "Hair",
+                                               nodeNames: ["HairBack_A1", "HairBangs_A1"]),
+                BoneOwnershipAudit.SpringGroup(name: "Skirt",
+                                               nodeNames: ["Skirt_A1"]),
+            ]
+            expect("bone ownership: intended spring/procedural sets do not overlap",
+                   BoneOwnershipAudit.overlaps(springGroups: clean, procedural: procedural).isEmpty)
+            let leaked = [
+                BoneOwnershipAudit.SpringGroup(name: "Skirt_Wing",
+                                               nodeNames: ["Skirt_A1", "Wing_A1_l"]),
+            ]
+            expect("bone ownership: a wing left in a spring group is reported",
+                   BoneOwnershipAudit.overlaps(springGroups: leaked,
+                                               procedural: procedural) == ["Wing_A1_l"])
+            expect("bone ownership: release fallback drops only the conflicting wings",
+                   BoneOwnershipAudit.nonConflicting(
+                       proceduralNames: ["Wing_A1_l", "Wing_A1_r", "Wing_A2_l", "Wing_A2_r"],
+                       conflicts: ["Wing_A1_l", "Wing_A1_r"])
+                       == ["Wing_A2_l", "Wing_A2_r"])
+
+            // The fixture above proves the predicate; this reads the SHIPPED
+            // asset through the same parser the engine uses, so a regression
+            // (Wing back in a spring group) fails CI even when no GPU/model
+            // load happens.
+            let zome = URL(fileURLWithPath: #filePath)
+                .deletingLastPathComponent()   // Core
+                .deletingLastPathComponent()   // Sources/Moppet
+                .appendingPathComponent("Pet/Resources/Zome.vrm")
+            do {
+                let groups = try BoneOwnershipAudit.springGroups(at: zome)
+                let springNames = Set(groups.flatMap(\.nodeNames))
+                let wingNames: Set<String> = [
+                    "Wing_A1_l", "Wing_A1_r", "Wing_A2_l", "Wing_A2_r",
+                    "Wing_A3_l", "Wing_A3_r",
+                ]
+                expect("bone ownership: real Zome.vrm parses into spring groups",
+                       !groups.isEmpty, "\(groups.count) groups")
+                expect("bone ownership: real Zome.vrm keeps every Wing node out of spring groups",
+                       wingNames.isDisjoint(with: springNames),
+                       springNames.intersection(wingNames).sorted().joined(separator: ", "))
+            } catch {
+                expect("bone ownership: real Zome.vrm parses into spring groups",
+                       false, "\(error)")
+            }
+        }
+
         // MARK: One-time administrator helper (closed command vocabulary)
 
         // The wrapper is a root-owned file under a NOPASSWD sudo rule, so the
@@ -1370,6 +1573,20 @@ enum SmokeTest {
                 let short = "OK"
                 expect("pet: short messages keep a compact bubble",
                        PetView.bubbleWidth(for: short, maxWidth: 176) < 96)
+                // The badge replaces the raw "✗" prefix; only a PREFIX marks
+                // a failed turn, so an answer that merely mentions ✗ stays
+                // neutral prose.
+                expect("pet: error bubbles keep their badge tone",
+                       PetBubbleTone(message: "✗ context overflow") == .error
+                       && PetBubbleTone(message: "  ✗ trimmed") == .error
+                       && PetBubbleTone(message: "the ✗ mark means no") == .neutral
+                       && PetBubbleTone(message: "普通回答") == .neutral)
+                // The badge consumes 28pt before the prose starts; a short
+                // error must still get a card wide enough to avoid a skinny
+                // one-word-per-line column.
+                expect("pet: short errors reserve the badge gutter",
+                       PetView.bubbleWidth(for: "✗ no", maxWidth: 460)
+                       >= PetView.bubbleWidth(for: "no", maxWidth: 460) + 28)
                 // Height estimate drives the panel's vertical growth; if it
                 // under-reports, a long answer swallows the mole's strip (the
                 // "pet disappeared" regression) — it must scale with content.
@@ -5523,7 +5740,7 @@ enum SmokeTest {
                 expect("capabilities: workspace-only skill is barred from normal chat",
                        skills.skill("project-review")?.allowed(inWorkspace: false) == false
                            && skills.skill("project-review")?.allowed(inWorkspace: true) == true
-                           && skills.skill("release-notes")?.allowed(inWorkspace: false) == false,
+                           && skills.skill("release-notes")?.allowed(inWorkspace: false) == true,
                        "scope gate must mirror the prototype skillAllowed")
                 let pendingBackup = skills.pendingSkillID
                 defer { skills.pendingSkillID = pendingBackup }
@@ -5620,6 +5837,10 @@ enum SmokeTest {
         } catch {
             expect("capabilities: capability smoke block runs on the main actor", false, "\(error)")
         }
+
+        let skillPolicyFailures = awaitMainActorSmoke { await AssistantSkillPolicySmoke.run() }
+        expect("skills: project policy, migration and real Work developer injection",
+               skillPolicyFailures.isEmpty, skillPolicyFailures.joined(separator: " | "))
 
         // Production Work starts empty. The dedicated suite builds explicit
         // projects, sessions and scripted runs under its own temporary root.

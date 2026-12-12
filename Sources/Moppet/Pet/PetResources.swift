@@ -46,6 +46,9 @@ enum MatePetResources {
         var urls: [URL] = []
         if let resource = Bundle.module.resourceURL {
             urls.append(resource)
+            // `.copy("Resources")` puts the web root one level below the
+            // bundle's resource URL (…/Contents/Resources/Resources).
+            urls.append(resource.appendingPathComponent("Resources", isDirectory: true))
         }
         urls.append(Bundle.module.bundleURL)
         urls.append(Bundle.module.bundleURL

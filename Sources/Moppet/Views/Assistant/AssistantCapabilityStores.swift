@@ -47,6 +47,9 @@ final class SkillsStore: ObservableObject {
     static let shared = SkillsStore()
 
     @Published private(set) var skills: [AssistantSkill] = []
+    @Published private(set) var persistenceLoadFailed = false
+    private let isolatedStoreFile: URL?
+    private var persistenceFile: URL { isolatedStoreFile ?? Self.storeFile }
 
     /// 「在助手中选择使用」的一次性传递：助手页在回到聊天时消费后清空。
     @Published var pendingSkillID = ""
@@ -74,25 +77,77 @@ final class SkillsStore: ObservableObject {
         return dir.appendingPathComponent("skills.json")
     }
 
-    private init() { reload() }
+    /// Production uses the singleton; offline fixtures can own an isolated file.
+    init(storeFile: URL? = nil) {
+        isolatedStoreFile = storeFile
+        reload()
+    }
 
     func reload() {
-        if let data = try? Data(contentsOf: Self.storeFile),
-           let decoded = try? JSONDecoder().decode([AssistantSkill].self, from: data),
-           !decoded.isEmpty {
-            skills = decoded
+        persistenceLoadFailed = false
+        let file = persistenceFile
+        if FileManager.default.fileExists(atPath: file.path) {
+            do {
+                skills = try JSONDecoder().decode([AssistantSkill].self, from: Data(contentsOf: file))
+            } catch {
+                // Preserve the damaged file and refuse writes until a successful reload.
+                skills = []
+                persistenceLoadFailed = true
+                return
+            }
         } else {
             skills = Self.seedSkills
+        }
+        // Scope the version marker to this library, including redirected fixtures.
+        // Only release-notes had a disabled seed default; other choices are user intent.
+        let marker = file.appendingPathExtension("migratedDefaultAllOn.v1")
+        if !FileManager.default.fileExists(atPath: marker.path) {
+            if let index = skills.firstIndex(where: { $0.id == "release-notes" }) {
+                skills[index].enabled = true
+            }
+            guard save() else { return }
+            try? Data("1".utf8).write(to: marker, options: .atomic)
+        } else if !FileManager.default.fileExists(atPath: file.path) {
             save()
         }
     }
 
-    private func save() {
-        guard let data = try? JSONEncoder().encode(skills) else { return }
-        try? data.write(to: Self.storeFile, options: .atomic)
+    @discardableResult
+    private func save() -> Bool {
+        guard !persistenceLoadFailed else { return false }
+        let file = persistenceFile
+        do {
+            let data = try JSONEncoder().encode(skills)
+            let fm = FileManager.default
+            try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if fm.fileExists(atPath: file.path) {
+                let backup = file.appendingPathExtension("bak")
+                if fm.fileExists(atPath: backup.path) { try fm.removeItem(at: backup) }
+                try fm.copyItem(at: file, to: backup)
+            }
+            try data.write(to: file, options: .atomic)
+            return true
+        } catch {
+            NSLog("Skill library save failed: %@", error.localizedDescription)
+            return false
+        }
     }
 
     func skill(_ id: String) -> AssistantSkill? { skills.first { $0.id == id } }
+
+    /// The single availability gate for both the picker and submission snapshot.
+    func isAvailable(_ skill: AssistantSkill,
+                     in project: AssistantWorkspaceStore.Project?,
+                     workspaceMode: Bool) -> Bool {
+        guard skill.allowed(inWorkspace: workspaceMode) else { return false }
+        guard workspaceMode, let policy = project?.skillPolicy else { return true }
+        return policy.permits(skill.id)
+    }
+
+    /// Work loads every enabled skill permitted by the project's policy.
+    func availableSkills(in project: AssistantWorkspaceStore.Project) -> [AssistantSkill] {
+        skills.filter { isAvailable($0, in: project, workspaceMode: true) }
+    }
 
     /// 原型 toggle-skill 文案：启用/停用的反馈如实描述影响范围。
     @discardableResult
@@ -147,7 +202,7 @@ final class SkillsStore: ObservableObject {
         AssistantSkill(
             id: "release-notes", name: "更新说明", command: "release-notes",
             skillDescription: "将输入整理为新增、改进与验证说明。",
-            scope: "chat", enabled: false,
+            scope: "chat", enabled: true,
             instructions: "使用新增、改进、验证三个简短栏目。只引用用户提供的内容。",
             source: "内置 · instructions/release-notes"),
     ]
@@ -172,14 +227,43 @@ struct CapabilitySnapshot: Equatable {
     }
 
     let modeIsWorkspace: Bool
-    let skill: AssistantSkill?
+    let skills: [AssistantSkill]
     let tools: [ToolRef]
+    /// Nil preserves unrestricted server access for snapshots captured before project policy.
+    let allowedMCPServerIDs: Set<String>?
+
+    /// Legacy Chat and fixture access; the full list is the canonical snapshot.
+    var skill: AssistantSkill? { skills.first }
+
+    init(modeIsWorkspace: Bool, skill: AssistantSkill?, tools: [ToolRef]) {
+        self.init(modeIsWorkspace: modeIsWorkspace, skills: skill.map { [$0] } ?? [], tools: tools)
+    }
+
+    init(modeIsWorkspace: Bool, skills: [AssistantSkill], tools: [ToolRef] = [],
+         allowedMCPServerIDs: Set<String>? = nil) {
+        self.modeIsWorkspace = modeIsWorkspace
+        self.skills = skills
+        self.tools = tools
+        self.allowedMCPServerIDs = allowedMCPServerIDs
+    }
+
+    /// Preserve complete instruction bodies, including legacy single-skill formatting.
+    var turnInstructions: String? {
+        guard !skills.isEmpty else { return nil }
+        if skills.count == 1 { return skills[0].instructions }
+        return skills.map { "Skill：\($0.name)\n\($0.instructions)" }
+            .joined(separator: "\n\n")
+    }
 
     /// 原型 taskProvenance（Swift 为真实注入，非「指令演示」口径）。
     var provenance: String {
         var parts: [String] = []
-        if let skill { parts.append("Skill：\(skill.name)（指令已注入）") }
+        for skill in skills { parts.append("Skill：\(skill.name)（指令已注入）") }
         for tool in tools { parts.append("MCP：\(tool.serverName)/\(tool.id)（已连接 · 按审批执行）") }
+        let representedServers = Set(tools.map(\.serverName))
+        for serverID in (allowedMCPServerIDs ?? []).subtracting(representedServers).sorted() {
+            parts.append("MCP：\(serverID)（任务允许 · 按审批执行）")
+        }
         return parts.joined(separator: " · ")
     }
 }

@@ -58,18 +58,19 @@ struct ProbeSwitch: View {
 @MainActor
 enum PageRenderProbe {
 
-    static let supportedPages = "home|dashboard|chat|assistant|assistant-sidebar-check|assistant-separation-check|assistant-work-empty|assistant-workspace|assistant-directory|assistant-inspector|assistant-task-result|assistant-task-transcript|assistant-capabilities|skillsmcp|chat-conversation|assistant-conversation|assistant-thinking|assistant-stopped|chat-activity|chat-activity-results|chat-retrieval|assistant-tasks|analyze|analyze-deleting|clean|optimize|status|network|spacehogs|startup|settings|tasks"
+    static let supportedPages = "home|dashboard|chat|assistant|assistant-sidebar-check|assistant-separation-check|assistant-card-selected|assistant-work-empty|assistant-workspace|assistant-directory|assistant-inspector|assistant-project-skills|assistant-task-result|assistant-task-transcript|assistant-capabilities|assistant-capsule-progress|assistant-capsule-directory|assistant-capsule-ended|assistant-capsule-single|skillsmcp|chat-history|chat-capabilities-panel|assistant-work-history|assistant-history-check|chat-conversation|assistant-conversation|assistant-thinking|assistant-stopped|chat-activity|chat-activity-results|chat-retrieval|assistant-tasks|analyze|analyze-deleting|clean|optimize|status|network|spacehogs|startup|settings|settings-model-context|tasks|pet-bubble"
 
     /// Chat is a separate 900pt window in MoppetApp, not a sidebar route.
     static func isAssistantPage(_ page: String) -> Bool {
         switch page {
-        case "chat", "assistant", "chat-conversation", "assistant-conversation",
+        case "chat-history", "chat-capabilities-panel", "assistant-work-history", "chat", "assistant", "chat-conversation", "assistant-conversation",
              "assistant-thinking", "assistant-stopped", "chat-activity", "chat-activity-results",
-             "chat-retrieval",
+             "chat-retrieval", "assistant-card-selected",
              "assistant-tasks",
              "assistant-work-empty", "assistant-workspace", "assistant-directory",
-             "assistant-inspector", "assistant-task-result", "assistant-task-transcript",
-             "assistant-capabilities": true
+             "assistant-inspector", "assistant-project-skills", "assistant-task-result", "assistant-task-transcript",
+             "assistant-capabilities", "assistant-capsule-progress", "assistant-capsule-directory",
+             "assistant-capsule-ended", "assistant-capsule-single": true
         default: false
         }
     }
@@ -77,6 +78,10 @@ enum PageRenderProbe {
     static func run(page: String, outputPath: String, appearance: String = "dark",
                     expandFirst: Bool = false, height: CGFloat = 860, width: CGFloat? = nil) {
         #if DEBUG
+        if page == "assistant-history-check" {
+            Task { await AssistantHistoryProbe.run(outputPath: outputPath) }
+            return
+        }
         if page == "assistant-sidebar-check" {
             Task { await AssistantSidebarProbe.run(outputPath: outputPath) }
             return
@@ -91,6 +96,15 @@ enum PageRenderProbe {
         let defaultWidth: CGFloat = isAssistantPage(page) ? 1240 : 1180
         let renderWidth = width.flatMap { $0.isFinite && $0 > 0 ? max(600, $0) : nil }
             ?? defaultWidth
+        #if DEBUG
+        if page == "chat-history" || page == "assistant-work-history" {
+            Task {
+                await AssistantHistoryProbe.renderPage(root, outputPath: outputPath,
+                    appearance: appearance, width: renderWidth, height: max(600, height))
+            }
+            return
+        }
+        #endif
         render(root, outputPath: outputPath, appearance: appearance,
                width: renderWidth, height: max(600, height))
     }
@@ -123,7 +137,25 @@ enum PageRenderProbe {
             AssistantView.debugExpandActivity = ["chat-activity", "chat-activity-results", "chat-retrieval"].contains(page)
             AssistantView.debugExpandActivityResults = page == "chat-activity-results"
             switch page {
-            case "assistant-thinking": snapshot = .thinking
+            case "assistant-thinking":
+                snapshot = AssistantPreviewSnapshot(items: [
+                    .message(role: "user", content: "总结最近一次检查的发现。"),
+                    .reasoning(summary: "这段思考不应出现在 Chat 正文。"),
+                    .message(role: "assistant", content: """
+                    我先读取检查记录，这段过程文字不应显示。
+                    ```a2ui
+                    card "检查范围"
+                      text "是否需要把历史检查记录一起纳入？"
+                      row
+                        button primary "包含历史记录" -> include_history
+                        button ghost "仅本次检查" -> current_only
+                    ```
+                    卡片后的过程说明也不应显示。
+                    """),
+                    .functionCall(callID: "chat-hidden-process", name: "read_file",
+                                  arguments: "{\"path\":\"fixture.log\"}"),
+                    .functionCallOutput(callID: "chat-hidden-process", output: "检查记录已读取。"),
+                ], isWorking: true, streamingText: "这段生成中的过渡文字也不应显示。")
             case "assistant-stopped": snapshot = .stopped
             case "chat-retrieval": snapshot = .retrieval
             default: snapshot = .conversation
@@ -133,8 +165,144 @@ enum PageRenderProbe {
             #else
             unavailableFixture(page)
             #endif
+        case "chat-history":
+            #if DEBUG
+            let root = AssistantPreviewFixtures.prepareIsolatedStores()
+            let items: [BrainResponseItem] = (1...18).flatMap { index in
+                [.message(role: "user", content: "历史任务 \(index)：检查项目配置与验证结果"),
+                 .message(role: "assistant", content: "已完成第 \(index) 次检查。\n\n" +
+                    String(repeating: "项目配置已核对，相关结果已保留，可通过左侧时间轴快速回看。", count: index % 3 + 1))]
+            }
+            return AnyView(AssistantView(preview: AssistantPreviewSnapshot(items: items),
+                isolatedWorkspaceStore: AssistantPreviewFixtures.makeWorkspaceStore(in: root)))
+            #else
+            unavailableFixture(page)
+            #endif
+        case "chat-capabilities-panel":
+            #if DEBUG
+            let root = AssistantPreviewFixtures.prepareIsolatedStores()
+            do {
+                // Configuration-only server: no connection is attempted.
+                let http = ["clickhouse": MCPCapabilityCenter.HTTPEndpoint(
+                    url: "https://example.invalid/mcp")]
+                try JSONEncoder().encode(http)
+                    .write(to: root.appendingPathComponent("mcp-http.json"))
+                MCPCapabilityCenter.shared.reload()
+            } catch {
+                FileHandle.standardError.write(
+                    Data("probe-render: Chat capability fixture failed — \(error)\n".utf8))
+                exit(1)
+            }
+            let workspace = AssistantPreviewFixtures.makeWorkspaceStore(in: root)
+            return AnyView(AssistantView(preview: AssistantPreviewSnapshot(items: []),
+                isolatedWorkspaceStore: workspace).debugChatCapabilityPolicyFixture())
+            #else
+            unavailableFixture(page)
+            #endif
+        case "assistant-work-history":
+            #if DEBUG
+            let root = AssistantPreviewFixtures.prepareIsolatedStores()
+            let workspace = AssistantPreviewFixtures.makeWorkspaceStore(in: root)
+            do {
+                let directory = try AssistantPreviewFixtures.prepareProjectDirectory(named: "History-Work", in: root)
+                _ = try workspace.openProject(at: directory, named: "History Work")
+                AssistantView.seedWorkspaceDemoTasks(in: workspace)
+                if let conversation = workspace.activeConversation, let project = workspace.activeProject {
+                    let template = workspace.tasks.first!
+                    let tasks = (1...12).map { index in
+                        var task = AssistantWorkspaceStore.WorkTask(id: "history-task-\(index)",
+                            title: "历史任务 \(index)：检查项目配置", prompt: "检查项目配置", status: .success,
+                            steps: [], response: "第 \(index) 次检查完成。\n\n验证结果已保留，配置与预期一致。",
+                            config: template.config, snapshotRoots: template.snapshotRoots, capabilitySnapshot: nil)
+                        task.stepIndex = 0
+                        return task
+                    }
+                    workspace.tasks = tasks
+                    workspace.mutateConversation(conversation.id, in: project.id) {
+                        $0.messages = tasks.flatMap { task in
+                            [.init(role: "user", text: task.title), .init(role: "assistant", taskID: task.id)]
+                        }
+                        $0.selectedTaskID = tasks.last?.id ?? ""
+                        $0.inspectorOpen = false
+                    }
+                }
+                AssistantView.debugForceWorkspace = true
+            } catch {
+                FileHandle.standardError.write(Data("history fixture failed: \(error)\n".utf8)); exit(1)
+            }
+            return AnyView(AssistantView(preview: AssistantPreviewSnapshot(items: []), isolatedWorkspaceStore: workspace))
+            #else
+            unavailableFixture(page)
+            #endif
+        case "assistant-card-selected":
+            #if DEBUG
+            let root = AssistantPreviewFixtures.prepareIsolatedStores()
+            let card = """
+            ```a2ui
+            card "MTU 已排除，往下怎么走"
+              text "问题锁定在握手重传，且只对特定目标发生。"
+              row
+                button primary "对比代理 / 直连两条路" -> compare_routes
+                button ghost "先修 89ms 的 DNS" -> fix_dns
+            ```
+            """
+            let items = A2UICardState.restoringLegacySelections(in: [
+                .message(role: "assistant", content: card),
+                .message(role: "user", content: "你在卡片里点击了：先修 89ms 的 DNS（动作 fix_dns）"),
+            ])
+            return AnyView(AssistantView(preview: AssistantPreviewSnapshot(items: items),
+                isolatedWorkspaceStore: AssistantPreviewFixtures.makeWorkspaceStore(in: root)))
+            #else
+            unavailableFixture(page)
+            #endif
+        case "assistant-capsule-progress", "assistant-capsule-directory",
+             "assistant-capsule-ended", "assistant-capsule-single":
+            #if DEBUG
+            return AnyView(WorkCapsuleRenderFixture(page: page))
+            #else
+            unavailableFixture(page)
+            #endif
         case "skillsmcp":
             return AnyView(CapabilitiesView())
+        case "assistant-project-skills", "assistant-project-skills-disabled":
+            #if DEBUG
+            let root = AssistantPreviewFixtures.prepareIsolatedStores()
+            let workspace = AssistantPreviewFixtures.makeWorkspaceStore(in: root)
+            do {
+                // Configuration-only servers exercise both rows without starting connections.
+                let stdio = ["workspace-files": BrainMCPClient.ServerConfig(
+                    command: "/usr/bin/false", args: [])]
+                let http = ["project-context": MCPCapabilityCenter.HTTPEndpoint(
+                    url: "https://example.invalid/mcp")]
+                try JSONEncoder().encode(stdio).write(to: root.appendingPathComponent("mcp.json"))
+                try JSONEncoder().encode(http).write(to: root.appendingPathComponent("mcp-http.json"))
+                SkillsStore.shared.reload()
+                MCPCapabilityCenter.shared.reload()
+                let directory = try AssistantPreviewFixtures.prepareProjectDirectory(named: "Offline-Work", in: root)
+                _ = try workspace.openProject(at: directory, named: "Offline Work")
+            } catch {
+                FileHandle.standardError.write(Data("probe-render: policy fixture failed — \(error)\n".utf8))
+                exit(1)
+            }
+            guard let baseProject = workspace.activeProject else {
+                FileHandle.standardError.write(Data("probe-render: policy fixture has no project\n".utf8))
+                exit(1)
+            }
+            var project = baseProject
+            if page == "assistant-project-skills-disabled" {
+                project.skillPolicy = .init(mode: .blocklist,
+                    ids: ["clear-writing", AssistantWorkspaceStore.SkillPolicy.mcpID("workspace-files")])
+            }
+            let assistant = AssistantView(preview: AssistantPreviewSnapshot(items: []),
+                isolatedWorkspaceStore: workspace)
+            return AnyView(
+                assistant.debugProjectSkillPolicyFixture(project: project)
+                    .padding(16)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .background(PrototypeShell.canvas))
+            #else
+            unavailableFixture(page)
+            #endif
         case "assistant-work-empty", "assistant-workspace", "assistant-directory", "assistant-inspector",
              "assistant-task-result", "assistant-task-transcript", "assistant-capabilities":
             #if DEBUG
@@ -192,6 +360,10 @@ enum PageRenderProbe {
             #else
             unavailableFixture(page)
             #endif
+        case "pet-bubble":
+            // Desktop speech bubble over a split wallpaper (light | dark):
+            // contrast, corner softness and the error badge in one shot.
+            return AnyView(PetBubblePreview())
         case "clean":
             // Synthetic review stage: never consumes the dashboard's pending
             // scan request, reads no user selection, touches no disk.
@@ -214,11 +386,21 @@ enum PageRenderProbe {
             // network or the user's sample store just to draw a screenshot.
             return AnyView(NetworkView(fixture: NetworkView.debugReport()))
         case "spacehogs":
+            #if DEBUG
             SystemHogsView.debugSeed = true
+            #endif
             return AnyView(SystemHogsView())
         case "startup":
+            #if DEBUG
             LaunchItemsView.debugSeed = true
+            #endif
             return AnyView(LaunchItemsView())
+        case "settings-model-context":
+            #if DEBUG
+            return AnyView(SettingsView.debugModelContextFixture())
+            #else
+            unavailableFixture(page)
+            #endif
         case "settings":
             return AnyView(SettingsView())
         default:
@@ -318,7 +500,7 @@ enum WindowRenderProbe {
         case "network": route = .network
         case "spacehogs": route = .hogs
         case "startup": route = .startup
-        case "settings": route = .settings
+        case "settings", "settings-model-context": route = .settings
         case "skillsmcp": route = .skillsMcp
         default:
             FileHandle.standardError.write(
@@ -348,5 +530,39 @@ enum WindowRenderProbe {
             ),
             outputPath: outputPath, appearance: appearance,
             width: totalWidth, height: totalHeight)
+    }
+}
+
+/// `--probe-render pet-bubble`: the pet's speech card over a split wallpaper
+/// (light | dark). The real bubble floats over an arbitrary desktop, so the
+/// render deliberately crosses both extremes to keep its fill/border/text
+/// contrast honest — a uniform white probe background hid the old muddy
+/// translucent card.
+private struct PetBubblePreview: View {
+    private let error = "✗ Required context exceeds the input budget (13441 > 5735); "
+        + "shorten the submission or use a larger context window."
+    private let short = "嗨！我是 Zome ✨ 点我聊天 · 双击开完整窗口"
+    private let answer = """
+        **最快的办法**是直接用 `swift run Moppet` 启动：
+
+        - 打开 Package.swift 确认 macOS 版本
+        - 检查签名与辅助功能权限
+        - 需要完整窗口时双击气泡
+        """
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 22) {
+            PetBubbleCard(message: error, width: 460, maxHeight: 220)
+            PetBubbleCard(message: short, width: 300, maxHeight: 140)
+            PetBubbleCard(message: answer, width: 460, maxHeight: 240)
+        }
+        .padding(40)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(
+            HStack(spacing: 0) {
+                Color(nsColor: NSColor(hex: "#E9EAEC"))
+                Color(nsColor: NSColor(hex: "#0C2A37"))
+            }
+        )
     }
 }

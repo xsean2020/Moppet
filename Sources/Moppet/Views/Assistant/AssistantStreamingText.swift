@@ -220,7 +220,7 @@ private struct StreamingMarkdownBlock: View, Equatable {
         Markdown(content)
             .markdownTheme(.airiChat)
             .markdownTextStyle { FontSize(13) }
-            .frame(maxWidth: 640, alignment: .leading)
+            .frame(maxWidth: Airi.bubbleMaxWidth, alignment: .leading)
     }
 }
 

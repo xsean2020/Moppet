@@ -6,6 +6,8 @@ struct AssistantWorkConfiguration: Codable, Equatable {
     var baseURL: String
     var model: String
     var profileID: String?
+    /// Frozen effective model capacity; nil in legacy Work configurations.
+    var contextWindowTokens: Int?
     var depth: String
     var sandboxMode: BrainSandboxMode
     var approvalPolicy: BrainApprovalPolicy
@@ -15,6 +17,7 @@ struct AssistantWorkConfiguration: Codable, Equatable {
          baseURL: String = AIVendor.glm.defaultBaseURL ?? "",
          model: String = AIVendor.glm.defaultModel,
          profileID: String? = nil,
+         contextWindowTokens: Int? = nil,
          depth: String = "auto",
          sandboxMode: BrainSandboxMode = .workspaceWrite,
          approvalPolicy: BrainApprovalPolicy = .onRequest,
@@ -23,6 +26,7 @@ struct AssistantWorkConfiguration: Codable, Equatable {
         self.baseURL = baseURL
         self.model = model
         self.profileID = profileID
+        self.contextWindowTokens = contextWindowTokens
         self.depth = depth
         self.sandboxMode = sandboxMode
         self.approvalPolicy = approvalPolicy
@@ -35,18 +39,27 @@ struct AssistantWorkConfiguration: Codable, Equatable {
          networkAccess: Bool = false) {
         self.init(provider: settings.vendor, baseURL: settings.baseURL,
                   model: settings.model, profileID: settings.activeProfileID,
+                  contextWindowTokens: settings.contextWindowTokens,
                   depth: depth, sandboxMode: sandboxMode,
                   approvalPolicy: approvalPolicy, networkAccess: networkAccess)
     }
 
-    /// Rehydrate the selected credential only in memory. The Work store never
-    /// encodes or retains API keys in its persisted configuration.
-    func makeAISettings() -> AISettings {
+    /// Credential-free reconstruction for callers that already resolved a key.
+    func makeAISettings(apiKey: String) -> AISettings {
         var settings = AISettings()
         settings.vendor = provider
         settings.baseURL = baseURL
         settings.model = model
         settings.activeProfileID = profileID
+        settings.contextWindowOverride = contextWindowTokens
+        settings.apiKey = apiKey
+        return settings
+    }
+
+    /// Rehydrate the selected credential only in memory. The Work store never
+    /// encodes or retains API keys in its persisted configuration.
+    func makeAISettings() -> AISettings {
+        var settings = makeAISettings(apiKey: "")
         if let profileID, AIProviderRegistry.profile(id: profileID) != nil {
             settings.apiKey = APIKeyStore.read(slot: AIProviderProfileKey(profileID)) ?? ""
         } else {
@@ -157,20 +170,31 @@ extension CapabilitySelection: Codable {
 }
 
 extension CapabilitySnapshot: Codable {
-    private enum WorkCodingKeys: String, CodingKey { case modeIsWorkspace, skill, tools }
+    private enum WorkCodingKeys: String, CodingKey {
+        case modeIsWorkspace, skills, skill, tools, allowedMCPServerIDs
+    }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: WorkCodingKeys.self)
         modeIsWorkspace = try container.decode(Bool.self, forKey: .modeIsWorkspace)
-        skill = try container.decodeIfPresent(AssistantSkill.self, forKey: .skill)
+        if let decodedSkills = try container.decodeIfPresent([AssistantSkill].self, forKey: .skills) {
+            skills = decodedSkills
+        } else {
+            let legacySkill = try container.decodeIfPresent(AssistantSkill.self, forKey: .skill)
+            skills = legacySkill.map { [$0] } ?? []
+        }
         tools = try container.decode([ToolRef].self, forKey: .tools)
+        allowedMCPServerIDs = try container.decodeIfPresent(Set<String>.self, forKey: .allowedMCPServerIDs)
     }
 
     func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: WorkCodingKeys.self)
         try container.encode(modeIsWorkspace, forKey: .modeIsWorkspace)
+        try container.encode(skills, forKey: .skills)
+        // Keep the first skill readable by older app versions.
         try container.encodeIfPresent(skill, forKey: .skill)
         try container.encode(tools, forKey: .tools)
+        try container.encodeIfPresent(allowedMCPServerIDs, forKey: .allowedMCPServerIDs)
     }
 }
 

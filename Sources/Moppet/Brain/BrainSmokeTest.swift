@@ -32,6 +32,11 @@ enum BrainSmokeTest {
     }
 
     static func run() -> Never {
+        #if DEBUG
+        var scriptedSettings = AISettings()
+        scriptedSettings.contextWindowOverride = 128_000
+        BrainAgent.debugSettingsOverride = scriptedSettings
+        #endif
         // A reference box, not a bare Int: `failures` is mutated only inside
         // the nested `expect`, and the compiler's dataflow can't see through
         // the capture — it constant-folded the bare Int to 0 and emitted
@@ -91,6 +96,27 @@ enum BrainSmokeTest {
         let workCodingFailures = awaitMainValue { await WorkCodingSmoke.run() }
         expect("work coding: isolated scripted runtime smoke", workCodingFailures.isEmpty,
                workCodingFailures.joined(separator: " | "))
+        let skillPolicyFailures = awaitMainValue { await AssistantSkillPolicySmoke.run() }
+        expect("skills: project policy and Work developer inclusion/exclusion", skillPolicyFailures.isEmpty,
+               skillPolicyFailures.joined(separator: " | "))
+
+        #if DEBUG
+        let contextSettingsFailures = awaitMainValue { AIContextWindowSmoke.run() }
+        expect("context: model window metadata and frozen Work settings", contextSettingsFailures.isEmpty,
+               contextSettingsFailures.joined(separator: " | "))
+        let contextFailures = awaitValue { await BrainContextSmoke.run() }
+        expect("context: budget, relevance and bounded summary", contextFailures.isEmpty,
+               contextFailures.joined(separator: " | "))
+        let nativeContractError = awaitValue { () async -> String? in
+            do { try await BrainNativeContextAdapter.runContractSmoke(); return nil }
+            catch { return error.localizedDescription }
+        }
+        expect("context: Responses compact and replay wire contract", nativeContractError == nil,
+               nativeContractError ?? "")
+        let contextIntegrationFailures = awaitMainValue { await BrainContextIntegrationSmoke.run() }
+        expect("context: native-first preparation, cache and cancellation", contextIntegrationFailures.isEmpty,
+               contextIntegrationFailures.joined(separator: " | "))
+        #endif
 
         let sema = DispatchSemaphore(value: 0)
 
@@ -118,6 +144,10 @@ enum BrainSmokeTest {
         try? Data("{}".utf8).write(to: emptyHTTPConfig)
         BrainMCPClient.configFileOverride = emptyStdioConfig
         MCPCapabilityCenter.httpConfigFileOverride = emptyHTTPConfig
+
+        let cardStateFailures = awaitMainValue { await A2UICardStateSmoke.run() }
+        expect("a2ui: durable card selection, replay and native action gating", cardStateFailures.isEmpty,
+               cardStateFailures.joined(separator: " | "))
 
         // 0) Harness as data (P0): seed writes, composition is byte-identical to
         //    the legacy prompt modulo the two documented edits, and every
@@ -1606,6 +1636,33 @@ enum BrainSmokeTest {
             expect("chat mcp: a resumed session still offers the connected tools",
                    resumedSpecs.contains("mcp__selfchat__scan_clean"),
                    resumedSpecs.filter { $0.hasPrefix("mcp__") }.joined(separator: ","))
+
+            // Chat capability switches: a denied server stays connected but its
+            // tools disappear from the spec list and direct calls are rejected.
+            let deniedModel = ScriptedModel(scripted: [
+                [.toolCall(BrainToolCall(callID: "denied-mcp", name: "mcp__selfchat__list_clean_rules",
+                                         argumentsJSON: "{}")),
+                 .completed(finalMessage: nil, usage: BrainUsage(inputTokens: 1, outputTokens: 1))],
+                [.completed(finalMessage: "ok", usage: BrainUsage(inputTokens: 1, outputTokens: 1))],
+            ])
+            let denied = BrainAgent(model: deniedModel)
+            denied.cwd = root.path
+            denied.setDeniedMCPServerIDs(["selfchat"])
+            denied.onEvent = { _ in }
+            await denied.submit("关闭 MCP 后不应再看到工具")
+            let deniedSpecs = deniedModel.receivedSpecNames.first ?? []
+            expect("chat mcp: a denied server is hidden from the spec list",
+                   !deniedSpecs.contains("mcp__selfchat__scan_clean"),
+                   deniedSpecs.filter { $0.hasPrefix("mcp__") }.joined(separator: ","))
+            expect("chat mcp: a denied server is omitted from the developer note",
+                   deniedModel.receivedDevelopers.first?.contains("selfchat") != true)
+            let deniedOutputs = denied.items.compactMap { item -> String? in
+                if case .functionCallOutput("denied-mcp", let output) = item { return output }
+                return nil
+            }
+            expect("chat mcp: a direct call to a denied server is rejected",
+                   deniedOutputs.first?.contains("disabled for this chat") == true,
+                   deniedOutputs.first.map { String($0.prefix(120)) } ?? "no output item")
             chatMCPDone.signal()
         }
         chatMCPDone.wait()
@@ -1989,7 +2046,8 @@ enum BrainSmokeTest {
                 expect("shutdown \(label): direct child was reaped", childIsGone(file))
             }
 
-            let settings = AISettings(vendor: .glm, baseURL: "", model: "", apiKey: "", activeProfileID: nil)
+            let settings = AISettings(vendor: .glm, baseURL: "", model: "", apiKey: "", activeProfileID: nil,
+                                      contextWindowOverride: 128_000)
             let workModel = ScriptedModel(scripted: [[
                 .textDelta("must not run"), .completed(finalMessage: nil, usage: nil),
             ]])
@@ -3619,6 +3677,24 @@ enum BrainSmokeTest {
                    compressed == "SUMMARY: /tmp/out.log exit 1", compressed ?? "nil")
         }
         trace("context-window section done")
+
+        AssistantChatPresentationSmoke.run { expect($0, $1, $2) }
+        let chatCacheChecks = awaitMainValue { () -> [Bool] in
+            let cache = TranscriptProjectionStore()
+            let items: [BrainResponseItem] = [
+                .message(role: "user", content: "Cache fixture"),
+                .reasoning(summary: "Hidden process"),
+                .message(role: "assistant", content: "Completed answer"),
+            ]
+            let full = cache.rows(for: items)
+            let working = cache.rows(for: items, resultsOnly: true, isWorking: true)
+            let completed = cache.rows(for: items, resultsOnly: true, isWorking: false)
+            let restored = cache.rows(for: items)
+            return [full.count == 3, working.count == 1, completed.count == 2,
+                    restored.map(\.id) == full.map(\.id)]
+        }
+        expect("chat-presentation: cache invalidates on presentation and working state",
+               chatCacheChecks.allSatisfy { $0 }, "\(chatCacheChecks)")
 
         // MARK: activity projection (thinking first, retrieval as a step)
         // 折叠行先说「模型在想什么」，检索是流程里的一步而不是一条工具记录。

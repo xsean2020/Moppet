@@ -112,7 +112,7 @@ enum UninstallEngine {
         guard !bundleID.contains("..") else { return [] }
         let home = FileManager.default.homeDirectoryForCurrentUser
         let fm = FileManager.default
-        // User-level hidden directories, by bundle id AND by app name.
+        // User-level Library data, by bundle id AND by app name.
         var candidates: [(URL, String, Bool)] = [
             (home.appendingPathComponent("Library/Preferences/\(bundleID).plist"), "preferences", true),
             (home.appendingPathComponent("Library/Caches/\(bundleID)"), "caches", true),
@@ -128,6 +128,9 @@ enum UninstallEngine {
             (home.appendingPathComponent("Library/Application Support/CrashReporter/\(appName)"), "crash logs", true),
             (home.appendingPathComponent("Library/LaunchAgents/\(bundleID).plist"), "launch agent", true),
         ]
+        candidates.append(contentsOf: UninstallHomeData.candidates(
+            appName: appName, bundleID: bundleID, home: home
+        ).map { ($0, "app data (home)", true) })
         // ~/Library/Preferences/ByHost/<bundleID>.*.plist
         let byHost = home.appendingPathComponent("Library/Preferences/ByHost")
         if let entries = try? fm.contentsOfDirectory(atPath: byHost.path) {

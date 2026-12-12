@@ -371,6 +371,21 @@ extension View {
     func pageColumn(maxWidth: CGFloat = 720) -> some View {
         modifier(PageColumn(maxWidth: maxWidth))
     }
+
+    /// The one card/row hairline: a 1pt separator stroke inset by the shape's
+    /// corner radius. Pure visual identity with the hand-written overlays it
+    /// replaces; call sites keep their own radius because the capability page
+    /// uses the 7/8/9/10pt ladder rather than one card radius.
+    func airiHairline(cornerRadius: CGFloat = Airi.radiusCard,
+                      isActive: Bool = true) -> some View {
+        overlay {
+            if isActive {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(PrototypeShell.separator(increasedContrast: false),
+                                  lineWidth: 1)
+            }
+        }
+    }
 }
 
 /// Hairline between rows of a `GroupedCard`. Inset so it starts under the

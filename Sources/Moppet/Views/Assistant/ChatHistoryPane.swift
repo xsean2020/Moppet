@@ -56,6 +56,9 @@ struct ChatHistoryPane: View, Equatable {
             .buttonStyle(.plain)
             .accessibilityIdentifier(id)
             .onAppear { probe?.actions[id] = action }
+            #if DEBUG
+            .onChange(of: self) { _, _ in probe?.actions[id] = action }
+            #endif
             .onDisappear { probe?.actions.removeValue(forKey: id) }
     }
 

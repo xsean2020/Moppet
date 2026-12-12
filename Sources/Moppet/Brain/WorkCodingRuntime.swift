@@ -26,8 +26,21 @@ struct WorkCodingScope {
     /// Connected MCP tools are in scope too: they are the user's configured
     /// external capabilities. Their arguments cannot be path-checked against
     /// project roots, so every call stays behind the Brain approval gate.
+    let allowedMCPServerIDs: Set<String>?
+
+    /// A nil allowlist preserves legacy behavior; an empty one denies every MCP server.
+    func allowsMCPServer(_ serverID: String) -> Bool {
+        allowedMCPServerIDs?.contains(serverID) ?? true
+    }
+
     func allowsTool(_ name: String) -> Bool {
-        Self.allowedToolNames.contains(name) || name.hasPrefix("mcp__")
+        if Self.allowedToolNames.contains(name) { return true }
+        guard name.hasPrefix("mcp__") else { return false }
+        guard let allowedMCPServerIDs else { return true }
+        return allowedMCPServerIDs.contains { serverID in
+            let serverPrefix = "mcp__\(serverID)__"
+            return name.hasPrefix(serverPrefix) && name.count > serverPrefix.count
+        }
     }
 
     let id: String
@@ -35,10 +48,12 @@ struct WorkCodingScope {
     let cwd: URL
 
     /// Preserves callers that intentionally use the original first-root default.
-    init(id: String, roots: [URL], cwd: URL? = nil) {
+    init(id: String, roots: [URL], cwd: URL? = nil,
+         allowedMCPServerIDs: Set<String>? = nil) {
         self.id = id
         self.roots = roots
         self.cwd = cwd ?? roots[0]
+        self.allowedMCPServerIDs = allowedMCPServerIDs
     }
 
     func contains(_ candidate: URL) -> Bool {
@@ -92,6 +107,9 @@ final class WorkCodingRuntime {
     static let supportsReasoningDepth = false
 
     private(set) var snapshot: Snapshot?
+
+    /// Approval/input ownership is valid only during this runtime's live turn.
+    var requestSource: String? { completionDelivered ? nil : agent?.workCodingSource }
 
     private var agent: BrainAgent?
     private var executionTask: Task<Void, Never>?
@@ -165,6 +183,8 @@ final class WorkCodingRuntime {
         sandboxMode: BrainSandboxMode = .workspaceWrite,
         approvalPolicy: BrainApprovalPolicy = .onRequest,
         networkAccess: Bool = false,
+        allowedMCPServerIDs: Set<String>? = nil,
+        turnInstructions: String? = nil,
         onUpdate: @escaping (Snapshot) -> Void,
         onComplete: @escaping (Snapshot) -> Void
     ) throws {
@@ -182,7 +202,9 @@ final class WorkCodingRuntime {
             throw BrainError("Work cwd is not an existing directory: \(canonicalCwd.path)")
         }
         let scopeID = resumeSessionID ?? "work-\(UUID().uuidString.lowercased())"
-        let scope = WorkCodingScope(id: "work-\(scopeID)", roots: canonicalRoots, cwd: canonicalCwd)
+        let scope = WorkCodingScope(id: "work-\(scopeID)", roots: canonicalRoots,
+                                    cwd: canonicalCwd,
+                                    allowedMCPServerIDs: allowedMCPServerIDs)
         try scope.requireContains(canonicalCwd, description: "working directory")
 
         if let resumeSessionID {
@@ -224,6 +246,7 @@ final class WorkCodingRuntime {
         // explicitly below so the first model round already sees the tools.
         brain.mcpEnabled = false
         brain.announcesToPet = false
+        brain.turnInstructions = turnInstructions
         brain.configureWorkCoding(scope: scope, sessionID: resumeSessionID)
         brain.onEvent = { [weak self, weak brain] event in
             if case .turnCompleted(let text, _) = event {

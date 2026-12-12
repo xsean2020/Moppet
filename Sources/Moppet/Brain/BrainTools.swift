@@ -433,6 +433,9 @@ enum BrainTools {
             ))
         }
         for mcp in mcpTools {
+            // Check the raw config key before encoding: `foo` and `foo__bar`
+            // share a tool-name prefix but are separate policy identities.
+            guard workScope?.allowsMCPServer(mcp.server) ?? true else { continue }
             specs.append(Spec(
                 name: "mcp__\(mcp.server)__\(mcp.name)",
                 description: "[MCP:\(mcp.server)] \(mcp.description)",
@@ -467,6 +470,8 @@ enum BrainTools {
         var source: String? = nil
         /// Optional strict boundary used only by the independent Work lane.
         var workScope: WorkCodingScope? = nil
+        /// Chat-scoped MCP switches: hidden from specs and rejected here.
+        var deniedMCPServerIDs: Set<String> = []
         /// Legacy Chat keeps its historical Codex-style auto escalation.
         var allowSandboxEscalation: Bool = true
     }
@@ -1164,13 +1169,21 @@ enum BrainTools {
         }
         func resolveServer(_ name: String?) throws -> (String, any BrainMCPTransport) {
             if let name, let client = context.mcpClients[name] {
+                guard !context.deniedMCPServerIDs.contains(name) else {
+                    throw BrainError("MCP server is disabled for this chat: \(name)")
+                }
                 return (name, client)
             }
             if name == nil, context.mcpClients.count == 1,
                let only = context.mcpClients.first {
+                guard !context.deniedMCPServerIDs.contains(only.key) else {
+                    throw BrainError("MCP server is disabled for this chat: \(only.key)")
+                }
                 return (only.key, only.value)
             }
-            let available = context.mcpClients.keys.sorted().joined(separator: ", ")
+            let available = context.mcpClients.keys
+                .filter { !context.deniedMCPServerIDs.contains($0) }
+                .sorted().joined(separator: ", ")
             throw BrainError("specify 'server' — connected: \(available)")
         }
 
@@ -1194,6 +1207,9 @@ enum BrainTools {
             guard let client = context.mcpClients[server] else {
                 throw BrainError("MCP server not connected: \(server)")
             }
+            guard !context.deniedMCPServerIDs.contains(server) else {
+                throw BrainError("MCP server is disabled for this chat: \(server)")
+            }
             return try await client.readResource(uri: uri)
         default:
             throw BrainError("unknown MCP resource tool")
@@ -1204,14 +1220,24 @@ enum BrainTools {
 
     private static func runMCP(_ call: BrainToolCall, context: Context,
                                emit: @escaping (BrainEvent) -> Void) async throws -> String {
-        // name format: mcp__<server>__<tool>
+        // name format: mcp__<server>__<tool>. Config keys may contain `__`,
+        // so resolve the longest full client-key prefix before checking policy.
         let parts = call.name.components(separatedBy: "__")
         guard parts.count >= 3 else { throw BrainError("bad MCP tool name: \(call.name)") }
-        let server = parts[1]
-        let tool = parts.dropFirst(2).joined(separator: "__")
-        guard let client = context.mcpClients[server] else {
-            throw BrainError("MCP server not connected: \(server)")
+        guard let server = context.mcpClients.keys.filter({
+            call.name.hasPrefix("mcp__\($0)__")
+        }).max(by: { $0.count < $1.count }),
+              let client = context.mcpClients[server] else {
+            throw BrainError("MCP server not connected: \(parts[1])")
         }
+        guard context.workScope?.allowsMCPServer(server) ?? true else {
+            throw BrainError("MCP server is not available in Work coding: \(server)")
+        }
+        guard !context.deniedMCPServerIDs.contains(server) else {
+            throw BrainError("MCP server is disabled for this chat: \(server)")
+        }
+        let tool = String(call.name.dropFirst("mcp__\(server)__".count))
+        guard !tool.isEmpty else { throw BrainError("bad MCP tool name: \(call.name)") }
         let args = BrainAgent.parseArgs(call.argumentsJSON) ?? [:]
         // Three ways to avoid the per-call dialog (all explicit):
         // 1) 完全访问 never; 2) the user trusted this server in Capabilities;

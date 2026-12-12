@@ -35,8 +35,12 @@ enum BrainRollout {
         case turnOutcome(TurnOutcome)
         /// A user decision on an approval request (§5.12, G2).
         case approvalEvent(ApprovalEvent)
+        /// A compare-and-replace of one assistant message; never a transcript snapshot.
+        case messageReplacement(index: Int, expectedContent: String, replacement: String)
 
-        private enum CodingKeys: String, CodingKey { case type, payload, summary }
+        private enum CodingKeys: String, CodingKey {
+            case type, payload, summary, index, expectedContent, replacement
+        }
 
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -53,6 +57,11 @@ enum BrainRollout {
                 self = .turnOutcome(try c.decode(TurnOutcome.self, forKey: .payload))
             case "approval_event":
                 self = .approvalEvent(try c.decode(ApprovalEvent.self, forKey: .payload))
+            case "message_replacement":
+                self = .messageReplacement(
+                    index: try c.decode(Int.self, forKey: .index),
+                    expectedContent: try c.decode(String.self, forKey: .expectedContent),
+                    replacement: try c.decode(String.self, forKey: .replacement))
             default:
                 throw DecodingError.dataCorruptedError(forKey: .type, in: c, debugDescription: "unknown record")
             }
@@ -79,6 +88,11 @@ enum BrainRollout {
             case .approvalEvent(let event):
                 try c.encode("approval_event", forKey: .type)
                 try c.encode(event, forKey: .payload)
+            case .messageReplacement(let index, let expectedContent, let replacement):
+                try c.encode("message_replacement", forKey: .type)
+                try c.encode(index, forKey: .index)
+                try c.encode(expectedContent, forKey: .expectedContent)
+                try c.encode(replacement, forKey: .replacement)
             }
         }
     }
@@ -153,6 +167,98 @@ enum BrainRollout {
             }
         }
 
+        /// Checked writes are reserved for selection replacements. Existing append
+        /// callers retain their best-effort contract. Success means write + sync
+        /// completed; missing/deleted/invalidated rollouts are never recreated.
+        private(set) var lastAppendError: String?
+
+        func appendChecked(_ record: Record, history: [BrainResponseItem]) -> Bool {
+            appendLock.lock()
+            defer { appendLock.unlock() }
+            lastAppendError = nil
+            do {
+                guard !invalidated else { throw BrainError("会话记录已失效，请重新打开会话。") }
+                guard case .messageReplacement(let index, let expected, let replacement) = record,
+                      history.indices.contains(index),
+                      history[index] == .message(role: "assistant", content: expected) else {
+                    throw BrainError("卡片内容已变化，请重新打开会话后重试。")
+                }
+                guard let session = BrainRollout.load(sessionID: sessionID),
+                      session.meta.id == sessionID,
+                      let durableIndex = replacementIndex(index, history: history, replay: session.items) else {
+                    throw BrainError("无法在会话记录中准确定位卡片，请重新打开会话后重试。")
+                }
+                let durableRecord = Record.messageReplacement(
+                    index: durableIndex, expectedContent: expected, replacement: replacement)
+                var data = try encoder.encode(durableRecord)
+                data.append(0x0A)
+                let handle = try FileHandle(forUpdating: url)
+                defer { try? handle.close() }
+                let end = try handle.seekToEnd()
+                if end > 0 {
+                    try handle.seek(toOffset: end - 1)
+                    guard try handle.read(upToCount: 1) == Data([0x0A]) else {
+                        throw BrainError("会话记录末尾不完整，选择尚未保存。")
+                    }
+                    try handle.seek(toOffset: end)
+                }
+                let existing = try Data(contentsOf: url)
+                guard let text = String(data: existing, encoding: .utf8) else {
+                    throw BrainError("会话记录无法解码，已停止保存，请先恢复记录。")
+                }
+                let decoder = JSONDecoder()
+                decoder.dateDecodingStrategy = .iso8601
+                for line in text.split(separator: "\n") {
+                    guard (try? decoder.decode(Record.self, from: Data(line.utf8))) != nil else {
+                        throw BrainError("会话记录含损坏或不兼容的数据，已停止保存，请先恢复记录。")
+                    }
+                }
+                let backup = url.appendingPathExtension("bak")
+                try existing.write(to: backup, options: .atomic)
+                do {
+                    try handle.write(contentsOf: data)
+                    try handle.synchronize()
+                } catch {
+                    // A partial line must not corrupt the next legacy append.
+                    try? handle.truncate(atOffset: end)
+                    try? handle.synchronize()
+                    throw error
+                }
+                return true
+            } catch {
+                lastAppendError = error.localizedDescription
+                return false
+            }
+        }
+
+        /// Automatic compaction retains a prefix and suffix in memory but keeps
+        /// its original messages on disk. Anchor against exact retained items,
+        /// rather than using a content-only search that can select another card.
+        private func replacementIndex(_ index: Int, history: [BrainResponseItem],
+                                      replay: [BrainResponseItem]) -> Int? {
+            let durable = replay.enumerated().filter { _, item in
+                guard case .message("user", let text) = item,
+                      text.hasPrefix("[history compacted: "), text.hasSuffix(" items]") else { return true }
+                let count = text.dropFirst("[history compacted: ".count).dropLast(" items]".count)
+                return Int(count) == nil
+            }
+            var candidates: Set<Int> = []
+            var prefix = 0
+            while prefix < min(history.count, durable.count), history[prefix] == durable[prefix].element {
+                if prefix == index { candidates.insert(durable[prefix].offset) }
+                prefix += 1
+            }
+            var offset = 0
+            while offset < min(history.count, durable.count),
+                  history[history.count - 1 - offset] == durable[durable.count - 1 - offset].element {
+                if history.count - 1 - offset == index {
+                    candidates.insert(durable[durable.count - 1 - offset].offset)
+                }
+                offset += 1
+            }
+            return candidates.count == 1 ? candidates.first : nil
+        }
+
         func append(item: BrainResponseItem) { append(.responseItem(item)) }
         func append(context: BrainTurnContext) { append(.turnContext(context)) }
     }
@@ -176,6 +282,14 @@ enum BrainRollout {
                 case .responseItem(let item): items.append(item)
                 case .sessionMeta: break
                 case .turnOutcome, .approvalEvent: break   // signals, not transcript
+                case .messageReplacement(let index, let expected, let replacement):
+                    // A later click may target another block in a card restored
+                    // from an older build's generated user reply.
+                    items = A2UICardState.restoringLegacySelections(in: items)
+                    if items.indices.contains(index),
+                       items[index] == .message(role: "assistant", content: expected) {
+                        items[index] = .message(role: "assistant", content: replacement)
+                    }
                 case .compacted(let summary):
                     // Everything compressible BEFORE this record is gone by
                     // definition — resuming must not resurrect it (the old
@@ -185,7 +299,8 @@ enum BrainRollout {
                         content: "[compacted summary of earlier turns]\n\(summary)")]
                 }
             }
-            return Session(meta: meta, lastTurnContext: context, items: items)
+            return Session(meta: meta, lastTurnContext: context,
+                           items: A2UICardState.restoringLegacySelections(in: items))
         }
     }
 

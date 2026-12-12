@@ -145,7 +145,7 @@ enum Reflector {
                 lines.append("[\(entry.line)] (approval) \(event.name): \(event.approved ? "approved" : "DENIED")")
             case .turnOutcome(let outcome):
                 lines.append("[\(entry.line)] (outcome) turn \(outcome.turnIndex) = \(outcome.verdict.rawValue)")
-            case .turnContext, .sessionMeta, .compacted:
+            case .turnContext, .sessionMeta, .compacted, .messageReplacement:
                 continue
             }
         }

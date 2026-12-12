@@ -406,13 +406,129 @@ mate-pet-native: model ready bounds=SIMD3<Float>(-0.6850361, 0.0, -0.17759599)-S
 - `MatePetNativeContainerView.hitTest` 返回 nil，鼠标交给上方 `MatePetInteractionNSView`；
 - 实机全屏截图显示宠物区域与桌面背景交替（非整块单色），说明窗口透明。
 
-### §12.4 回退
+### §12.4 截图探针
+
+WebView 回退（`canvas.toDataURL` 自截图）：
 
 ```sh
 MOPPET_PET_WEBVIEW=1 .build/debug/Moppet --probe-pet-shot /tmp/web.png 460 540
 ```
 
-WebView 探针仍通过（`canvas.toDataURL` 自截图）。
+原生（macOS 15+，默认后端）。默认走 `RealityRenderer`，用引擎自己的
+`renderRoot` 和 `refitCamera()` 摆好的相机，输出尺寸与 WebView 路径一致
+（透明背景、w×h 像素）。**不需要屏幕录制权限。** 后端选择与 `PetPanel`
+一致：arm64 自动 native；x86_64 需显式 `MOPPET_PET_NATIVE=1`（该机 Metal
+编译器问题，见 §12.1）。
+
+```sh
+MOPPET_PET_NATIVE=1 .build/debug/Moppet --probe-pet-shot /tmp/native.png 460 540 idle chibi
+.build/debug/Moppet --pet-shot-check /tmp/native.png edge=4
+```
+
+`--probe-pet-shot` 还接受 `capture=reality|cache|window|sc`（默认
+`reality`）用于回归候选记录；`check` 会在边缘出现不透明像素时以退出码 3
+失败。`--pet-shot-check` 是独立校验命令：解码 PNG，检查画布边缘 N 像素内
+是否有不透明像素，以及非透明包围盒占比是否在合理区间。
+
+一键跑 idle × chibi(on/off) 并校验（依赖 GUI 会话，不放进 `--smoke`）：
+
+```sh
+./scripts/check-pet-shot.sh
+```
+
+本机（arm64，macOS 27.2）实测的候选结论：
+
+| 候选 | 能否编译 | 需要屏幕录制权限 | 结果 |
+| --- | --- | --- | --- |
+| `reality`：`RealityRenderer.updateAndRender` | ✅ | 否 | **采用**。460×540 RGBA，透明背景，模型完整 |
+| `window`：`CGWindowListCreateImage`（obsoleted，经 dlsym 调用） | ✅ | 否（自家窗口） | 可用，460×540，模型完整；依赖已废弃符号与窗口服务器 |
+| `cache`：`NSView.cacheDisplay` / `bitmapImageRepForCachingDisplay` | ✅ | 否 | **空白**（Metal/RealityView 层不进入 AppKit cache 绘制） |
+| `sc`：`SCScreenshotManager.captureImage` | ✅ | **是** | 未授权时 `CGPreflightScreenCaptureAccess()` 直接给出明确错误，不弹 TCC 窗；因此未产出图片 |
+
+像素检测（idle，460×540，`edge=4`；idle 剪辑每帧有轻微漂移，下列为一次代表性运行）：
+
+- chibi off：`opaque=44678`，`bbox=(106,64 234x462)`，`bboxFraction=0.435`，`edgeOpaque=0` → PASS
+- chibi on：`opaque=54096`，`bbox=(122,58 228x464)`，`bboxFraction=0.426`，`edgeOpaque=0` → PASS
+
+两次都没有出画。WebView 同参数 baseline 为
+`opaque=44634`、`bbox=(110,63 231x463)`、`bboxFraction=0.431`，与原生框选基本一致。
+`PetShotAnalysis` 输出的 bbox 是 **top-left 原点**；`edgeTop/Bottom/Left/Right`
+为四边的独立计数（角点会同时计入两条边）。
+
+### §12.4.1 全状态 / 全动作矩阵
+
+`--probe-pet-shot` 仍然只截一个时刻；动作覆盖用矩阵探针：
+
+```sh
+./scripts/check-pet-matrix.sh --full    # 全量
+./scripts/check-pet-matrix.sh --quick   # 每个动作 1–2 个关键时刻
+# 等价：
+MOPPET_PET_NATIVE=1 .build/debug/Moppet --probe-pet-matrix /tmp/pet-matrix --full
+```
+
+覆盖范围（每个都是 chibi on/off 两遍）：
+
+- 8 个状态：idle / thinking / talking / scanning / cleaning / celebrating /
+  sleeping / sad。
+- 10 个动作/行走：dance / wave / stretch / hide / appear / wake / poke /
+  pet / walkLeft / walkRight。dance 固定遍历 `dance_01..04` 四个 clip
+  （探针走 `playDanceForProbe(clipIndex:)`，线上 `play(.dance)` 的随机选择不变）。
+- 采样时刻：dance 0.5/2/4.5/7s；wave 0.4/0.9/1.4s；stretch 0.4/0.8/1.2s；
+  hide 0.15/0.35/0.5s；appear 0.05/0.3/0.5s；wake 0.2/0.45/0.75s；
+  poke 0.15/0.35/0.55s；pet 0.3/0.7/1.0s；walk 0.3/0.8/1.5s；
+  sleeping 0.3/0.5/0.7/0.9/1.2/1.5/2.0s；sad 0.5/1.0/1.5/2.0s。
+- 每次采样前等待动作生效，并把实际 `clip` / `mode` / `state` / `walk` 写进表格；
+  不会把 idle 帧误报成动作帧。
+- clip 驱动的场景在截图前用 `seekClipForProbe(to:loops:)` 定位到精确 clip 相位，
+  否则同一“0.5s”会因为模型加载/帧调度落到不同动画帧。dance 的四个 clip 仍然
+  由 `playDanceForProbe(clipIndex:)` 固定；线上 `play(.dance)` 随机行为未改。
+
+本机实测（arm64，macOS 27.2，含 seek）：
+
+- `--full`：**132 samples，PASS 94，EXPECTED 12，FAIL 26，265.7s（约 4:26）**。
+- `--quick`：**60 samples，PASS 44，EXPECTED 8，FAIL 8，240.6s（约 4:00）**。
+  两档耗时接近，因为主要成本是 42 次 VRM 加载；quick 只减少每个动作的采样帧。
+
+完整表：`<outdir>/summary.tsv`，最坏帧表：`<outdir>/worst.md`，
+每个样本 PNG 在同目录。
+
+**预期的底部出画**：`hide` 从 0 滑到 -0.9，`appear` 从 -0.8 升到 0；这两个动作
+本来就会穿过画布底边，矩阵把它们标为 `EXPECTED`（只允许 bottom），不是相机
+裁切 bug。
+
+**真实失败（未修改相机；worst.md 的每场景最坏帧）**：
+
+| 场景 | chibi | 最坏时刻 | clip / mode | 出画侧（edge 像素） | PNG |
+| --- | --- | ---: | --- | --- | --- |
+| celebrating | off | 1.50s | happy | bottom 171 | `/tmp/pet-matrix-full5/celebrating-chibioff-t1.50.png` |
+| dance_01 | off | 4.50s | dance_01 | bottom 133 | `/tmp/pet-matrix-full5/dance_01-chibioff-t4.50.png` |
+| dance_01 | on | 4.50s | dance_01 | bottom 123；7.00s right 105–287（两次运行，spring 头发相位不同） | `/tmp/pet-matrix-full5/dance_01-chibion-t4.50.png` |
+| poke | off | 0.35s | happy | bottom 49 | `/tmp/pet-matrix-full5/poke-chibioff-t0.35.png` |
+| sad | off | 1.50s | shy | bottom 237 | `/tmp/pet-matrix-full5/sad-chibioff-t1.50.png` |
+| sad | on | 0.50s | shy | bottom 404 | `/tmp/pet-matrix-full5/sad-chibion-t0.50.png` |
+| sleeping | off | 0.30s | sleep | bottom 442 + left 43 + right 76（edge 561） | `/tmp/pet-matrix-full5/sleeping-chibioff-t0.30.png` |
+| sleeping | on | 0.30s | sleep | bottom 206 + left 272（edge 478） | `/tmp/pet-matrix-full5/sleeping-chibion-t0.30.png` |
+
+所有失败都集中在 clip 驱动的姿态：`happy`（celebrating/poke）、`dance_01`、
+`shy`、`sleep`；程序化 `wave/stretch/wake/hide/appear/walk` 以及其余状态/动作
+的采样帧 edge 为 0。`hide/appear` 的 bottom 像素是转场本身，标为 EXPECTED。
+注意：`seekClipForProbe` 只固定骨骼 pose，**spring bone 头发仍按物理历史漂移**，
+所以 hair-heavy 的 dance/sleep 帧的 edge 计数在两次运行间会有差异；表中取最坏观测。
+
+修复建议（未实施，等确认）：
+
+1. **底部余量不足**：`happy`、`dance_01`、`shy` 都把脚/腿压到 rest bottom
+   以下，而 `refitCamera()` 只留 `height*0.05` 的底部余量。建议先把该余量
+   提高到 `height*0.12` 左右（约 +7% 画面高度；对应本次 bottom 出画最重的
+   样本），再按 clip 微调。
+2. **sleep 横向躺姿**：实际宽度明显超过 rest T-pose；现有
+   `distance = max(height*1.9, width*2.4)+0.3` 的横向余量不足。按 worst
+   样本（left+right 出画）估计，sleep 需要约 **1.3–1.5×** 的当前横向距离
+   （width factor 约 3.2–3.6），chibi on 同样需要。`dance_01` chibi on 7s 的
+   right 105 也提示个别 dance 相位需要额外的横向余量（约 +5–10%）。
+3. 不建议直接把 `chibiSafetyMargin` 或全局 distance 改大——那会让 idle 变小、
+   影响所有状态；优先按 clip 记录 per-clip 扩张系数（或对 clip 姿态做一次
+   包围盒测量）。
 
 ### §12.5 验收清单
 
@@ -433,7 +549,7 @@ WebView 探针仍通过（`canvas.toDataURL` 自截图）。
 | 加载 spinner | ✅ |
 | 暂停/隐藏停止 tick | ✅ |
 | 打包复制 VRMKit bundle | ✅ |
-| 原生离屏截图探针 | ⏳（当前用 WebView 探针；RealityView 无稳定 offscreen snapshot） |
+| 原生离屏截图探针 | ✅（RealityRenderer 离屏；单帧 `--probe-pet-shot` + 全状态/动作矩阵 `--probe-pet-matrix` + `--pet-shot-check`，无需录屏权限） |
 | macOS 12 支持 | ⚠️ 不满足：VRMRealityKit 渲染层要求 macOS 15 |
 
 ---
@@ -444,7 +560,7 @@ WebView 探针仍通过（`canvas.toDataURL` 自截图）。
 | --- | --- |
 | macOS 15 硬门槛 | 原生渲染不能下探到 12/14；14 只能 WebView |
 | 口型/表情 clip | `PET_TALKING` 非 Humanoid，VRMA 不含表情曲线；口型仍程序化 viseme |
-| 原生截图探针 | RealityView 无 `takeSnapshot`；`GLTFEntity.snapshot()` 返回实体副本而非图片 |
+| 原生截图探针 | `RealityView` 无 `takeSnapshot`；已改用 `RealityRenderer` 离屏渲染（见 §12.4）。`SCScreenshotManager` 仍需屏幕录制权限，仅作为候选保留 |
 | 口型 | 伪 viseme，不是音素对齐 |
 | 50MB 内存目标 | 未做严格测量；VRM 纹理 + RealityKit 开销可能超过 |
 | 固定 60Hz | 尚未做 idle 30Hz/自动降频 |

@@ -37,7 +37,9 @@ final class ChatSessionStore {
     init(isolatedForPreview: Bool = false) {
         #if DEBUG
         if isolatedForPreview {
-            brain = BrainAgent(model: ScriptedModel(scripted: []), settings: AISettings())
+            var settings = AISettings()
+            settings.contextWindowOverride = 128_000
+            brain = BrainAgent(model: ScriptedModel(scripted: []), settings: settings)
             scheduler = BrainTaskScheduler()
             wireAgent(brain)
             scheduler.mainAgent = brain

@@ -135,6 +135,20 @@ struct AISettings: Codable, Equatable {
     /// decodes as nil in pre-profile payloads. While set, transport goes
     /// through the profile's OpenAI-compatible endpoint.
     var activeProfileID: String?
+    /// Frozen per-request/Work snapshot. Catalog edits cannot change this value.
+    var contextWindowOverride: Int?
+
+    private var explicitContextWindowTokens: Int? {
+        if let override = contextWindowOverride, override > 0 { return override }
+        if let activeProfileID {
+            return AIModelCatalog.contextWindowTokens(forProfile: activeProfileID, model: model)
+        }
+        return AIModelCatalog.contextWindowTokens(for: vendor, model: model)
+    }
+
+    /// Exact provider/model metadata only; unconfigured models use a conservative default.
+    var contextWindowTokens: Int { explicitContextWindowTokens ?? 8192 }
+    var hasExplicitContextWindow: Bool { explicitContextWindowTokens != nil }
 
     var isConfigured: Bool {
         if activeProfile != nil {
@@ -179,6 +193,7 @@ struct AISettings: Codable, Equatable {
     /// the key stored for THAT vendor (each vendor keeps its own).
     mutating func switchVendor(to newVendor: AIVendor) {
         activeProfileID = nil            // builtin selection drops any profile
+        contextWindowOverride = nil
         vendor = newVendor
         baseURL = newVendor.defaultBaseURL ?? ""
         if !AIModelCatalog.models(for: newVendor).contains(model) {
@@ -409,16 +424,50 @@ enum AISettingsCoordinator {
 enum AIModelCatalog {
     static let changedNotification = Notification.Name("aiModelCatalogChanged")
     private static let storageKey = "ai.model-catalogs"
+    private static let contextStorageKey = "ai.model-context-windows"
+    /// Offline fixtures use an isolated defaults suite, never the user's catalog.
+    static var defaultsOverride: UserDefaults?
+    private static var defaults: UserDefaults { defaultsOverride ?? .standard }
+
+    /// Accept a positive whole token count, rejecting decimals, units and overflow.
+    static func validatedContextWindow(_ text: String) -> Int? {
+        let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty, value.utf8.allSatisfy({ (48...57).contains($0) }),
+              let tokens = Int(value), tokens > 0 else { return nil }
+        return tokens
+    }
+
+    static func contextWindowTokens(for vendor: AIVendor, model: String) -> Int? {
+        guard let data = defaults.data(forKey: contextStorageKey),
+              let values = try? JSONDecoder().decode([String: [String: Int]].self, from: data),
+              let tokens = values[vendor.rawValue]?[model], tokens > 0 else { return nil }
+        return tokens
+    }
+
+    @discardableResult
+    static func setContextWindowTokens(_ tokens: Int, for vendor: AIVendor, model: String) -> Bool {
+        guard tokens > 0, !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        var values: [String: [String: Int]] = [:]
+        if let data = defaults.data(forKey: contextStorageKey),
+           let decoded = try? JSONDecoder().decode([String: [String: Int]].self, from: data) {
+            values = decoded
+        }
+        values[vendor.rawValue, default: [:]][model] = tokens
+        guard let data = try? JSONEncoder().encode(values) else { return false }
+        defaults.set(data, forKey: contextStorageKey)
+        NotificationCenter.default.post(name: changedNotification, object: nil)
+        return true
+    }
 
     private static func loadAll() -> [String: [String]] {
-        guard let data = UserDefaults.standard.data(forKey: storageKey),
+        guard let data = defaults.data(forKey: storageKey),
               let dict = try? JSONDecoder().decode([String: [String]].self, from: data) else { return [:] }
         return dict
     }
 
     private static func storeAll(_ dict: [String: [String]]) {
         if let data = try? JSONEncoder().encode(dict) {
-            UserDefaults.standard.set(data, forKey: storageKey)
+            defaults.set(data, forKey: storageKey)
         }
         NotificationCenter.default.post(name: changedNotification, object: nil)
     }
