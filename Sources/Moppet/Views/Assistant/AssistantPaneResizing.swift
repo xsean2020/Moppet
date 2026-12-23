@@ -114,6 +114,8 @@ struct AssistantRailWidthModifier<Compact: View>: ViewModifier {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
+    @Environment(\.colorScheme) private var scheme
+
     /// Hoisted out of this modifier so the rail's own collapse chevron can reach
     /// it. When the flag lived here, the chevron had to hide the whole rail
     /// (`railVisible = false`) — a view removal, which cannot morph — while only
@@ -186,7 +188,30 @@ struct AssistantRailWidthModifier<Compact: View>: ViewModifier {
         // morph below is what this surface exists to carry.
         .background {
             if reduceTransparency { PrototypeShell.chrome }
-            else { Rectangle().fill(.ultraThinMaterial) }
+            else {
+                Rectangle()
+                    .fill(.ultraThinMaterial)
+                    .overlay {
+                        LinearGradient(colors: [MoppetGlass.pearl, MoppetGlass.silver],
+                            startPoint: .topLeading, endPoint: .bottomTrailing)
+                            .opacity(scheme == .dark ? 0.72 : 0.52)
+                            .allowsHitTesting(false)
+                    }
+                    // 标题栏那一行要一条料拉通：右半（内容上方）是系统工具栏
+                    // 玻璃，左半（侧栏上方）只能是侧栏自己的材质。两者透光
+                    // 差 6%（0.47 vs 0.41）、灰底差 16（64 vs 80），并排就是
+                    // 一条竖缝。补 10% 浅灰把侧栏这半提到同一档。
+                    .overlay(alignment: .top) {
+                        LinearGradient(
+                            colors: [Color(white: 0.92).opacity(0.10), .clear],
+                            startPoint: .top, endPoint: .bottom)
+                            .frame(height: 52)
+                            .allowsHitTesting(false)
+                    }
+                    // 必须在 overlay 之后再忽略安全区：放在前面的话 overlay
+                    // 仍以「侧栏顶部」为原点，52pt 全落到正文上去了。
+                    .ignoresSafeArea(edges: .top)
+            }
         }
         // Context lives outside the conditional and is gated once, here.
         .animation(Airi.panel(reduceMotion), value: collapsed)

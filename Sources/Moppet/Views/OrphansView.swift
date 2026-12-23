@@ -48,7 +48,9 @@ struct OrphansView: View {
                        onBack: onClose)
             Divider().overlay(Airi.neutral200.opacity(0.5))
             ScrollView {
-                VStack(spacing: Airi.space3) {
+                // LazyVStack：Library 残留可能有几百条，逐条实例化会在扫描
+                // 完成的一瞬间把整页撑满并卡住滚动。
+                LazyVStack(spacing: Airi.space3) {
                     if let lastMessage {
                         Text(lastMessage)
                             .font(Airi.captionFont)
@@ -79,9 +81,7 @@ struct OrphansView: View {
                         }
                     }
                 }
-                .padding(Airi.space4)
-                .frame(maxWidth: 680)
-                .frame(maxWidth: .infinity)
+                .pageColumn()
             }
             // Rows scroll under the bar so the glass has real content to
             // refract; `safeAreaInset` keeps the last row clear of it.
@@ -273,6 +273,8 @@ struct OrphansView: View {
                     .monospacedDigit()
             }
         }
+        .contextMenu { FileRowMenu(url: candidate.url) }
+        .airiHoverRow()
     }
 
     private var bottomBar: some View {

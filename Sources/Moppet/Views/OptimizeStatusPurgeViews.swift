@@ -293,7 +293,7 @@ struct StatusView: View {
                     onKill: killProcess,
                     onAnalyzeDisk: onAnalyzeDisk
                 )
-                .pageColumn(maxWidth: 760)
+                .pageColumn()
             }
         }
         .background(Airi.pageBackground.opacity(0.001))
@@ -1277,7 +1277,9 @@ struct PurgeView: View {
             PageHeader(title: L("Purge"), subtitle: L("Regenerable build artifacts in your project folders"), onBack: onClose)
             Divider().overlay(Airi.neutral200.opacity(0.5))
             ScrollView {
-                VStack(spacing: Airi.space3) {
+                // LazyVStack：一个仓库群的 node_modules/build/target 加起来
+                // 可能上百条产物，逐条实例化会让扫描结束的那一帧卡住。
+                LazyVStack(spacing: Airi.space3) {
                     rootsCard
                     if scanning {
                         HStack(spacing: 8) {
@@ -1321,9 +1323,7 @@ struct PurgeView: View {
                         }
                     }
                 }
-                .padding(Airi.space4)
-                .frame(maxWidth: 680)
-                .frame(maxWidth: .infinity)
+                .pageColumn()
             }
         }
         .background(Airi.pageBackground.opacity(0.001))
@@ -1342,6 +1342,9 @@ struct PurgeView: View {
             Text(L("Build artifacts are regenerated on the next build — but deletion here is immediate and NOT routed through the Trash."))
         }
         .onAppear {
+            #if DEBUG
+            if MoppetApp.isOffscreenRenderProbe { return }
+            #endif
             if roots.isEmpty {
                 roots = PurgeEngine.RootsStore.load() ?? PurgeEngine.defaultRoots()
             }
@@ -1483,8 +1486,7 @@ struct PurgeView: View {
                 .foregroundStyle(Airi.neutral700).monospacedDigit()
         }
         .padding(8)
-        .background(RoundedRectangle(cornerRadius: Airi.radiusCard).fill(Airi.cardBackground))
-        .overlay(RoundedRectangle(cornerRadius: Airi.radiusCard).strokeBorder(Airi.neutral200.opacity(0.6)).allowsHitTesting(false))
+        .airiSurface(.card)
     }
 
     /// Live scan stage: which root is being walked, how many artifact dirs

@@ -16,7 +16,9 @@ struct HistoryView: View {
             PageHeader(title: L("History"), subtitle: L("Audit log of every clean run"), onBack: onClose)
             Divider().overlay(Airi.neutral200.opacity(0.5))
             ScrollView {
-                VStack(spacing: Airi.space3) {
+                // LazyVStack：审计记录随每次清理增长，只有屏幕内的卡片需要
+                // 参与布局。
+                LazyVStack(spacing: Airi.space3) {
                     if records.isEmpty {
                         EmptyStateCard(icon: "clock.arrow.circlepath",
                                        title: L("No runs recorded yet"),
@@ -38,9 +40,7 @@ struct HistoryView: View {
                         recordCard(record)
                     }
                 }
-                .padding(Airi.space4)
-                .frame(maxWidth: 680)
-                .frame(maxWidth: .infinity)
+                .pageColumn()
             }
             // The bar floats over the list instead of sitting below it, so the
             // audit rows scroll under the glass and the material has real
@@ -69,7 +69,12 @@ struct HistoryView: View {
             Text(String(format: L("All %lld run records are erased. This cannot be undone."),
                         records.count))
         }
-        .onAppear { records = HistoryStore.load() }
+        .onAppear {
+            #if DEBUG
+            if MoppetApp.isOffscreenRenderProbe { return }
+            #endif
+            records = HistoryStore.load()
+        }
     }
 
     /// Chrome bar under the audit list. Glass on macOS 26; the frosted

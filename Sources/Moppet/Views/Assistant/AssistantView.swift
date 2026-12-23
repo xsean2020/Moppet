@@ -454,14 +454,29 @@ struct AssistantView: View {
         // everything. That single flat fill is why the glass composer read as a
         // tint: there was nothing behind it to refract. Window vibrancy + a soft
         // wash instead, matching the main window's language.
+        // 窗口这一层只放材质，和主窗口的 `shellMaterial` 一模一样。
+        // canvas 0.42 + glow 属于「内容列」，在 chatRoot 里铺。
         .background {
             if reduceTransparency {
                 Color(nsColor: .windowBackgroundColor)
             } else {
-                ZStack {
-                    WindowVibrancy()
-                    AiriGlowBackdrop()
+                WindowVibrancy()
+            }
+        }
+        // 顶部要有系统标题栏，而不是「内容区之上一条裸窗口」：主窗口的
+        // NavigationSplitView 自带工具栏（52pt 标题栏），助手窗口什么都不装
+        // 就只剩 32pt 裸条，壁纸原样透出来。用 `.toolbar` 交给 SwiftUI 建一个
+        // 工具栏，标题栏就和主窗口同高（52pt），材质也由系统画。
+        // 工具栏里放侧栏开关，和主窗口标题栏左侧那个对应。
+        .toolbar {
+            ToolbarItem(placement: .navigation) {
+                Button {
+                    withAnimation(Airi.controlAnimation) { railVisible.toggle() }
+                } label: {
+                    Image(systemName: "sidebar.leading")
                 }
+                .help(railVisible ? L("Hide Sidebar") : L("Show Sidebar"))
+                .accessibilityLabel(railVisible ? L("Hide Sidebar") : L("Show Sidebar"))
             }
         }
         .tint(.accentColor)
@@ -653,10 +668,21 @@ struct AssistantView: View {
                         windowWidth: geometry.size.width,
                         inspectorVisible: isWorkspaceSurface && inspectorOpenFlag,
                         compactContent: { expand in compactRail(onExpand: expand) }))
-                    Divider()
+
+                    // 主窗口侧栏与内容之间没有硬分割线；这里同样只留一条
+                    // 发丝线，避免窗口被切成「两块板」。
+                    Rectangle()
+                        .fill(Airi.surfaceBorder)
+                        .frame(width: 1)
+                        .allowsHitTesting(false)
                 }
-                if isWorkspaceSurface { workspaceSurface }
-                else { normalChatSurface }
+                Group {
+                    if isWorkspaceSurface { workspaceSurface }
+                    else { normalChatSurface }
+                }
+                // 内容列的画布染色 + 柔光，与主窗口 detail 列完全同一套。
+                .background { AiriGlowBackdrop() }
+                .background(PrototypeShell.canvas.opacity(reduceTransparency ? 1 : 0.42))
             }
         }
     }
@@ -688,12 +714,13 @@ struct AssistantView: View {
                 .help(PrototypeShell.text("Collapse sidebar", "收起侧栏"))
                 .accessibilityLabel(PrototypeShell.text("Collapse sidebar", "收起侧栏"))
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 14)
+            .padding(.horizontal, Airi.sidebarEdgeInset)
+            .padding(.top, Airi.sidebarBrandTopInset)
             .padding(.bottom, 12)
+            .background(WindowDragArea())
 
             surfaceTabs
-                .padding(.horizontal, 12)
+                .padding(.horizontal, 10)
                 .padding(.bottom, 12)
 
             if isWorkspaceSurface {
@@ -704,8 +731,9 @@ struct AssistantView: View {
                     railNewLabel(PrototypeShell.text("New chat", "新对话"))
                 }
                 .buttonStyle(.plain)
-                .keyboardShortcut("k", modifiers: .command)
-                .help(PrototypeShell.text("Start a new chat (⌘K)", "新建普通聊天（⌘K）"))
+                // ⌘K 现在是命令面板（App 级），「新建对话」按 Mac 约定走 ⌘N。
+                .keyboardShortcut("n", modifiers: .command)
+                .help(PrototypeShell.text("Start a new chat (⌘N)", "新建普通聊天（⌘N）"))
                 .accessibilityIdentifier("assistant.chat.new")
                 .padding(.horizontal, 12)
                 .padding(.bottom, 12)
@@ -728,8 +756,8 @@ struct AssistantView: View {
             .help(PrototypeShell.text("Expand sidebar", "展开侧栏"))
             .accessibilityLabel(PrototypeShell.text("Expand sidebar", "展开侧栏"))
 
-            compactSurfaceTab("chat", title: "Chat", icon: .chat)
-            compactSurfaceTab("workspace", title: "Workspace", icon: .folder)
+            compactSurfaceTab("chat", title: PrototypeShell.text("Chat", "聊天"), icon: .chat)
+            compactSurfaceTab("workspace", title: PrototypeShell.text("Workspace", "工作区"), icon: .folder)
 
             assistantAction("assistant.rail.compact.new", action: {
                 if isWorkspaceSurface { workspaceCreatorPresented = true }
@@ -739,12 +767,12 @@ struct AssistantView: View {
                     .frame(width: 36, height: 36)
                     .contentShape(Rectangle())
             }
-            .keyboardShortcut(isWorkspaceSurface ? nil : KeyboardShortcut("k", modifiers: .command))
+            .keyboardShortcut(isWorkspaceSurface ? nil : KeyboardShortcut("n", modifiers: .command))
             .help(isWorkspaceSurface
-                  ? PrototypeShell.text("New Workspace", "新建 Workspace")
-                  : PrototypeShell.text("New chat", "新对话"))
+                  ? PrototypeShell.text("New Workspace", "新建工作区")
+                  : PrototypeShell.text("New chat (⌘N)", "新对话（⌘N）"))
             .accessibilityLabel(isWorkspaceSurface
-                                ? PrototypeShell.text("New Workspace", "新建 Workspace")
+                                ? PrototypeShell.text("New Workspace", "新建工作区")
                                 : PrototypeShell.text("New chat", "新对话"))
             Spacer(minLength: 0)
         }
@@ -776,7 +804,7 @@ struct AssistantView: View {
 
     private var newWorkspaceButton: some View {
         Button { workspaceCreatorPresented = true } label: {
-            railNewLabel(PrototypeShell.text("New Workspace", "新建 Workspace"))
+            railNewLabel(PrototypeShell.text("New Workspace", "新建工作区"))
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier("assistant.workspace.new")
@@ -792,22 +820,17 @@ struct AssistantView: View {
         .font(Airi.footnoteFont.weight(.medium))
         .frame(maxWidth: .infinity)
         .padding(.vertical, 8)
-        .background(PrototypeShell.surface,
-                    in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(assistantHairline, lineWidth: 1)
-                .allowsHitTesting(false)
-        }
+        .foregroundStyle(MoppetGlass.ink)
+        .airiGlassPanel(cornerRadius: 10, tint: Airi.primary.opacity(0.06), interactive: true)
     }
 
     private var surfaceTabs: some View {
         HStack(spacing: 3) {
-            surfaceTab("chat", title: "Chat", icon: .chat)
-            surfaceTab("workspace", title: "Workspace", icon: .folder)
+            surfaceTab("chat", title: PrototypeShell.text("Chat", "聊天"), icon: .chat)
+            surfaceTab("workspace", title: PrototypeShell.text("Workspace", "工作区"), icon: .folder)
         }
         .padding(3)
-        .background(PrototypeShell.ink.opacity(0.05),
+        .background(Airi.neutral500.opacity(0.10),
                     in: RoundedRectangle(cornerRadius: 9, style: .continuous))
         .accessibilityElement(children: .contain)
         .accessibilityLabel(PrototypeShell.text("Assistant mode", "助手模式"))
@@ -828,13 +851,13 @@ struct AssistantView: View {
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 7)
-            .foregroundStyle(selected ? Color.accentColor : PrototypeShell.muted)
-            .background(selected ? PrototypeShell.surface : .clear,
-                        in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-            .overlay {
+            .foregroundStyle(selected ? MoppetGlass.ink : PrototypeShell.muted)
+            .background {
                 if selected {
                     RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .strokeBorder(Color.accentColor.opacity(0.3), lineWidth: 1)
+                        .fill(Airi.surfaceCardTop)
+                        .overlay(AiriLensEdge(radius: 7))
+                        .shadow(color: .black.opacity(0.11), radius: 2, y: 1)
                 }
             }
         }
@@ -919,7 +942,6 @@ struct AssistantView: View {
     private var normalChatSurface: some View {
         VStack(spacing: 0) {
             conversationHead(
-                icon: .chat,
                 title: currentSessionTitle,
                 subtitle: PrototypeShell.text("Normal chat", "普通聊天") + " · " + modelSummary)
             // The composer floats over the transcript instead of sitting below
@@ -989,26 +1011,29 @@ struct AssistantView: View {
 
     // MARK: - Conversation head (shared chrome)
 
-    private func conversationHead(icon: PrototypeIconName, title: String,
-                                  subtitle: String) -> some View {
-        HStack(spacing: 10) {
+    /// 会话头。形状与主窗口的页头一致（`HomeView.header`）：大标题 + 一行
+    /// 次要说明，右侧放动作；不再铺一层 material 底、也不再画下边线——
+    /// 主窗口的页头就是直接坐在窗口材质上的。
+    private func conversationHead(title: String, subtitle: String) -> some View {
+        HStack(alignment: .center, spacing: Airi.space4) {
             if !railVisible { railReopenButton }
-            PrototypeIcon(name: icon, size: 15)
-                .foregroundStyle(PrototypeShell.muted)
             VStack(alignment: .leading, spacing: 4) {
                 Text(title)
-                    .font(Airi.bodyFont.weight(.semibold))
-                    .foregroundStyle(PrototypeShell.ink)
-                    .lineLimit(1)
-                Text(subtitle)
-                    .font(Airi.footnoteFont)
-                    .foregroundStyle(PrototypeShell.muted)
+                    .font(Airi.pageTitleFont)
+                    .foregroundStyle(Airi.neutral950)
                     .lineLimit(1)
                     .truncationMode(.middle)
+                HStack(spacing: Airi.space2) {
+                    Text(subtitle)
+                        .font(Airi.captionFont)
+                        .foregroundStyle(Airi.neutral500)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    statusPill
+                        .fixedSize()
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            statusPill
-                .fixedSize()
             HStack(spacing: 2) {
                 Button {
                     showingAgentSettings.toggle()
@@ -1049,23 +1074,25 @@ struct AssistantView: View {
             .background(assistantControlFill,
                         in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .background { assistantChrome }
-        .overlay(alignment: .bottom) { AiriLegacyHairline(color: assistantHairline) }
+        .padding(.horizontal, Airi.pageInset)
+        .padding(.top, Airi.space3)
+        .padding(.bottom, Airi.space2)
     }
 
     private var statusPill: some View {
         let generating = displayIsWorking || store.scheduler.hasActive
-        return HStack(spacing: 6) {
+        return HStack(spacing: 5) {
             Circle()
                 .fill(generating ? Airi.warning : Airi.success)
-                .frame(width: 7, height: 7)
+                .frame(width: 6, height: 6)
             Text(generating ? PrototypeShell.text("Working", "生成中")
                              : PrototypeShell.text("Ready", "就绪"))
-                .font(Airi.captionFont)
-                .foregroundStyle(PrototypeShell.muted)
+                .font(Airi.footnoteFont)
+                .foregroundStyle(Airi.neutral500)
         }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 2)
+        .airiSurface(.inset, cornerRadius: 999)
     }
 
     // MARK: - Lifecycle
@@ -1418,11 +1445,11 @@ struct ComposerSurface: ViewModifier {
     func body(content: Content) -> some View {
         if #available(macOS 26.0, *) {
             content
-                .airiGlassPanel(cornerRadius: radius, interactive: true)
+                .airiSurface(.card, cornerRadius: radius, raised: focused)
                 .overlay {
                     if focused {
                         RoundedRectangle(cornerRadius: radius, style: .continuous)
-                            .strokeBorder(border, lineWidth: 1.5)
+                            .strokeBorder(border.opacity(0.52), lineWidth: 1)
                             .allowsHitTesting(false)
                     }
                 }
@@ -1443,5 +1470,37 @@ extension View {
     func assistantComposerSurface(focused: Bool, fill: Color, border: Color,
                                   radius: CGFloat) -> some View {
         modifier(ComposerSurface(focused: focused, fill: fill, border: border, radius: radius))
+    }
+}
+
+/// Use a vertical list when the translated prompts cannot fit side by side.
+struct AssistantSuggestions: View {
+    let prompts: [String]
+    let choose: (String) -> Void
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) { buttons }.fixedSize(horizontal: true, vertical: false)
+            VStack(spacing: 6) { buttons }
+        }
+    }
+
+    private var buttons: some View {
+        ForEach(prompts, id: \.self) { prompt in
+            Button { choose(prompt) } label: {
+                HStack(spacing: 10) {
+                    Text(prompt).font(Airi.footnoteFont.weight(.medium))
+                    PrototypeIcon(name: .arrow, size: 13)
+                        .foregroundStyle(MoppetGlass.ink)
+                        .accessibilityHidden(true)
+                }
+                .foregroundStyle(PrototypeShell.ink)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .airiSurface(.card, cornerRadius: 12)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
     }
 }

@@ -226,9 +226,11 @@ struct MoppetApp: App {
             }
         }
         // Pet bubble sizing probe: measures real laid-out heights.
-        if args.contains("--probe-pet-bubble") {
+        #if DEBUG
+        if args.contains("--probe-pet-bubble"), !args.contains("live") {
             PetBubbleProbe.run()
         }
+        #endif
         // Pet PANEL probe: posts a long answer and checks the window actually
         // widens AND grows upward while staying under the screen's top edge —
         // the "wide answer swallowed the pet" regression, at runtime.
@@ -459,6 +461,9 @@ struct MoppetApp: App {
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1080, height: 700)
+        // 菜单栏挂在主窗口场景上：⌘1…⌘9、⌘K、⌘, 等命令即使在聊天窗口里
+        // 也能用（Mac 用户期望菜单栏是全局的）。
+        .commands { MoppetCommands() }
 
         Window("Pet Chat", id: "chat") {
             if !Self.isOffscreenRenderProbe { AssistantView() }
@@ -651,12 +656,12 @@ struct RootView: View {
     /// Bumped on language change — .id() on the split view forces every
     /// visible L() call to re-resolve (sidebar included).
     @State private var languageRevision = 0
+    @State private var palettePresented = false
     @Environment(\.openWindow) private var openWindow
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
         splitShell
-            .background(shortcutControls)
             .onAppear {
                 WindowRouter.shared.openMainHandler = { openWindow(id: "main") }
                 WindowRouter.shared.openChatHandler = { openWindow(id: "chat") }
@@ -675,10 +680,85 @@ struct RootView: View {
             .onReceive(NotificationCenter.default.publisher(for: .moppetNavigateNetwork)) { _ in
                 route = .network
             }
+            // 菜单栏与命令面板都走这条通用导航通知。
+            .onReceive(NotificationCenter.default.publisher(for: .moppetNavigateRoute)) { note in
+                if let target = note.object as? Route { route = target }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .moppetToggleSidebar)) { _ in
+                columnVisibility = columnVisibility == .all ? .detailOnly : .all
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .moppetOpenPalette)) { _ in
+                palettePresented = true
+            }
+            .sheet(isPresented: $palettePresented) {
+                CommandPalette(commands: paletteCommands)
+                    .presentationBackground(.clear)
+            }
             .task {
                 await routePerfProbe()
                 await analyzeRingProbe()
             }
+    }
+
+    /// 命令面板的条目：每个页面 + 每个高频动作。快捷键提示只是展示，
+    /// 真正的按键在菜单栏里（`MoppetCommands`），两边保持同一套键位。
+    private var paletteCommands: [PaletteCommand] {
+        var commands: [PaletteCommand] = []
+        for (index, item) in Self.numberedRoutes.enumerated() {
+            commands.append(PaletteCommand(
+                id: "route.\(item.rawValue)",
+                title: item.shellTitle,
+                shortcut: "⌘\(index + 1)",
+                icon: item.icon,
+                group: L("Pages"),
+                keywords: [item.title, item.rawValue],
+                action: { route = item }))
+        }
+        for item in Route.allCases where !Self.numberedRoutes.contains(item) {
+            commands.append(PaletteCommand(
+                id: "route.\(item.rawValue)",
+                title: item.shellTitle,
+                icon: item.icon,
+                group: L("Pages"),
+                keywords: [item.title, item.rawValue],
+                action: { route = item }))
+        }
+        commands.append(PaletteCommand(
+            id: "action.scan",
+            title: L("Quick Scan & Clean"),
+            shortcut: "⌘S",
+            icon: "sparkles",
+            group: L("Actions"),
+            keywords: ["scan", "clean", "扫描", "清理"],
+            action: { QuickScan.run() }))
+        commands.append(PaletteCommand(
+            id: "action.chat",
+            title: L("Open AI Chat"),
+            shortcut: "⌘⇧K",
+            icon: "bubble.left.and.bubble.right",
+            group: L("Actions"),
+            keywords: ["ai", "chat", "assistant", "对话", "助手"],
+            action: { WindowRouter.shared.showChat() }))
+        commands.append(PaletteCommand(
+            id: "action.settings",
+            title: L("Settings"),
+            shortcut: "⌘,",
+            icon: "gearshape",
+            group: L("Actions"),
+            keywords: ["settings", "preferences", "设置"],
+            action: { route = .settings }))
+        commands.append(PaletteCommand(
+            id: "pet.toggle",
+            title: L("Show / Hide Pet"),
+            shortcut: "⌘P",
+            icon: "pawprint",
+            group: L("Pet"),
+            keywords: ["pet", "desktop", "桌宠", "宠物"],
+            action: {
+                let controller = PetPanelController.shared
+                controller.isVisible ? controller.hide() : controller.show()
+            }))
+        return commands
     }
 
     private var splitShell: some View {
@@ -707,32 +787,6 @@ struct RootView: View {
         } else {
             WindowVibrancy()
         }
-    }
-
-    // Menu-bar shortcuts only fire while its menu is open. Keep these in the
-    // main window hierarchy, including when the sidebar is collapsed.
-    private var shortcutControls: some View {
-        VStack {
-            Button("") { route = .settings }
-                .keyboardShortcut(",", modifiers: .command)
-            Button("") { QuickScan.run() }
-                .keyboardShortcut("s", modifiers: .command)
-            Button("") {
-                if PetPanelController.shared.isVisible {
-                    QuickChat.shared.toggleInput()
-                } else {
-                    WindowRouter.shared.showChat()
-                }
-            }
-            .keyboardShortcut(Self.assistantShortcut)
-            ForEach(Self.numberedRoutes) { item in
-                Button("") { route = item }
-                    .keyboardShortcut(Self.routeShortcut(item))
-            }
-        }
-        .opacity(0)
-        .frame(width: 0, height: 0)
-        .accessibilityHidden(true)
     }
 
     /// `--probe-analyze`: jump straight to the Analyze page so the centered
@@ -779,11 +833,9 @@ struct RootView: View {
     }
 
     // Preserve the existing key assignments even as the visual groups change.
-    private static let numberedRoutes: [Route] = [
+    static let numberedRoutes: [Route] = [
         .dashboard, .clean, .uninstall, .orphans, .purge, .slim, .hogs, .largeFiles, .optimize
     ]
-    static let assistantShortcut = KeyboardShortcut("k", modifiers: .command)
-
     static func routeShortcut(_ route: Route) -> KeyboardShortcut? {
         guard let index = numberedRoutes.firstIndex(of: route) else { return nil }
         return KeyboardShortcut(KeyEquivalent(Character(String(index + 1))), modifiers: .command)

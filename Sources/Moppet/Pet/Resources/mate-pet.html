@@ -150,7 +150,7 @@ window.addEventListener('unhandledrejection', (event) => {
 <script type="module">
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
-import { VRMLoaderPlugin, VRMUtils, VRMSpringBoneCollider, VRMSpringBoneColliderShapeCapsule } from './vendor/three-vrm.module.js';
+import { VRMLoaderPlugin, VRMUtils, VRMSpringBoneCollider, VRMSpringBoneColliderShapeCapsule, VRMSpringBoneColliderShapePlane } from './vendor/three-vrm.module.js';
 import { VRMAnimationLoaderPlugin, createVRMAnimationClip } from './vendor/three-vrm-animation.module.js';
 
 // ---------------------------------------------------------------------------
@@ -407,7 +407,8 @@ const renderer = new THREE.WebGLRenderer({
   canvas,
   alpha: true,
   antialias: true,
-  powerPreference: 'high-performance',
+  // A persistent desktop companion need not force the discrete GPU awake.
+  powerPreference: 'low-power',
   premultipliedAlpha: true,
   // The character probe reads the drawing buffer with canvas.toDataURL;
   // without this WebKit may hand back a cleared (blank) buffer.
@@ -427,19 +428,19 @@ const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(30, window.innerWidth / Math.max(1, window.innerHeight), 0.05, 40);
 camera.position.set(0, 0.85, 3.6);
 
-scene.add(new THREE.AmbientLight(0xffffff, 0.38));
+scene.add(new THREE.AmbientLight(0xffffff, 0.32));
 // 地面色提亮（原 0x7b8aa0 偏灰蓝，会把下摆暗部压脏），接近 Blender 的均匀暗部。
-scene.add(new THREE.HemisphereLight(0xffffff, 0xcdd6e0, 1.0));
+scene.add(new THREE.HemisphereLight(0xffffff, 0xd7d2df, 0.85));
 
-const keyLight = new THREE.DirectionalLight(0xfff5ec, 1.55);
+const keyLight = new THREE.DirectionalLight(0xfff5ec, 1.32);
 keyLight.position.set(1.6, 2.4, 2.2);
 scene.add(keyLight);
 
-const fillLight = new THREE.DirectionalLight(0xdfeaff, 0.5);
+const fillLight = new THREE.DirectionalLight(0xdfeaff, 0.39);
 fillLight.position.set(-2.2, 1.2, 1.4);
 scene.add(fillLight);
 
-const rimLight = new THREE.DirectionalLight(0xffd7e4, 1.2);
+const rimLight = new THREE.DirectionalLight(0xffe5ed, 0.83);
 rimLight.position.set(-0.6, 1.8, -2.4);
 scene.add(rimLight);
 
@@ -531,6 +532,9 @@ class PetRig {
     }
     this.rootRestScale = this.root.scale.clone();
     this.headRestScale = this.raw.head ? this.raw.head.scale.clone() : null;
+    // 实测轮廓补偿：按姿态分别记录（1 = 静态包围盒就够），由
+    // noteSilhouette 单调加大，fitCamera 读取。
+    this.fitPadByState = {};
 
     this.expressionManager = vrm.expressionManager || null;
     this.expressionNames = this.expressionManager
@@ -585,6 +589,10 @@ class PetRig {
     this.look = { x: 0.5, y: 0.5 };
     this.lookYaw = 0;
     this.lookPitch = 0;
+    this.danceHeadBase = new THREE.Quaternion();
+    this.danceGaze = new THREE.Euler();
+    this._danceDelta = new THREE.Quaternion();
+    this.danceGazeApplied = false;
 
     this.dragActive = false;
     this.dragEnergy = { x: 0, y: 0 };
@@ -620,6 +628,38 @@ class PetRig {
           joint.settings.gravityPower = /^(Hair|Skirt)/.test(boneName) ? 1 : 0;
         }
       });
+    }
+    // The round limb colliders alone can trap long strands on the front
+    // of a sleeve after a turn. Zome's VRM0 skeleton faces local -Z.
+    // Resolve a one-sided back boundary last, in the same spring solve.
+    // Offsets are local metres, excluding the spring's own 40 mm radius.
+    // The head and tips remain free. Only the long back chains participate.
+    this.backHairGuards = [];
+    this.backHairClearance = 0;
+    if (vrm.springBoneManager && this.raw.chest && this.raw.hips) {
+      const guards = new Map();
+      const rest = [0.085, 0.159, 0.173, 0.184, 0.171, 0.108];
+      const turning = [0.111, 0.179, 0.195, 0.207, 0.232, 0.185];
+      for (const joint of vrm.springBoneManager.joints) {
+        const match = /^HairBack_[A-K]([1-6])$/.exec(joint.bone.name);
+        if (!match) continue;
+        const level = Number(match[1]) - 1;
+        if (!guards.has(level)) {
+          const plane = new VRMSpringBoneCollider(new VRMSpringBoneColliderShapePlane({
+            offset: new THREE.Vector3(0, 0, rest[level]),
+            normal: new THREE.Vector3(0, 0, 1),
+          }));
+          plane.name = 'BackHairGuard' + (level + 1);
+          (level < 2 ? this.raw.chest : this.raw.hips).add(plane);
+          guards.set(level, { colliders: [plane] });
+          this.backHairGuards.push({ shape: plane.shape, rest: rest[level], turning: turning[level] });
+        }
+        // The imported colliderGroups array can be shared with the bangs.
+        joint.colliderGroups = [...joint.colliderGroups, guards.get(level)];
+        // addJoint uses a Set. Re-register to refresh the solver's cached
+        // transform dependencies, including these newly attached planes.
+        vrm.springBoneManager.addJoint(joint);
+      }
     }
     // Wing 骨（羽翼）：挂在 Spine 上、非弹簧非动画=刚性保持 T-pose 的水平
     // 展开——手臂垂下后羽翼读作「外翻的袖子」。运行时向下折叠 ~60°，
@@ -898,7 +938,10 @@ class PetRig {
     if (!this.expressionManager) return;
     for (const name of this.expressionNames) {
       const target = this.expressionTarget[name] || 0;
-      const current = damp(this.expressionCurrent[name] || 0, target, 12, dt);
+      // The skirt is a pose corrective. Facial easing would leave it behind
+      // the knees on pickup and stretch it past the legs on release.
+      const current = name === 'seatedDrape' ? this.seatedDrape
+        : damp(this.expressionCurrent[name] || 0, target, 12, dt);
       this.expressionCurrent[name] = current;
       this.expressionManager.setValue(name, current);
     }
@@ -1072,18 +1115,28 @@ class PetRig {
   // ---- drag ----------------------------------------------------------------
 
   dragBegan() {
-    this.dragActive = true;
-    this.dragEnergy.x = 0;
-    this.dragEnergy.y = 0;
-    this.playClip('drag', true);
+    // AppKit confirms a hit on mouse-down, including a stationary click.
+    // Don't raise the knees or interrupt a dance until the pointer actually moves.
+    this.grabX = this.grabY = 0;
+    this.dragEnergy.x = this.dragEnergy.y = 0;
   }
 
   dragMoved(dx, dy) {
+    if (!this.dragActive) {
+      this.grabX += dx;
+      this.grabY += dy;
+      if (Math.hypot(this.grabX, this.grabY) < 6) return;
+      if (this.mode === 'dance') audio.danceStop();
+      this.mode = null;
+      this.dragActive = true;
+      this.playClip('drag', true);
+    }
     this.dragEnergy.x = this.dragEnergy.x * 0.45 + dx * 0.55;
     this.dragEnergy.y = this.dragEnergy.y * 0.45 + dy * 0.55;
   }
 
   dragEnded(vx, vy) {
+    if (!this.dragActive) return;
     this.dragActive = false;
     this.dragEnergy.x = clamp(vx * 0.004, -2.2, 2.2);
     this.dragEnergy.y = clamp(vy * 0.004, -2.2, 2.2);
@@ -1357,7 +1410,6 @@ class PetRig {
     this.addRot('rightUpperArm', 0, 0, swing * 0.28);
     this.addRot('spine', -0.02, 0, Math.sin(phase * 2) * 0.02);
     this.addRot('head', 0, 0, Math.sin(phase) * 0.02);
-    this.jump = Math.abs(Math.sin(phase)) * 0.012;
     const stepIndex = Math.floor(phase / Math.PI);
     if (stepIndex !== this.lastStepIndex) {
       this.lastStepIndex = stepIndex;
@@ -1543,12 +1595,22 @@ class PetRig {
     });
     const floor = body.isEmpty() ? box.min.y : Math.max(box.min.y, body.min.y);
     this.groundOffset = Number.isFinite(floor) ? -floor : 0;
+    // 精确包围盒：普通 Box3 对蒙皮网格只取「绑定姿态的 geometry bbox」再乘
+    // 世界矩阵——它看不到头骨放大（chibi ×2.15），也看不到姿态形变，于是
+    // 拟合高度偏小、chibi 时脚会被裁在画布下缘。precise=true 逐顶点走蒙皮
+    // 矩阵，只在形态落定时算一次（约几毫秒），换来的高度是真实轮廓。
+    const settled = Math.abs(this.chibi - this.chibiTarget) < 0.01;
+    let bounds = box;
+    if (settled) {
+      const precise = new THREE.Box3().setFromObject(this.root, true);
+      if (!precise.isEmpty()) bounds = precise;
+    }
     // Real bounds drive the camera fit: hardcoded heights clipped the chibi
     // head because head-bone scaling changes the silhouette far more than a
     // uniform root scale suggests.
-    if (Number.isFinite(box.max.y)) {
-      this.measuredHeight = Math.max(0.25, box.max.y - box.min.y);
-      this.measuredWidth = Math.max(0.2, box.max.x - box.min.x);
+    if (Number.isFinite(bounds.max.y)) {
+      this.measuredHeight = Math.max(0.25, bounds.max.y - bounds.min.y);
+      this.measuredWidth = Math.max(0.2, bounds.max.x - bounds.min.x);
       // Bind-pose silhouette capture (chibi = 0, root pinned at y = 0):
       // the head joint's rest height and the whole-model top. fitCamera
       // derives the chibi head top analytically from these — Box3 cannot
@@ -1557,7 +1619,7 @@ class PetRig {
         const hy = this.raw.head.getWorldPosition(new THREE.Vector3()).y;
         if (Number.isFinite(hy)) {
           this.bindHeadRestY = hy;
-          this.bindHeadTopY = box.max.y;
+          this.bindHeadTopY = bounds.max.y;
           this.bindWidth = this.measuredWidth;
         }
       }
@@ -1591,29 +1653,70 @@ class PetRig {
     const measuredW = Number.isFinite(this.measuredWidth) ? this.measuredWidth : 0;
     height = Math.max(height, measuredH * 1.06);
     width = Math.max(width, measuredW * 1.06);
-    const vFov = camera.fov * DEG;
-    const hFov = 2 * Math.atan(Math.tan(vFov / 2) * camera.aspect);
+    // 实测轮廓补偿：姿态/头骨把真实像素撑出画布时，这个姿态的系数会
+    // 大于 1（见 noteSilhouette）。
+    const fitPad = this.fitPadByState[this.state + (chibiMix > 0.5 ? '|chibi' : '|normal')] || 1;
+    height *= fitPad;
+    width *= fitPad;
     // 取景把「脚底」钉在视口下缘（只留一点点影子空间），而不是把人物垂直
     // 居中。居中时面板一缩小，人物脚就会往上飘——缩放应该只改变大小，
-    // 脚的位置不动。
-    // 上下两端都要留在视口内：脚下留影子余量，头顶留 headroom。
-    // 只钉底边时，高度估算略小就会把头顶推出面板（「看不到头」）。
-    const footMargin = height * 0.05;
-    const headroom = height * 0.06;
-    const spanNeeded = height + footMargin + headroom;
+    // 脚的位置不动。上下两端都要留在视口内：脚下留影子余量，头顶留
+    // headroom（留白也决定气泡离头顶多远，太大会读成「气泡飘走了」）。
+    const footMargin = height * 0.045;
+    const headroom = height * 0.045;
+    // 这里只记下「要装下的东西」，距离与注视点交给 safeFrame() 按当前
+    // 视口实时推导——视口在窗口动画里逐帧变化，写死一次就会裁到人。
+    this.frameFit = { height, width, foot: footMargin, headroom };
+    const safe = this.safeFrame();
+    this.cameraGoal.set(0, safe.lookY, safe.distance);
+    this.cameraLook.set(0, safe.lookY, 0);
+  }
+
+  /// 当前视口下的安全取景（距离 + 注视高度）。
+  ///
+  /// 相机是缓动跟随目标的：面板一放大（拖大小滑杆、气泡收起后回弹），
+  /// 目标距离瞬间变远，而相机还在旧位置——那几十毫秒里模型比画布大，
+  /// 头顶就被裁到画外，看起来就是「人物不完整」。所以把它做成可随时
+  /// 查询的下界：每帧相机只允许比安全距离更远。
+  safeFrame() {
+    const fit = this.frameFit;
+    if (!fit) return { distance: camera.position.z, lookY: camera.position.y };
+    const vFov = camera.fov * DEG;
+    const hFov = 2 * Math.atan(Math.tan(vFov / 2) * camera.aspect);
+    const spanNeeded = fit.height + fit.foot + fit.headroom;
     const distanceV = (spanNeeded * 0.5) / Math.tan(vFov / 2);
-    const distanceH = (width * 0.5) / Math.tan(hFov / 2) * 1.22;
+    const distanceH = (fit.width * 0.5) / Math.tan(hFov / 2) * 1.22;
     const distance = Math.max(distanceV, distanceH);
     const halfVisible = distance * Math.tan(vFov / 2);
-    // 视口上缘 = height + headroom，下缘随之落在 -footMargin 或更低。
-    const lookY = height + headroom - halfVisible;
-    this.cameraGoal.set(0, lookY, distance);
-    this.cameraLook.set(0, lookY, 0);
+    // 视口上缘 = height + headroom，下缘随之落在 -foot 或更低。
+    return { distance, lookY: fit.height + fit.headroom - halfVisible };
+  }
+
+  /// 实测轮廓兜底：拟合用的是静态包围盒——Box3 看不到头骨放大，也看不到
+  /// 抬手/跳起这类姿态，所以某些状态下真实像素会顶出画布。hit mask 每
+  /// 350ms 就是一次真实渲染的下采样：轮廓贴到上下边缘就说明相机太近。
+  ///
+  /// 每个姿态各记一份补偿（只增不减），收敛后就稳定——如果统一用「松弛
+  /// 回调」，补偿会在 1.0 和实际值之间来回，宠物会以分钟为周期慢慢呼吸。
+  /// 相机还在缓动时（z 与目标不一致）的采样不算数，否则一次窗口动画就会
+  /// 把某一帧的过大画面永久记进补偿表。
+  noteSilhouette(topRow, bottomRow, rows) {
+    if (!Number.isFinite(topRow) || !Number.isFinite(bottomRow) || rows < 4) return;
+    if (Math.abs(camera.position.z - this.cameraGoal.z) > 0.002) return;
+    const tight = topRow <= 0 || bottomRow >= rows - 1;
+    if (!tight) return;
+    const key = this.state + (this.chibi > 0.5 ? '|chibi' : '|normal');
+    const pad = this.fitPadByState[key] || 1;
+    if (pad >= 1.4) return;
+    this.fitPadByState[key] = Math.min(1.4, pad * 1.06);
+    this.fitCamera(this.chibi);
   }
 
   resize() {
-    const width = window.innerWidth;
-    const height = Math.max(1, window.innerHeight);
+    // 以 canvas 的布局尺寸为准：透明面板里的 window.inner* 在窗口动画
+    // 期间偶尔落后一帧，那会让相机 aspect 与实际画布脱节。
+    const width = Math.max(1, Math.round(canvas.clientWidth || window.innerWidth));
+    const height = Math.max(1, Math.round(canvas.clientHeight || window.innerHeight));
     renderer.setSize(width, height, false);
     camera.aspect = width / height;
     camera.updateProjectionMatrix();
@@ -1663,6 +1766,14 @@ class PetRig {
     }
     this.mixer.update(dt);
     this.applyPoseTransition(dt);
+    // Apply a small, damped gaze on top of the authored dance, never back
+    // into the mixer. The root, feet and original upper-body timing stay intact.
+    if (this.mode === 'dance' && this.clipPlaying && this.bones.head) {
+      this.danceHeadBase.copy(this.bones.head.quaternion);
+      this.danceGaze.set(this.lookPitch * 0.26, this.lookYaw * 0.32, 0, 'YXZ');
+      this.bones.head.quaternion.multiply(this._danceDelta.setFromEuler(this.danceGaze));
+      this.danceGazeApplied = true;
+    }
     this.applyWingFold();
 
     if (this.clipPlaying && this.state === 'idle' && !this.mode
@@ -1693,13 +1804,20 @@ class PetRig {
     shadow.scale.setScalar(1 - lift * 0.25);
     shadow.material.opacity = 0.95 - lift * 0.35;
 
-    // Camera follows the chibi/height goal smoothly.
+    // 相机跟随 chibi/视口目标平滑移动。缓动只允许「慢慢推近」：目标一旦
+    // 变远（面板放大、气泡收起后视口回弹），滞后的相机会比当前视口需要的
+    // 距离更近，那几帧里模型比画布大、头顶出画。安全距离每帧兜底。
     camera.position.x = damp(camera.position.x, this.cameraGoal.x, 6, dt);
-    camera.position.y = damp(camera.position.y, this.cameraGoal.y, 6, dt);
     camera.position.z = damp(camera.position.z, this.cameraGoal.z, 6, dt);
-    this.cameraLook.x = damp(this.cameraLook.x, 0, 6, dt);
-    this.cameraLook.y = damp(this.cameraLook.y, this.cameraGoal.y, 6, dt);
-    this.cameraLook.z = damp(this.cameraLook.z, 0, 6, dt);
+    const safe = this.safeFrame();
+    if (camera.position.z < safe.distance) camera.position.z = safe.distance;
+    // 垂直位置由距离反解（而不是单独缓动）：这样「上缘 = 头顶 + headroom」
+    // 恒成立，俯仰不会把头顶挤出画面。
+    const halfH = camera.position.z * Math.tan(camera.fov * DEG / 2);
+    const fit = this.frameFit;
+    const lookY = fit ? fit.height + fit.headroom - halfH : this.cameraGoal.y;
+    camera.position.y = lookY;
+    this.cameraLook.set(0, lookY, 0);
     camera.lookAt(this.cameraLook);
 
     this.commitExpressions(dt);
@@ -1708,6 +1826,15 @@ class PetRig {
     // 在 rest 位（骨骼动画仍正常驱动），观察最干净。
     if (this.spinSpeed && this.vrm.springBoneManager) {
       this.resetSpringBones();
+    }
+    // Give the sleeves clearance during turns, then let the hair settle
+    // against the back without snapping when the clip changes.
+    if (this.backHairGuards.length) {
+      const relaxed = /^(idle_01|thinking|sleep|walk_left|walk_right|wave)$/.test(this.currentClip);
+      this.backHairClearance = damp(this.backHairClearance, relaxed ? 0 : 1, relaxed ? 4 : 16, dt);
+      for (const guard of this.backHairGuards) {
+        guard.shape.offset.z = lerp(guard.rest, guard.turning, this.backHairClearance);
+      }
     }
     this.vrm.update(dt);
 
@@ -1781,13 +1908,9 @@ class PetRig {
           window.__diagSpringTracks = Object.keys(found).length + ' spring-bone tracks in idle_01, by group: '
             + JSON.stringify(groups) + ' sample: ' + Object.keys(found).slice(0, 8).join(',');
         }
-        // walk 剪辑的 hips 旋转烘焙了「转向行走方向」的巨大偏航（左 -104°/
-        // 右 +76°，Unity 转换器产物）——桌宠是定点行走 + 主机移动面板，身体
-        // 必须始终面向镜头：压平 hips 旋转轨道（保留位移起伏与腿臂摆动），
-        // 否则行走时模型转成 3/4 背面，裙摆看着像翻过来。
+        // Keep the host in control of horizontal travel. The walk assets
+        // already have an upright root and Y calibrated to the planted sole.
         if (name.indexOf('walk_') === 0) {
-          // hips 旋转压平（VRMA 里烘焙了 180° 转体）+ 位移 x/z 压平（防前后漂移，
-          // 保留 y 起伏）；腿臂摆动轨道不受影响。
           this.bakedClips[name].tracks.forEach(function (t) {
             if (t.name === 'Normalized_Hips.quaternion') {
               const flat = new Float32Array(t.values.length);
@@ -1818,7 +1941,10 @@ class PetRig {
         bridge.error(error);
       }
     }, 1500);
-    if (this.state === 'idle' && !this.mode && !this.dragActive && this.walkDir === 0) {
+    // A message may arrive before the VRMA downloads finish.
+    if (!this.mode && !this.dragActive && this.walkDir) {
+      this.playClip(this.walkDir < 0 ? 'walk_left' : 'walk_right', true);
+    } else {
       this.playStateClip();
     }
   }
@@ -1826,7 +1952,7 @@ class PetRig {
   stateClip(state) {
     switch (state) {
       case 'idle': return 'idle_0' + (this.idleClipIndex + 1);
-      case 'thinking': return 'pose_01';
+      case 'thinking': return 'thinking';
       case 'talking': return 'idle_0' + (this.idleClipIndex + 1);
       case 'scanning': return 'pose_01';
       case 'cleaning': return 'idle_0' + (this.idleClipIndex + 1);
@@ -1841,20 +1967,34 @@ class PetRig {
     // stopAllAction restores mixer originals immediately. Capture the displayed
     // normalized pose first, including fingers that a partial clip can omit.
     // Consecutive commands before a frame share the same visible starting pose.
-    if (this.poseTransition && this.poseTransition.elapsed === 0) return;
-    const humanBones = this.vrm.humanoid.normalizedHumanBones;
-    const nodes = humanBones
-      ? Object.values(humanBones).map((entry) => entry.node)
-      : Object.values(this.bones);
-    const entries = nodes.filter(Boolean).map((node) => ({
-      node, fromRotation: node.quaternion.clone(), fromPosition: node.position.clone(),
-      targetRotation: node.quaternion.clone(), targetPosition: node.position.clone(),
-    }));
+    let entries = this.poseTransition?.elapsed === 0 ? this.poseTransition.entries : null;
+    if (!entries) {
+      const humanBones = this.vrm.humanoid.normalizedHumanBones;
+      const nodes = humanBones
+        ? Object.values(humanBones).map((entry) => entry.node)
+        : Object.values(this.bones);
+      entries = nodes.filter(Boolean).map((node) => ({
+        node, fromRotation: node.quaternion.clone(), fromPosition: node.position.clone(),
+        targetRotation: new THREE.Quaternion(), targetPosition: new THREE.Vector3(),
+      }));
+    }
     this.restoreTransitionTarget();
-    this.poseTransition = entries.length ? { elapsed: 0, entries } : null;
+    this.mixer.stopAllAction();
+    // Untracked bones (e.g. toes after a walk) must settle to the restored
+    // mixer baseline. Using the last displayed frame here freezes the old pose.
+    for (const entry of entries) {
+      entry.targetRotation.copy(entry.node.quaternion);
+      entry.targetPosition.copy(entry.node.position);
+    }
+    this.poseTransition = entries.length
+      ? { elapsed: 0, entries, fromDrape: this.seatedDrape || 0 } : null;
   }
 
   restoreTransitionTarget() {
+    if (this.danceGazeApplied) {
+      this.bones.head.quaternion.copy(this.danceHeadBase);
+      this.danceGazeApplied = false;
+    }
     // Blending must not become next frame's input: omitted tracks and procedural
     // hips translation otherwise accumulate the previous blend instead of settling.
     if (!this.poseTransition) return;
@@ -1866,9 +2006,15 @@ class PetRig {
 
   applyPoseTransition(dt) {
     const transition = this.poseTransition;
-    if (!transition) return;
+    const drape = this.currentClip === 'drag' ? 1 : 0;
+    if (!transition) {
+      this.seatedDrape = drape;
+      return;
+    }
     transition.elapsed += Math.max(0, dt);
-    const alpha = smooth(clamp(transition.elapsed / 0.25, 0, 1));
+    const duration = this.currentClip === 'sleep' ? 0.72 : this.currentClip === 'thinking' ? 0.46 : 0.25;
+    const alpha = smooth(clamp(transition.elapsed / duration, 0, 1));
+    this.seatedDrape = lerp(transition.fromDrape, drape, alpha);
     for (const entry of transition.entries) {
       entry.targetRotation.copy(entry.node.quaternion);
       entry.targetPosition.copy(entry.node.position);
@@ -1882,7 +2028,6 @@ class PetRig {
     const clip = this.bakedClips[name];
     if (!clip) return false;
     this.beginPoseTransition();
-    this.mixer.stopAllAction();
     const action = this.mixer.clipAction(clip);
     action.reset();
     action.enabled = true;
@@ -1917,13 +2062,14 @@ class PetRig {
   stopClip() {
     if (!this.clipPlaying && !this.currentAction) return;
     this.beginPoseTransition();
-    this.mixer.stopAllAction();
     this.currentClip = null;
     this.currentAction = null;
     this.clipPlaying = false;
   }
 
   playOneShot(name) {
+    // A touch still produces its sound and particles without stealing the dance clip.
+    if (this.mode === 'dance') return;
     if (!this.playClip(name, false)) return;
     this.oneShotGeneration = (this.oneShotGeneration || 0) + 1;
     const generation = this.oneShotGeneration;
@@ -1965,6 +2111,7 @@ class PetRig {
   setState(state) {
     if (this.state === state) return;
     this.state = state;
+    if (state === 'thinking' || state === 'sleeping') this.walkDir = 0;
     if (state === 'sleeping') {
       this.gesture = null;
     }
@@ -1991,6 +2138,10 @@ class PetRig {
 // ---------------------------------------------------------------------------
 
 let rig = null;
+// The page is ready before the GLB has finished loading. Only replay the
+// latest state, so a fast reply cannot resurrect an earlier thinking pose.
+let pendingState = 'idle';
+let pendingTalking = false;
 let paused = false;
 let lastFrame = performance.now();
 const clock = new THREE.Clock();
@@ -2014,7 +2165,7 @@ function captureCanvas() {
 // 模型轮廓命中网格：把渲染 canvas 低采样成 alpha 网格回传原生层，交互层
 // 据此把头像矩形里的透明像素点击穿透给下层 App（修「面板盖住的按钮点不
 // 到」）。地影先隐藏再采样——影子不该算可点区域。返回 {cols, rows, bits}。
-function computeHitMask() {
+function computeHitMask(rendered = false) {
   try {
     if (!renderer || !canvas || !scene || !camera) return null;
     const cols = 36;
@@ -2023,15 +2174,48 @@ function computeHitMask() {
     if (c.width !== cols || c.height !== rows) { c.width = cols; c.height = rows; }
     const ctx = c.getContext('2d', { willReadFrequently: true });
     const wasShadow = shadow.visible;
-    shadow.visible = false;
-    renderer.render(scene, camera);
+    if (!rendered || wasShadow) {
+      shadow.visible = false;
+      renderer.render(scene, camera);
+      shadow.visible = wasShadow;
+    }
     ctx.clearRect(0, 0, cols, rows);
     ctx.drawImage(canvas, 0, 0, cols, rows);
-    shadow.visible = wasShadow;
     const data = ctx.getImageData(0, 0, cols, rows).data;
     let bits = '';
-    for (let i = 3; i < data.length; i += 4) bits += data[i] > 16 ? '1' : '0';
-    bridge.post('hitMask', { cols, rows, bits });
+    let topRow = -1;
+    let bottomRow = -1;
+    for (let i = 3; i < data.length; i += 4) {
+      const on = data[i] > 16 ? '1' : '0';
+      bits += on;
+      if (on === '1') {
+        const row = ((i - 3) / 4 / cols) | 0;
+        if (topRow < 0) topRow = row;
+        bottomRow = row;
+      }
+    }
+    window.__lastSilhouette = [topRow, bottomRow, rows];
+    if (rig && topRow >= 0) rig.noteSilhouette(topRow, bottomRow, rows);
+    // Resolve the wispy top of the hair more precisely than the click grid.
+    // Use the central band so an outstretched waving hand doesn't push text up.
+    const strip = window.__headStrip || (window.__headStrip = document.createElement('canvas'));
+    if (strip.width !== 80 || strip.height !== 240) { strip.width = 80; strip.height = 240; }
+    const scan = strip.getContext('2d', { willReadFrequently: true });
+    scan.clearRect(0, 0, 80, 240);
+    scan.drawImage(canvas, canvas.width * 0.24, 0, canvas.width * 0.52, canvas.height,
+                   0, 0, 80, 240);
+    const pixels = scan.getImageData(0, 0, 80, 240).data;
+    let headTop = topRow / rows;
+    for (let i = 3; i < pixels.length; i += 4) {
+      if (pixels[i] > 32) { headTop = Math.floor(i / 320) / 240; break; }
+    }
+    // Briefly sample faster while the head moves. Avoid repeated GPU
+    // readbacks at animation frequency for an idle desktop pet.
+    if (topRow >= 0 && Math.abs(headTop - lastHeadTop) > 0.008) {
+      followUntil = performance.now() + 550;
+    }
+    lastHeadTop = headTop;
+    bridge.post('hitMask', { cols, rows, bits, headTop });
     return { cols, rows, bits };
   } catch (error) {
     bridge.error(error);
@@ -2048,6 +2232,51 @@ function maskAscii(mask) {
   return lines.join('\n');
 }
 
+/// 取景自检：视口尺寸、canvas 缓冲、相机与模型包围盒的投影位置一起打印。
+/// 只在 ?geom=1 时启动，正常运行零开销。
+function startGeometryReport(petRig) {
+  const box = new THREE.Box3();
+  function report() {
+    try {
+      const canvas = document.getElementById('view');
+      if (!canvas || !petRig || !petRig.root) return;
+      box.setFromObject(petRig.root);
+      const top = box.max.clone().project(camera);
+      const bottom = box.min.clone().project(camera);
+      const pct = (ndcY) => +((1 - ndcY) * 50).toFixed(1);
+      bridge.log('GEOM ' + JSON.stringify({
+        inner: [window.innerWidth, window.innerHeight],
+        dpr: +window.devicePixelRatio.toFixed(2),
+        canvasCSS: [canvas.clientWidth, canvas.clientHeight],
+        buffer: [canvas.width, canvas.height],
+        rect: (function (r) {
+          return [+r.left.toFixed(1), +r.top.toFixed(1), +r.width.toFixed(1), +r.height.toFixed(1)];
+        })(canvas.getBoundingClientRect()),
+        cam: camera.position.toArray().map((n) => +n.toFixed(3)),
+        look: petRig.cameraLook.toArray().map((n) => +n.toFixed(3)),
+        goal: petRig.cameraGoal.toArray().map((n) => +n.toFixed(3)),
+        aspect: +camera.aspect.toFixed(4),
+        modelY: [+box.min.y.toFixed(3), +box.max.y.toFixed(3)],
+        modelX: [+box.min.x.toFixed(3), +box.max.x.toFixed(3)],
+        rootY: +petRig.root.position.y.toFixed(3),
+        ground: +petRig.groundOffset.toFixed(3),
+        scale: +petRig.root.scale.x.toFixed(3),
+        bindHeadTopY: petRig.bindHeadTopY,
+        bindWidth: petRig.bindWidth,
+        measured: [petRig.measuredWidth, petRig.measuredHeight],
+        topPct: pct(top.y),
+        bottomPct: pct(bottom.y),
+        fitPads: petRig.fitPadByState,
+        silhouette: window.__lastSilhouette || null,
+      }));
+    } catch (error) {
+      bridge.log('GEOM failed: ' + (error && error.message));
+    }
+  }
+  setTimeout(report, 400);
+  setInterval(report, 1500);
+}
+
 function finishLoading() {
   const veil = document.getElementById('veil');
   if (veil) {
@@ -2055,8 +2284,8 @@ function finishLoading() {
     setTimeout(() => veil.remove(), 700);
   }
   bridge.post('modelReady');
-  // 首份轮廓网格尽快回传（渲染循环的 800ms 节流随后接管）。
-  setTimeout(computeHitMask, 400);
+  // Sample the first visible frame in animate(), after drawing the loaded model.
+  lastMaskAt = -Infinity;
   window.__matePetDumpDiag = function () {
     try {
       const v = rig.vrm;
@@ -2482,7 +2711,7 @@ const BAKED_CLIP_NAMES = [
   'idle_01', 'idle_02', 'idle_03', 'idle_04',
   'happy', 'laugh', 'drag', 'shy',
   'dance_01', 'dance_02', 'dance_03', 'dance_04',
-  'sleep', 'walk_left', 'walk_right', 'hide', 'pose_01', 'intro', 'wave',
+  'sleep', 'thinking', 'walk_left', 'walk_right', 'hide', 'pose_01', 'intro', 'wave',
 ];
 
 loader.load(
@@ -2533,12 +2762,20 @@ loader.load(
       const probeState = params.get('state');
       if (probeState === 'dance') rig.play('dance');
       else if (probeState) rig.setState(probeState);
+      else {
+        rig.setState(pendingState);
+        rig.setTalking(pendingTalking);
+      }
       if (params.has('hairf')) rig.hairFactorOverride = parseFloat(params.get('hairf'));
       // 临时调试开关：宠物背面朝我，方便检查头发缩放/发帽覆盖。
       // 检查完把 PET_YAW_DEG 改回 0 即恢复正常朝向。
       const PET_YAW_DEG = 0;
       if (PET_YAW_DEG) rig.root.rotation.y = PET_YAW_DEG * Math.PI / 180;
       rig.resize();
+      // 取景自检（?geom=1，配合 MOPPET_PET_GEOM=1 调试）：把视口、相机、
+      // 模型包围盒一次性报回原生层。「头顶被裁」可能发生在相机、canvas
+      // 缓冲或宿主视图任何一层，只看截图分不出来，所以把数字打出来。
+      if (params.get('geom') === '1') startGeometryReport(rig);
       finishLoading();
     } catch (error) {
       showFallback('VRM 加载失败：' + (error.message || error));
@@ -2563,17 +2800,33 @@ loader.load(
 // ---------------------------------------------------------------------------
 
 let lastMaskAt = 0;
+let lastHeadTop = -1;
+let followUntil = 0;
 
 function animate() {
   requestAnimationFrame(animate);
   if (paused) { clock.getDelta(); return; }
   const now = performance.now();
   const dt = Math.min(0.05, Math.max(0.001, clock.getDelta()));
-  if (rig) rig.update(dt, now);
+  if (rig) {
+    // 自愈：窗口动画/显示切换里偶尔会漏掉 resize 事件，视口和相机 aspect
+    // 一旦脱节，模型就会被画大、头顶出画。每帧对一次尺寸，代价只有两次
+    // 布局尺寸读取（不触发布局重排）。
+    const cw = Math.round(canvas.clientWidth);
+    const ch = Math.round(canvas.clientHeight);
+    if (cw > 0 && ch > 0) {
+      const size = renderer.getSize(new THREE.Vector2());
+      if (Math.round(size.x) !== cw || Math.round(size.y) !== ch) rig.resize();
+    }
+    rig.update(dt, now);
+  }
   shadow.visible = SHOW_GROUND_SHADOW && !!rig;
   renderer.render(scene, camera);
-  // 800ms 节流刷新轮廓网格：摆动/呼吸/姿态漂移 ≤1 格，命中层有一格 padding 兜底。
-  if (now - lastMaskAt > 800) { lastMaskAt = now; computeHitMask(); }
+  // Reuse this rendered frame. A blank loading canvas must not become a hit mask.
+  if (rig && now - lastMaskAt > (now < followUntil ? 110 : 350)) {
+    lastMaskAt = now;
+    computeHitMask(true);
+  }
   lastFrame = now;
 }
 
@@ -2592,6 +2845,9 @@ window.addEventListener('resize', () => {
 // ---------------------------------------------------------------------------
 
 window.matePet = {
+  // 模块作用域里的函数不挂在 window 上，原生层的 evaluateJavaScript
+  // 需要这个显式入口来抓一帧当前画布（调试用）。
+  capture() { captureCanvas(); return true; },
   receive(message) {
     if (!message || !message.cmd) return;
     const cmd = message.cmd;
@@ -2621,7 +2877,11 @@ window.matePet = {
       audio.unlock();
       return;
     }
-    if (!rig) return;
+    if (!rig) {
+      if (cmd === 'setState') pendingState = String(value || 'idle');
+      if (cmd === 'setTalking') pendingTalking = !!value;
+      return;
+    }
 
     switch (cmd) {
       case 'setState':
@@ -2679,9 +2939,9 @@ window.matePet = {
             return true;
           });
           if (!hits.length) { bridge.post('hitTest', { id: value.id, hit: false, region: null }); return; }
-          const hips = rig.vrm.humanoid.getRawBoneNode('hips');
-          const waistY = hips ? hips.getWorldPosition(new THREE.Vector3()).y * 0.9 : 0.6;
-          const region = hits[0].point.y > waistY ? 'head' : 'body';
+          const neck = rig.vrm.humanoid.getRawBoneNode('neck');
+          const neckY = neck ? neck.getWorldPosition(new THREE.Vector3()).y : 1.15;
+          const region = hits[0].point.y > neckY ? 'head' : 'body';
           bridge.post('hitTest', { id: value.id, hit: true, region });
         } catch (e) {
           bridge.post('hitTest', { id: value.id, hit: false, region: null });

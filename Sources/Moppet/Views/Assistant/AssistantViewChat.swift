@@ -12,7 +12,10 @@ extension AssistantView {
     var displayError: String? { preview.map(\.lastError) ?? brain.lastError }
 
     var transcript: some View {
-        let history = AssistantHistoryProjection.chat(rows: displayRows)
+        // 时间轴投影与转录行同源（都只依赖 items）：由投影 store 一并产出并
+        // 缓存，body 里不再跑第二遍 chat 投影。
+        let history = projectionStore.chatHistory(
+            for: displayItems, isWorking: displayIsWorking)
         return AssistantHistoryScrollView(
             sessionID: store.currentSessionID ?? "chat-empty",
             coordinateSpace: "chat-transcript-scroll", bottomID: "brain-bottom",
@@ -22,7 +25,7 @@ extension AssistantView {
                 if showsWelcome {
                     assistantWelcome
                 } else {
-                    brainTranscript
+                    brainTranscript(history: history)
                 }
                 Color.clear.frame(height: 1).id("brain-bottom")
             }
@@ -60,7 +63,7 @@ extension AssistantView {
     }
 
     @ViewBuilder
-    private var brainTranscript: some View {
+    private func brainTranscript(history: AssistantHistoryProjection) -> some View {
         if preview == nil, !TaskLedger.shared.unacknowledged().isEmpty {
             taskInboxBanner
         }
@@ -73,7 +76,6 @@ extension AssistantView {
             if case .item(_, .message) = row.content { return true }
             return false
         })?.id
-        let history = AssistantHistoryProjection.chat(rows: rows)
         ForEach(rows) { row in
             transcriptRow(row, items: items, cardOnlyIndices: cardOnlyIndices)
                 .id(row.id)
@@ -221,12 +223,12 @@ extension AssistantView {
 
     @ViewBuilder
     private func userBubble(_ content: String, provenance: String?) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
+        VStack(alignment: .trailing, spacing: 4) {
             HStack(alignment: .firstTextBaseline, spacing: 7) {
+                Spacer(minLength: 8)
                 Text(PrototypeShell.text("You", "你"))
                     .font(Airi.caption2Font.weight(.medium))
                     .foregroundStyle(PrototypeShell.muted)
-                Spacer(minLength: 8)
             }
             HStack(alignment: .top, spacing: 8) {
                 Spacer(minLength: 64)
@@ -234,11 +236,10 @@ extension AssistantView {
                     Text(content)
                         .font(Airi.bodyFont)
                         .lineSpacing(2)   // R1：与助手正文行距策略一致
-                        // R2 柔和实心蓝：底色 primary600（深色模式是浅蓝），
+                        // 深色模式换用浅蓝底和深色文字，
                         // 文字随之切换——深色下浅蓝底 + 深蓝字，保证对比度。
                         .foregroundStyle(Airi.dynamicColor(light: "#FFFFFF", dark: "#1E3A8A"))
                         .textSelection(.enabled)
-                        .frame(maxWidth: Airi.bubbleMaxWidth, alignment: .leading)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 8)
                         .background(
@@ -246,8 +247,9 @@ extension AssistantView {
                             UnevenRoundedRectangle(topLeadingRadius: 12, bottomLeadingRadius: 12,
                                                    bottomTrailingRadius: 4, topTrailingRadius: 12,
                                                    style: .continuous)
-                                .fill(Airi.primary600)
+                                .fill(Airi.dynamicColor(light: "#285DA7", dark: "#B6D6FF"))
                         )
+                        .frame(maxWidth: Airi.bubbleMaxWidth, alignment: .trailing)
                 }
             }
             if let provenance, !provenance.isEmpty {
@@ -607,51 +609,30 @@ extension AssistantView {
             }
             .frame(width: 88, height: 88)
             .accessibilityHidden(true)
-            Text("\(PetIdentity.name) · \(PrototypeShell.text("Normal chat", "普通聊天"))")
-                .font(Airi.captionFont)
-                .foregroundStyle(PrototypeShell.muted)
-                .padding(.top, 10)
-            Text(PrototypeShell.text("What would you like to talk about?", "有什么想一起聊聊？"))
-                .font(.system(size: 24, weight: .semibold))
+            Text(PrototypeShell.text("How can I help?", "今天想聊点什么？"))
+                .font(.system(size: 23, weight: .semibold))
                 .foregroundStyle(PrototypeShell.ink)
-                .padding(.top, 9)
-            Text(PrototypeShell.text("Sort out questions, writing and plans.\nFiles and commands follow sandbox and approval settings.",
-                                     "理清问题、写作和安排工作。\n文件与命令遵循沙盒和审批设置。"))
+                .padding(.top, 12)
+            Text(PrototypeShell.text("Ask \(PetIdentity.name) to plan, write or explain a system metric.",
+                                     "让 \(PetIdentity.name) 帮你排计划、改文字，或读懂系统指标。"))
                 .font(Airi.bodyFont)
                 .foregroundStyle(PrototypeShell.muted)
                 .multilineTextAlignment(.center)
-                .lineSpacing(4)
-                .padding(.top, 10)
-            HStack(spacing: 8) {
-                ForEach(welcomeSuggestions, id: \.self) { prompt in
-                    Button {
-                        draft = prompt
-                        focusChatComposer()
-                    } label: {
-                        HStack(spacing: 14) {
-                            Text(prompt)
-                                .font(Airi.footnoteFont)
-                                .foregroundStyle(PrototypeShell.ink)
-                            PrototypeIcon(name: .arrow, size: 13)
-                                .foregroundStyle(PrototypeShell.muted)
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background(PrototypeShell.surface,
-                                    in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .strokeBorder(PrototypeShell.separator(increasedContrast: false), lineWidth: 1)
-                        }
-                    }
-                    .buttonStyle(.plain)
-                }
+                .padding(.top, 8)
+            AssistantSuggestions(prompts: welcomeSuggestions) { prompt in
+                draft = prompt
+                focusChatComposer()
             }
-            .padding(.top, 22)
+            .padding(.top, 20)
+            Text(PrototypeShell.text("File access and commands follow your sandbox and approval settings.",
+                                     "文件访问与命令执行遵循沙盒和审批设置。"))
+                .font(Airi.captionFont)
+                .foregroundStyle(PrototypeShell.muted)
+                .multilineTextAlignment(.center)
+                .padding(.top, 16)
         }
-            .frame(maxWidth: 560)
-            .padding(.horizontal, 16)
-
+        .frame(maxWidth: 560)
+        .padding(.horizontal, 16)
         .padding(.vertical, 20)
     }
 

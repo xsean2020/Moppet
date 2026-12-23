@@ -96,7 +96,8 @@ struct UninstallView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            PageHeader(title: L("Uninstall"), subtitle: L("Delete apps and sweep their leftovers"), onBack: onClose)
+            PageHeader(title: L("Uninstall"), subtitle: L("Delete apps and sweep their leftovers"),
+                       onBack: onClose, maxWidth: .infinity)
             Divider().overlay(Airi.neutral200.opacity(0.5))
             HStack(spacing: 0) {
                 // app list
@@ -133,7 +134,9 @@ struct UninstallView: View {
                         }
                     }
                 }
-                .frame(maxWidth: .infinity)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                .padding(.horizontal, 8)
+                .padding(.top, 6)
                 Divider()
                 // detail
                 detailPane
@@ -183,6 +186,12 @@ struct UninstallView: View {
             resumePendingAppManagementWork()
         }
         .task {
+            #if DEBUG
+            if MoppetApp.isOffscreenRenderProbe {
+                loading = false
+                return
+            }
+            #endif
             // Smoke seam only (see smokeDriveBatch): production never passes
             // apps in, so this branch never runs there.
             if let drive = smokeDriveBatch {
@@ -329,11 +338,12 @@ struct UninstallView: View {
                 } label: {
                     // Same condition the action uses — a partial selection
                     // used to read "Deselect all" while the click SELECTED all.
-                    Text(selectedApps.count == apps.count ? L("Deselect all") : L("Select all"))
+                    Text(!apps.isEmpty && selectedApps.count == apps.count ? L("Deselect all") : L("Select all"))
                         .font(Airi.caption2Font.weight(.medium))
                         .foregroundStyle(Airi.primary)
                 }
                 .buttonStyle(.plain)
+                .disabled(apps.isEmpty)
                 Spacer()
                 if let progress = sizingProgress {
                     HStack(spacing: 8) {
@@ -677,10 +687,9 @@ struct UninstallView: View {
                         }
                     }
                 } else {
-                    Text(L("Select an app to see its leftovers."))
-                        .font(Airi.captionFont)
-                        .foregroundStyle(Airi.neutral500)
-                        .padding(.top, 40)
+                    EmptyStateCard(icon: "square.stack.3d.up",
+                                   title: L("Select an app to see its leftovers."))
+                        .padding(.top, 4)
                 }
             }
             .padding(Airi.space3)

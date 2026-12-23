@@ -58,7 +58,7 @@ struct ProbeSwitch: View {
 @MainActor
 enum PageRenderProbe {
 
-    static let supportedPages = "home|dashboard|chat|assistant|assistant-sidebar-check|assistant-separation-check|assistant-card-selected|assistant-work-empty|assistant-workspace|assistant-directory|assistant-inspector|assistant-project-skills|assistant-task-result|assistant-task-transcript|assistant-capabilities|assistant-capsule-progress|assistant-capsule-directory|assistant-capsule-ended|assistant-capsule-single|skillsmcp|chat-history|chat-capabilities-panel|assistant-work-history|assistant-history-check|chat-conversation|assistant-conversation|assistant-thinking|assistant-stopped|chat-activity|chat-activity-results|chat-retrieval|assistant-tasks|analyze|analyze-deleting|clean|optimize|status|network|spacehogs|startup|settings|settings-model-context|tasks|pet-bubble"
+    static let supportedPages = "home|dashboard|chat|assistant|assistant-sidebar-check|assistant-separation-check|assistant-card-selected|assistant-work-empty|assistant-workspace|assistant-directory|assistant-inspector|assistant-project-skills|assistant-task-result|assistant-task-transcript|assistant-capabilities|assistant-capsule-progress|assistant-capsule-directory|assistant-capsule-ended|assistant-capsule-single|skillsmcp|chat-history|chat-capabilities-panel|assistant-work-history|assistant-history-check|chat-conversation|assistant-conversation|assistant-thinking|assistant-stopped|chat-activity|chat-activity-results|chat-retrieval|assistant-tasks|analyze|analyze-deleting|clean|uninstall|orphans|purge|largefiles|slim|history|optimize|status|network|spacehogs|startup|settings|settings-ai|settings-growth|settings-data|settings-about|settings-model-context|tasks|pet-bubble|pet-ui|home-window"
 
     /// Chat is a separate 900pt window in MoppetApp, not a sidebar route.
     static func isAssistantPage(_ page: String) -> Bool {
@@ -350,7 +350,7 @@ enum PageRenderProbe {
             #else
             unavailableFixture(page)
             #endif
-        case "tasks":
+        case "tasks", "assistant-tasks":
             // 任务记录页：隔离存储里种子两条会话 + 若干账本记录（含成功/失败/
             // 未完成），只读渲染，不碰真实 ~/.moppet。
             #if DEBUG
@@ -360,6 +360,27 @@ enum PageRenderProbe {
             #else
             unavailableFixture(page)
             #endif
+        case "palette":
+            // 命令面板：分组、选中态、快捷键提示在一张图里。
+            return AnyView(CommandPalettePreview())
+        #if DEBUG
+        case "pet-ui":
+            return AnyView(VStack(spacing: 32) {
+                PetBubbleCard(message: "嗨！我是 Zome，今天有什么想一起做的？",
+                              width: 300, maxHeight: 140)
+                QuickChatInputView()
+            }.frame(maxWidth: .infinity, maxHeight: .infinity))
+        case "home-window":
+            // The normal startup path installs this before presenting the sidebar.
+            ScrollbarTuner.install()
+            let home = makeRoot(page: "home", expandFirst: false)
+            return AnyView(HStack(spacing: 0) {
+                SidebarPanel(route: .constant(.dashboard))
+                    .frame(width: 218)
+                    .background(.ultraThinMaterial)
+                home
+            })
+        #endif
         case "pet-bubble":
             // Desktop speech bubble over a split wallpaper (light | dark):
             // contrast, corner softness and the error badge in one shot.
@@ -373,6 +394,14 @@ enum PageRenderProbe {
             #else
             unavailableFixture(page)
             #endif
+        #if DEBUG
+        case "uninstall": return AnyView(UninstallView())
+        case "orphans": return AnyView(OrphansView())
+        case "purge": return AnyView(PurgeView())
+        case "largefiles": return AnyView(LargeFilesView())
+        case "slim": return AnyView(SlimView())
+        case "history": return AnyView(HistoryView())
+        #endif
         case "optimize":
             return AnyView(OptimizeView())
         case "status":
@@ -401,8 +430,13 @@ enum PageRenderProbe {
             #else
             unavailableFixture(page)
             #endif
-        case "settings":
-            return AnyView(SettingsView())
+        case "settings", "settings-ai", "settings-growth", "settings-data", "settings-about":
+            #if DEBUG
+            _ = AssistantPreviewFixtures.prepareIsolatedStores()
+            return AnyView(SettingsView.previewSection(String(page.dropFirst("settings-".count))))
+            #else
+            unavailableFixture(page)
+            #endif
         default:
             FileHandle.standardError.write(
                 Data("probe-render: unknown page '\(page)' — use \(supportedPages)\n".utf8))
@@ -420,6 +454,15 @@ enum PageRenderProbe {
     static func render(_ root: AnyView, outputPath: String, appearance: String,
                        width: CGFloat, height: CGFloat) {
         ProbeRendering.enabled = true   // NSSwitch paints no ON fill offscreen
+        // `MOPPET_PROBE_DESK=1` 把页面叠在一张合成的「桌面」上再渲染。真实窗口
+        // 是透明窗口 + vibrancy，卡片填充只有 0.78–0.92 的白（浅色）/ 0.76–0.82
+        // 的深灰（深色），纯白或纯黑底上这些半透明表面会糊成一片，截图看起来
+        // 比实际更平。叠一张明暗渐变的桌面后，卡片层次、描边和投影才和用户看到
+        // 的一致。
+        var root = root
+        if ProcessInfo.processInfo.environment["MOPPET_PROBE_DESK"] == "1" {
+            root = AnyView(ZStack { ProbeDeskBackdrop(dark: appearance != "light"); root })
+        }
         let size = NSSize(width: width, height: max(600, height))
         let window = NSWindow(
             contentRect: NSRect(origin: .zero, size: size),
@@ -495,12 +538,19 @@ enum WindowRenderProbe {
         case "home", "dashboard": route = .dashboard
         case "analyze", "analyze-deleting": route = .analyze
         case "clean": route = .clean
+        case "uninstall": route = .uninstall
+        case "orphans": route = .orphans
+        case "purge": route = .purge
+        case "largefiles": route = .largeFiles
+        case "slim": route = .slim
+        case "history": route = .history
+        case "tasks": route = .tasks
         case "optimize": route = .optimize
         case "status": route = .status
         case "network": route = .network
         case "spacehogs": route = .hogs
         case "startup": route = .startup
-        case "settings", "settings-model-context": route = .settings
+        case "settings", "settings-ai", "settings-growth", "settings-data", "settings-about", "settings-model-context": route = .settings
         case "skillsmcp": route = .skillsMcp
         default:
             FileHandle.standardError.write(
@@ -521,7 +571,8 @@ enum WindowRenderProbe {
                         .frame(width: sidebarWidth)
                     Divider()
                     ZStack {
-                        Airi.pageBackground
+                        PrototypeShell.canvas.opacity(0.42)
+                        AiriGlowBackdrop()
                         root
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -541,7 +592,7 @@ enum WindowRenderProbe {
 private struct PetBubblePreview: View {
     private let error = "✗ Required context exceeds the input budget (13441 > 5735); "
         + "shorten the submission or use a larger context window."
-    private let short = "嗨！我是 Zome ✨ 点我聊天 · 双击开完整窗口"
+    private let short = String(format: L("Hi, I’m %@. Right-click to play!"), "Zome")
     private let answer = """
         **最快的办法**是直接用 `swift run Moppet` 启动：
 
@@ -551,10 +602,10 @@ private struct PetBubblePreview: View {
         """
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 22) {
-            PetBubbleCard(message: error, width: 460, maxHeight: 220)
-            PetBubbleCard(message: short, width: 300, maxHeight: 140)
-            PetBubbleCard(message: answer, width: 460, maxHeight: 240)
+        VStack(spacing: 22) {
+            PetBubbleCard(message: error, width: PetView.bubbleWidth(for: error, maxWidth: 248), maxHeight: 220)
+            PetBubbleCard(message: short, width: PetView.bubbleWidth(for: short, maxWidth: 332), maxHeight: 140)
+            PetBubbleCard(message: answer, width: PetView.bubbleWidth(for: answer, maxWidth: 332), maxHeight: 240)
         }
         .padding(40)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -564,5 +615,32 @@ private struct PetBubblePreview: View {
                 Color(nsColor: NSColor(hex: "#0C2A37"))
             }
         )
+    }
+}
+
+/// `MOPPET_PROBE_DESK=1` 用的合成桌面：一片柔和的斜向渐变 + 两团柔光，
+/// 明度跨度足够让半透明卡片读得出层次，又不至于花到干扰对排版的判断。
+private struct ProbeDeskBackdrop: View {
+    let dark: Bool
+
+    var body: some View {
+        ZStack {
+            LinearGradient(
+                colors: dark
+                    ? [Color(nsColor: NSColor(hex: "#101A22")),
+                       Color(nsColor: NSColor(hex: "#1B2A33"))]
+                    : [Color(nsColor: NSColor(hex: "#E8EDF2")),
+                       Color(nsColor: NSColor(hex: "#F7F4EF"))],
+                startPoint: .topLeading, endPoint: .bottomTrailing)
+            RadialGradient(
+                colors: [Color(nsColor: NSColor(hex: dark ? "#20566B" : "#CFE3F5")).opacity(0.55),
+                         .clear],
+                center: .topTrailing, startRadius: 8, endRadius: 520)
+            RadialGradient(
+                colors: [Color(nsColor: NSColor(hex: dark ? "#3B2F55" : "#F6DFC8")).opacity(0.45),
+                         .clear],
+                center: .bottomLeading, startRadius: 4, endRadius: 560)
+        }
+        .ignoresSafeArea()
     }
 }

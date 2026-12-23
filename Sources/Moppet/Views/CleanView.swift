@@ -465,17 +465,50 @@ struct CleanView: View {
         })
     }
 
-    private var visibleReviewSections: [CleanViewModel.SectionState] {
-        viewModel.reviewSections
-            .filter { reviewSectionFilter == "all" || $0.id == reviewSectionFilter }
-            .filter { !visibleReviewItems(in: $0).isEmpty }
+    /// One row of the review list: a section plus the items/findings that
+    /// survive the current query, section filter and sort.
+    private struct ReviewSectionRows: Identifiable {
+        let section: CleanViewModel.SectionState
+        let items: [(item: CleanViewModel.ItemState, findings: [Finding])]
+        var id: String { section.id }
     }
 
-    private func visibleReviewItems(in section: CleanViewModel.SectionState)
+    /// The whole review presentation, built ONCE per body evaluation.
+    ///
+    /// PERF: this list can hold thousands of findings, and the surrounding
+    /// pieces (`reviewToolbar`, `reviewFilterStatus`, `reviewBottomBar`) each
+    /// read their own `visibleReview*` property. Every one of those properties
+    /// re-ran the full filter + sort over every section, so a single pass over
+    /// the page filtered and sorted the whole finding set about six times —
+    /// and the search field triggers a pass per keystroke. Building it once
+    /// and handing the result down keeps that at exactly one pass.
+    private struct ReviewPresentation {
+        let sections: [ReviewSectionRows]
+        /// Findings currently on screen — what "select all/deselect all" acts on.
+        let visibleFindingIDs: Set<String>
+        var isEmpty: Bool { sections.isEmpty }
+    }
+
+    private func reviewPresentation() -> ReviewPresentation {
+        let query = reviewQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        var sections: [ReviewSectionRows] = []
+        var visibleIDs: Set<String> = []
+        for section in viewModel.reviewSections
+        where reviewSectionFilter == "all" || section.id == reviewSectionFilter {
+            let items = visibleReviewItems(in: section, query: query)
+            guard !items.isEmpty else { continue }
+            sections.append(ReviewSectionRows(section: section, items: items))
+            for entry in items { visibleIDs.formUnion(entry.findings.map(\.id)) }
+        }
+        return ReviewPresentation(sections: sections, visibleFindingIDs: visibleIDs)
+    }
+
+    /// Per-section worker for `reviewPresentation()`. The trimmed query is
+    /// passed in so it is not re-trimmed for every item.
+    private func visibleReviewItems(in section: CleanViewModel.SectionState, query: String)
         -> [(item: CleanViewModel.ItemState, findings: [Finding])] {
         section.items.compactMap { itemState in
             guard itemState.selected, itemState.findingCount > 0 else { return nil }
-            let query = reviewQuery.trimmingCharacters(in: .whitespacesAndNewlines)
             let allFindings = itemState.result?.findings ?? []
             let itemMatches = query.isEmpty
                 || [itemState.item.name, itemState.item.detail, itemState.item.pattern]
@@ -496,13 +529,8 @@ struct CleanView: View {
         }
     }
 
-    private var visibleReviewFindingIDs: Set<String> {
-        Set(visibleReviewSections.flatMap { visibleReviewItems(in: $0).flatMap(\.findings) }.map(\.id))
-    }
-
-    private var hiddenSelectedFindingCount: Int {
-        let visible = visibleReviewFindingIDs
-        return viewModel.selectedFindings.filter { !visible.contains($0.id) }.count
+    private func hiddenSelectedFindingCount(visible: Set<String>) -> Int {
+        viewModel.selectedFindings.filter { !visible.contains($0.id) }.count
     }
 
     /// Dialog/sheet summary for a CONFIRMED list — the distinct item names
@@ -561,11 +589,7 @@ struct CleanView: View {
                         .frame(maxWidth: .infinity)
                         .padding(.top, 2)
                 }
-                .padding(.horizontal, Airi.space4)
-                .padding(.top, Airi.space3)
-                .padding(.bottom, Airi.space4)
-                .frame(maxWidth: 720)
-                .frame(maxWidth: .infinity)
+                .pageColumn()
             }
             configureBar
         }
@@ -991,15 +1015,16 @@ struct CleanView: View {
     // MARK: - Review
 
     private var reviewPhase: some View {
-        VStack(spacing: 0) {
+        let presentation = reviewPresentation()
+        return VStack(spacing: 0) {
             ScrollView {
-                VStack(spacing: Airi.space3) {
+                LazyVStack(spacing: Airi.space3) {
                     totalBanner
-                    reviewToolbar
+                    reviewToolbar(visibleFindingIDs: presentation.visibleFindingIDs)
                     if !reviewQuery.isEmpty || reviewSectionFilter != "all" {
-                        reviewFilterStatus
+                        reviewFilterStatus(visibleCount: presentation.visibleFindingIDs.count)
                     }
-                    if visibleReviewSections.isEmpty {
+                    if presentation.isEmpty {
                         EmptyStateCard(
                             icon: "line.3.horizontal.decrease.circle",
                             title: CleanViewCopy.text("No findings match these filters"),
@@ -1008,90 +1033,64 @@ struct CleanView: View {
                                 clearReviewFilters()
                             }
                     } else {
-                        ForEach(visibleReviewSections) { section in
-                            reviewSection(section, items: visibleReviewItems(in: section))
+                        ForEach(presentation.sections) { rows in
+                            reviewSection(rows.section, items: rows.items)
                         }
                     }
                 }
-                .padding(Airi.space4)
-                .frame(maxWidth: 840)
-                .frame(maxWidth: .infinity)
+                .pageColumn()
             }
-            reviewBottomBar
+            reviewBottomBar(visibleFindingIDs: presentation.visibleFindingIDs)
         }
     }
 
-    private var reviewToolbar: some View {
-        SettingsCard(padding: 12) {
+    private func reviewToolbar(visibleFindingIDs: Set<String>) -> some View {
+        // 类别下拉只列「仍有选中项」的类别——与上方 reviewPresentation 的
+        // 过滤条件保持一致，免得选了某一类却一条也匹配不到。
+        var sectionOptions: [AiriMenuOption<String>] = [
+            AiriMenuOption(value: "all", label: CleanViewCopy.text("All categories"))
+        ]
+        sectionOptions += viewModel.reviewSections
+            .filter { selectedReviewSectionIDs.contains($0.id) }
+            .map { AiriMenuOption(value: $0.id,
+                                 label: CleanViewCopy.text($0.section.title)) }
+        let sortOptions: [AiriMenuOption<ReviewSort>] = [
+            AiriMenuOption(value: .size, label: CleanViewCopy.text("Largest first")),
+            AiriMenuOption(value: .name, label: CleanViewCopy.text("Path name"))
+        ]
+        let disabled = visibleFindingIDs.isEmpty
+        return SettingsCard(padding: 12) {
+            AiriSearchField(
+                placeholder: CleanViewCopy.text("Search names or paths"),
+                text: $reviewQuery,
+                accessibilityLabel: CleanViewCopy.text("Search names or paths"))
             HStack(spacing: Airi.space2) {
-                Image(systemName: "magnifyingglass")
-                    .foregroundStyle(Airi.neutral500)
-                TextField(CleanViewCopy.text("Search names or paths"), text: $reviewQuery)
-                    .textFieldStyle(.plain)
-                    .font(Airi.bodyFont)
-                    .accessibilityLabel(CleanViewCopy.text("Search names or paths"))
-                if !reviewQuery.isEmpty {
-                    Button {
-                        reviewQuery = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill").foregroundStyle(Airi.neutral500)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(L("Clear"))
-                }
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-            .background(Airi.neutral100.opacity(0.72), in: RoundedRectangle(cornerRadius: 8))
-            HStack(spacing: Airi.space2) {
-                Picker(CleanViewCopy.text("All categories"), selection: $reviewSectionFilter) {
-                    Text(CleanViewCopy.text("All categories")).tag("all")
-                    ForEach(viewModel.reviewSections.filter { selectedReviewSectionIDs.contains($0.id) }) { section in
-                        Text(CleanViewCopy.text(section.section.title)).tag(section.id)
-                    }
-                }
-                .labelsHidden()
-                .frame(maxWidth: 220)
-                .accessibilityLabel(CleanViewCopy.text("All categories"))
-
-                Picker(CleanViewCopy.text("Sort findings"), selection: $reviewSort) {
-                    Text(CleanViewCopy.text("Largest first")).tag(ReviewSort.size)
-                    Text(CleanViewCopy.text("Path name")).tag(ReviewSort.name)
-                }
-                .labelsHidden()
-                .frame(maxWidth: 170)
-                .accessibilityLabel(CleanViewCopy.text("Sort findings"))
-                Spacer(minLength: 0)
-                Button {
+                AiriMenuChip(icon: "line.3.horizontal.decrease",
+                             options: sectionOptions,
+                             selection: $reviewSectionFilter,
+                             accessibilityTitle: CleanViewCopy.text("All categories"))
+                AiriMenuChip(icon: "arrow.up.arrow.down",
+                             options: sortOptions,
+                             selection: $reviewSort,
+                             accessibilityTitle: CleanViewCopy.text("Sort findings"))
+                Spacer(minLength: Airi.space2)
+                AiriButton(title: L("Select all"), icon: "checkmark.circle",
+                           variant: .ghost, disabled: disabled) {
                     setVisibleFindingsSelected(true)
-                } label: {
-                    Label(L("Select all"), systemImage: "checkmark.circle")
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 4)
-                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.borderless)
-                .disabled(visibleReviewFindingIDs.isEmpty)
-                Button {
+                AiriButton(title: L("Deselect all"), icon: "circle",
+                           variant: .ghost, disabled: disabled) {
                     setVisibleFindingsSelected(false)
-                } label: {
-                    Label(L("Deselect all"), systemImage: "circle")
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 4)
-                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.borderless)
-                .disabled(visibleReviewFindingIDs.isEmpty)
             }
-            .font(Airi.caption2Font)
         }
     }
 
-    private var reviewFilterStatus: some View {
+    private func reviewFilterStatus(visibleCount: Int) -> some View {
         HStack(spacing: Airi.space2) {
             Image(systemName: "info.circle")
             Text(String(format: CleanViewCopy.text("Showing %lld of %lld items"),
-                        visibleReviewFindingIDs.count, viewModel.reviewCount))
+                        visibleCount, viewModel.reviewCount))
                 .monospacedDigit()
             Spacer(minLength: 0)
             Text(CleanViewCopy.text("Search filters do not change your selection."))
@@ -1108,8 +1107,8 @@ struct CleanView: View {
     }
 
     private func setVisibleFindingsSelected(_ selected: Bool) {
-        for section in visibleReviewSections {
-            for (itemState, findings) in visibleReviewItems(in: section) {
+        for rows in reviewPresentation().sections {
+            for (itemState, findings) in rows.items {
                 let visibleIDs = Set(findings.map(\.id))
                 if selected {
                     itemState.excludedFindings.subtract(visibleIDs)
@@ -1120,10 +1119,11 @@ struct CleanView: View {
         }
     }
 
-    private var reviewBottomBar: some View {
+    private func reviewBottomBar(visibleFindingIDs: Set<String>) -> some View {
         let findings = viewModel.selectedFindings
         let permanent = findings.filter { cleanItem(for: $0.itemID)?.mode == .permanent }
         let trash = findings.filter { cleanItem(for: $0.itemID)?.mode == .trash }
+        let hiddenCount = hiddenSelectedFindingCount(visible: visibleFindingIDs)
         return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: Airi.space3) {
                 VStack(alignment: .leading, spacing: 3) {
@@ -1156,9 +1156,10 @@ struct CleanView: View {
                 }
                 .disabled(findings.isEmpty)
             }
-            if hiddenSelectedFindingCount > 0 {
+            if hiddenCount > 0 {
                 Label(String(format: CleanViewCopy.text("%lld selected paths are hidden by the current filters."),
-                             hiddenSelectedFindingCount), systemImage: "line.3.horizontal.decrease.circle")
+                             hiddenCount),
+                      systemImage: "line.3.horizontal.decrease.circle")
                     .font(Airi.caption2Font)
                     .foregroundStyle(Airi.neutral500)
                     .accessibilityElement(children: .combine)
@@ -1441,9 +1442,7 @@ struct CleanView: View {
                         }
                     }
                 }
-                .padding(Airi.space4)
-                .frame(maxWidth: 720)
-                .frame(maxWidth: .infinity)
+                .pageColumn()
             }
             // Rows scroll under the bar so the glass refracts real content;
             // `safeAreaInset` keeps the last row clear of it.

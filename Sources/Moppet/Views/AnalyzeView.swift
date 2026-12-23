@@ -250,7 +250,7 @@ struct AnalyzeView: View {
         VStack(spacing: 0) {
             PageHeader(title: L("Analyze"),
                        subtitle: L("Expand folders to size them — tick paths to delete"),
-                       onBack: onClose.map { close in { close() } })
+                       onBack: onClose.map { close in { close() } }, maxWidth: .infinity)
             Divider().overlay(Airi.neutral200.opacity(0.5))
             // Never stack two rings: the first-scan ring and the delete ring
             // would sit on top of each other.
@@ -432,57 +432,34 @@ struct AnalyzeView: View {
 
     private var resultToolbar: some View {
         HStack(spacing: 8) {
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .foregroundStyle(Airi.neutral500)
-                TextField(analyzeText("Search name or path", chinese: "搜索名称或路径"), text: $searchText)
-                    .textFieldStyle(.plain)
-                    .accessibilityLabel(analyzeText("Search name or path", chinese: "搜索名称或路径"))
-                if !searchText.isEmpty {
-                    Button { searchText = "" } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(Airi.neutral500)
-                    }
-                    .buttonStyle(.plain)
-                    .help(analyzeText("Clear search", chinese: "清除搜索"))
-                }
-            }
-            .padding(.horizontal, 9)
-            .frame(minHeight: 30)
-            .background(Airi.neutral50)
-            .clipShape(RoundedRectangle(cornerRadius: Airi.radiusControl))
-            .overlay(RoundedRectangle(cornerRadius: Airi.radiusControl)
-                .stroke(Airi.neutral200, lineWidth: 1))
+            AiriSearchField(placeholder: analyzeText("Search name or path", chinese: "搜索名称或路径"),
+                            text: $searchText,
+                            accessibilityLabel: analyzeText("Search name or path", chinese: "搜索名称或路径"))
 
-            Picker(analyzeText("Item type", chinese: "项目类型"), selection: $entryFilter) {
-                ForEach(EntryFilter.allCases) { filter in
-                    Text(filter.title).tag(filter)
-                }
-            }
-            .labelsHidden()
-            .pickerStyle(.menu)
-            .frame(minWidth: 105)
-            .help(analyzeText("Filter this layer by item type", chinese: "按项目类型筛选当前层"))
+            AiriMenuChip(icon: "line.3.horizontal.decrease",
+                         options: EntryFilter.allCases.map {
+                             AiriMenuOption(value: $0, label: $0.title)
+                         },
+                         selection: $entryFilter,
+                         accessibilityTitle: analyzeText("Item type", chinese: "项目类型"))
+                .help(analyzeText("Filter this layer by item type", chinese: "按项目类型筛选当前层"))
 
-            Picker(analyzeText("Sort results", chinese: "排序结果"), selection: $sortOrder) {
-                ForEach(EntrySortOrder.allCases) { order in
-                    Text(order.title).tag(order)
-                }
-            }
-            .labelsHidden()
-            .pickerStyle(.menu)
-            .frame(minWidth: 145)
-            .help(analyzeText("Sort visible results", chinese: "排列当前可见结果"))
+            AiriMenuChip(icon: "arrow.up.arrow.down",
+                         options: EntrySortOrder.allCases.map {
+                             AiriMenuOption(value: $0, label: $0.title)
+                         },
+                         selection: $sortOrder,
+                         accessibilityTitle: analyzeText("Sort results", chinese: "排序结果"))
+                .help(analyzeText("Sort visible results", chinese: "排列当前可见结果"))
 
-            Button(action: toggleVisibleSelection) {
-                Label(allVisibleChildrenSelected
-                      ? analyzeText("Deselect visible", chinese: "取消选中可见项")
-                      : analyzeText("Select visible", chinese: "选中可见项"),
-                      systemImage: allVisibleChildrenSelected ? "checkmark.circle.fill" : "circle")
-                    .font(Airi.captionFont.weight(.medium))
+            AiriButton(title: allVisibleChildrenSelected
+                       ? analyzeText("Deselect visible", chinese: "取消选中可见项")
+                       : analyzeText("Select visible", chinese: "选中可见项"),
+                       icon: allVisibleChildrenSelected ? "checkmark.circle.fill" : "circle",
+                       variant: .ghost,
+                       disabled: visibleChildren.isEmpty || deleteProgress != nil) {
+                toggleVisibleSelection()
             }
-            .buttonStyle(.plain)
-            .disabled(visibleChildren.isEmpty || deleteProgress != nil)
             .help(analyzeText("Selection applies only to the visible results; other layers stay selected.",
                               chinese: "仅选择当前可见结果；其他层的选择会保留。"))
 
@@ -1346,9 +1323,19 @@ private struct BubbleChart: View {
                 }
                 .frame(width: d, height: d)
                 .background(
-                    // One solid accent fill. The deeper action blue keeps
-                    // white labels above 4.5:1; the pale tint failed contrast.
+                    // 底色仍是那个深一点的动作蓝（白字在 #2469CA 上才过 4.5:1），
+                    // 上面叠一团偏移的白色柔光：一整片同色圆盘只有「大小」一个
+                    // 信息，带一点受光方向才有球体的重量感，也不会把白字压淡。
                     Circle().fill(Airi.actionBlue)
+                        .overlay(
+                            Circle().fill(
+                                RadialGradient(
+                                    colors: [Color.white.opacity(0.22), .clear],
+                                    center: UnitPoint(x: 0.30, y: 0.24),
+                                    startRadius: 1,
+                                    endRadius: max(12, d * 0.72)))
+                                .allowsHitTesting(false)
+                        )
                         .brightness(hovering ? 0.06 : 0)
                         .overlay(Circle().strokeBorder(
                             isSelected ? Color.white.opacity(0.95)

@@ -1,15 +1,7 @@
 import SwiftUI
 
-/// Liquid Glass for Moppet's *functional* layer — the bars and floating
-/// controls that sit above content. Cards, rows and transcript text stay
-/// material-free on purpose: glass belongs to chrome, and glassing content
-/// removes the depth the material is supposed to express.
-///
-/// Every call site goes through one of the modifiers below, so the version
-/// split lives here exactly once instead of being scattered through view
-/// bodies. Below macOS 26 the fallback is the Material ladder this app
-/// already shipped (`.ultraThinMaterial` + its hairline), not a decorated
-/// imitation of glass.
+/// Floating controls use regular glass. The dashboard uses clear glass
+/// beneath its tinted cards. Scrolling lists use a lightweight gradient.
 enum AiriGlass {
     /// macOS 26 "Tahoe" and later render Liquid Glass. Same runtime check as
     /// `OSCompat.usesLiquidGlass`, kept separate so a glass decision never
@@ -35,6 +27,9 @@ private struct GlassPanelModifier: ViewModifier {
         if #available(macOS 26.0, *) {
             content
                 .glassEffect(glass, in: .rect(cornerRadius: cornerRadius))
+                .overlay {
+                    if showsGlass { AiriLensEdge(radius: cornerRadius, strength: 0.58) }
+                }
         } else {
             content
                 .background {
@@ -115,7 +110,7 @@ private struct FloatingGlassBarModifier: ViewModifier {
     func body(content: Content) -> some View {
         Group {
             if #available(macOS 26.0, *) {
-                content.glassEffect(.regular, in: .rect(cornerRadius: cornerRadius))
+                content.airiGlassPanel(cornerRadius: cornerRadius)
             } else {
                 content.background {
                     RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
@@ -130,44 +125,69 @@ private struct FloatingGlassBarModifier: ViewModifier {
     }
 }
 
-// MARK: - Page backdrop
+// MARK: - Window light
 
-/// A very low-contrast two-source wash behind page content.
-///
-/// This is not decoration, and it is not "glassmorphism". Glass refracts what is
-/// behind it: over a single flat colour the material renders correctly and reads
-/// as a plain tint, so a window whose whole content area is one system colour
-/// gets nothing out of it. Two off-axis glows at ~5–8% give the material a
-/// gradient to bend and give the page depth, while staying far below the level
-/// where they would compete with content.
-///
-/// Transparent by default so it can sit in front of window vibrancy instead of
-/// replacing it.
+/// Colours sampled across the window and its floating controls.
+enum MoppetGlass {
+    static let ink = Airi.dynamicColor(light: "#305D90", dark: "#A1C6F5")
+    static let silver = Airi.dynamicColor(light: "#DBE8F8", dark: "#1B273B")
+    static let pearl = Airi.dynamicColor(light: "#F5F9FE", dark: "#131B29")
+    static let sky = Airi.dynamicColor(light: "#CBE7F8", dark: "#1C354B")
+    static let button = Airi.dynamicColor(light: "#2968B5", dark: "#396FB5")
+}
+
 struct AiriGlowBackdrop: View {
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceTransparency) private var opaque
     @Environment(\.colorSchemeContrast) private var contrast
 
-    private var isDark: Bool { colorScheme == .dark }
-
     var body: some View {
-        // Reduced transparency / increased contrast: no wash. These users asked
-        // for fewer translucent layers, and a glow they cannot see through is
-        // just a tint.
-        if reduceTransparency || contrast == .increased {
-            Color.clear
+        let night = scheme == .dark
+        if opaque || contrast == .increased {
+            PrototypeShell.canvas
         } else {
             ZStack {
-                RadialGradient(
-                    colors: [Airi.primary.opacity(isDark ? 0.10 : 0.07), .clear],
-                    center: UnitPoint(x: 0.12, y: -0.05),
-                    startRadius: 0, endRadius: 620)
-                RadialGradient(
-                    colors: [Airi.chartPurple.opacity(isDark ? 0.07 : 0.045), .clear],
-                    center: UnitPoint(x: 1.02, y: 1.05),
-                    startRadius: 0, endRadius: 720)
+                LinearGradient(colors: [MoppetGlass.pearl,
+                                        Airi.dynamicColor(light: "#EBF2FA", dark: "#182333")],
+                               startPoint: .topLeading, endPoint: .bottomTrailing)
+                RadialGradient(colors: [MoppetGlass.sky.opacity(night ? 0.42 : 0.50), .clear],
+                               center: .topTrailing, startRadius: 0, endRadius: 420)
             }
+            .ignoresSafeArea()
             .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
+    }
+}
+
+/// Reflections are drawn on the material only, never on the text or hit region.
+struct AiriLensEdge: View {
+    var radius: CGFloat
+    var strength: Double = 1
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var opaque
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        let night = scheme == .dark
+        if !opaque && contrast != .increased {
+            ZStack {
+                shape.strokeBorder(
+                    LinearGradient(stops: [
+                        .init(color: .white.opacity(night ? 0.30 : 0.82), location: 0),
+                        .init(color: .white.opacity(night ? 0.13 : 0.57), location: 0.34),
+                        .init(color: .white.opacity(0.06), location: 0.66),
+                        .init(color: .white.opacity(night ? 0.19 : 0.60), location: 1)
+                    ], startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 0.85)
+                shape.inset(by: 1).strokeBorder(
+                    LinearGradient(colors: [.white.opacity(night ? 0.09 : 0.38), .clear,
+                                            .black.opacity(night ? 0.17 : 0.055)],
+                                   startPoint: .top, endPoint: .bottom), lineWidth: 1.6)
+            }
+            .opacity(strength)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
         }
     }
 }
@@ -189,8 +209,7 @@ extension View {
 
     /// Rounded floating surface.
     ///
-    /// Do not add a stroke or shadow on top of this: the system owns the
-    /// glass edge, and hand-added chrome does not adapt to Increase Contrast.
+    /// Edge reflections adapt to Increase Contrast and Reduce Transparency.
     func airiGlassPanel(cornerRadius: CGFloat,
                         tint: Color? = nil,
                         interactive: Bool = false,

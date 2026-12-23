@@ -72,6 +72,51 @@ enum Airi {
         light: NSColor(srgbRed: 35.0 / 255, green: 43.0 / 255, blue: 56.0 / 255, alpha: 0.14),
         dark: NSColor(srgbRed: 232.0 / 255, green: 237.0 / 255, blue: 246.0 / 255, alpha: 0.17)
     )
+
+    // MARK: - Surface ladder (see AiriSurfaces.swift)
+    //
+    // 卡片填充改用「上浅下深」的双色渐变：单一半透明色叠在窗口材质上时，
+    // 卡片与背景的明度差只有 3–4%，整页读起来是一张平灰纸。这组数值让卡片
+    // 顶部略亮、底部略沉，再配 1pt 内高光，就能在不加彩色描边的前提下把
+    // 层次立起来——同时保持玻璃透感（alpha 仍低于 1）。
+
+    static let surfaceCardTop = dynamicColor(
+        light: NSColor.white.withAlphaComponent(0.92),
+        dark: NSColor(srgbRed: 62.0 / 255, green: 66.0 / 255, blue: 74.0 / 255, alpha: 0.82)
+    )
+    static let surfaceCardBottom = dynamicColor(
+        light: NSColor.white.withAlphaComponent(0.78),
+        dark: NSColor(srgbRed: 46.0 / 255, green: 50.0 / 255, blue: 57.0 / 255, alpha: 0.76)
+    )
+    /// 分组列表卡比普通卡再低半档，避免「一整块列表」比「单张卡」还抢眼。
+    static let surfaceGroupedTop = dynamicColor(
+        light: NSColor.white.withAlphaComponent(0.88),
+        dark: NSColor(srgbRed: 58.0 / 255, green: 62.0 / 255, blue: 70.0 / 255, alpha: 0.80)
+    )
+    static let surfaceGroupedBottom = dynamicColor(
+        light: NSColor.white.withAlphaComponent(0.74),
+        dark: NSColor(srgbRed: 44.0 / 255, green: 48.0 / 255, blue: 55.0 / 255, alpha: 0.74)
+    )
+    /// 凹陷槽位（搜索框 / 输入区）：低下去而不是浮起来，故用暗纱而不是白纱。
+    static let surfaceInset = dynamicColor(
+        light: NSColor.black.withAlphaComponent(0.045),
+        dark: NSColor.white.withAlphaComponent(0.07)
+    )
+    static let surfaceInsetBorder = dynamicColor(
+        light: NSColor.black.withAlphaComponent(0.05),
+        dark: NSColor.white.withAlphaComponent(0.06)
+    )
+    /// 卡片的发丝描边。比 `prototypeSeparator` 更轻：描边只负责「有边界」，
+    /// 层次交给渐变和内高光，两条一起压重就会显得脏。
+    static let surfaceBorder = dynamicColor(
+        light: NSColor.black.withAlphaComponent(0.07),
+        dark: NSColor.white.withAlphaComponent(0.12)
+    )
+    /// 顶部内高光（沿卡片上边缘的一线反光）。
+    static let surfaceSheen = dynamicColor(
+        light: NSColor.white.withAlphaComponent(0.85),
+        dark: NSColor.white.withAlphaComponent(0.10)
+    )
     static let prototypeAccent = dynamicColor(light: "#2469CA", dark: "#2D6BC5")
 
     /// Opaque action fills paired with white button labels. Kept separate from
@@ -126,7 +171,9 @@ enum Airi {
     static let radiusCard: CGFloat = 12     // cards / popovers
     /// Desktop pet speech bubble: one step softer than the app's cards so the
     /// floating quote reads as its own surface, not a shrunken settings card.
-    static let radiusPetBubble: CGFloat = 16
+    /// 气泡圆角。16 在 38–44pt 高的单行气泡上等于「胶囊」，读起来像系统
+    /// 通知条；13 仍是柔和的圆角，但保住了卡片（speech card）的轮廓。
+    static let radiusPetBubble: CGFloat = 13
     /// The assistant bubble family. Deliberately separate from `radiusCard`:
     /// the transcript bubble reads as a softer, slightly larger card than the
     /// 12pt plan/task cards. User bubbles use a 12/4 directional shape, not 14.
@@ -147,21 +194,21 @@ enum Airi {
     static let space3: CGFloat = 16
     static let space4: CGFloat = 20
 
+    /// 页面左右安全边距。各页此前用 20/24 两套值（PageColumn 20、仪表盘 24），
+    /// 同一窗口切换页面时标题会横向跳动 4pt。统一到 24，与 macOS 侧栏面板的
+    /// 视觉边距一致。
+    static let pageInset: CGFloat = 24
+    static let pageColumnWidth: CGFloat = 920
+
     // MARK: - Sidebar ladder
     //
-    // The nav panel's geometry and surfaces. Kept here (not inline in the
-    // view) so row height, insets and washes stay a single system: every
-    // value below is measured from the same 4pt rhythm.
-
-    /// Row target height — macOS list rows live at 28–32; 32 keeps the click
-    /// target comfortable without the list looking airy.
-    static let sidebarRowHeight: CGFloat = 32
+    // Keep grouped rows within the native 28–32pt target range.
+    static let sidebarRowHeight: CGFloat = 30
     /// Seam between rows inside a band: enough to separate targets, not
     /// enough to break the band into loose items.
     static let sidebarRowGap: CGFloat = 1
-    /// Whitespace between bands — this is what groups the list, so it is
-    /// deliberately ~3× the row seam.
-    static let sidebarBandGap: CGFloat = 14
+    /// Space between navigation groups.
+    static let sidebarBandGap: CGFloat = 10
     /// Horizontal inset of the row list inside the column (pill safe area).
     static let sidebarListInset: CGFloat = 10
     /// Inner horizontal padding of a row (pill edge → icon).
@@ -170,10 +217,8 @@ enum Airi {
     /// Brand row / footer inset: sits a touch outside the pills so the header
     /// and footer read as panel chrome rather than as list content.
     static let sidebarEdgeInset: CGFloat = 16
-    /// Top inset for the brand row. Under `hiddenTitleBar` the traffic lights
-    /// occupy roughly the top 28pt; anything less than this and the app icon
-    /// crowds the window controls.
-    static let sidebarBrandTopInset: CGFloat = 26
+    /// Additional space below the system title bar.
+    static let sidebarBrandTopInset: CGFloat = 17
 
     /// Selected-row wash: a low-alpha accent tint (System Settings style)
     /// instead of a saturated capsule. The accent still carries the state,
@@ -199,12 +244,21 @@ enum Airi {
     )
 
     // MARK: - Motion
-    /// Spring everywhere: controls feel physical instead of linear-fading.
-    /// Interaction feedback stays under 200ms so presses never feel laggy.
-    static let controlAnimation = Animation.spring(response: 0.2, dampingFraction: 0.88)
-    /// Slightly snappier spring for hover/press states.
-    static let hoverAnimation = Animation.spring(response: 0.16, dampingFraction: 0.85)
-    static let cardAnimation = Animation.easeInOut(duration: 0.4)
+    //
+    // 统一用 iOS 17+/macOS 14 的 `.spring(duration:bounce:)` 写法：duration 是
+    // 「感知上的落定时间」，bounce 是回弹量，0 = 临界阻尼。旧的
+    // `spring(response:dampingFraction:)` 需要换算才能比较，改写法之后每个
+    // 数值都能直接对着「多快 / 多弹」读。
+
+    /// 控件状态变化（选中、展开、开关）。日常 99% 的交互：快、几乎不弹。
+    static let controlAnimation = Animation.spring(duration: 0.28, bounce: 0.08)
+    /// 悬停 / 按下：必须快（0.10–0.15s），慢的悬停读起来像卡顿。
+    /// 悬停没有动量，用 easeOut 而不是弹簧——弹簧在这里只会显得拖沓。
+    static let hoverAnimation = Animation.easeOut(duration: 0.12)
+    /// 按下那一帧：最短、最硬，反馈要在手指离开之前到达。
+    static let pressAnimation = Animation.spring(duration: 0.16, bounce: 0)
+    static let cardAnimation = Animation.smooth(duration: 0.4)
+    /// Family 的黄金曲线：快起、慢落。入场用它读起来「已经在那里了」。
     static let entranceCurve = Animation.timingCurve(0.16, 1, 0.3, 1, duration: 0.25)
 
     /// One gate for Reduce Motion: every shared animation asks this instead of
@@ -230,8 +284,15 @@ enum Airi {
     // `.system(size:)` calls (down to 9pt — below comfortable legibility);
     // new code must use these tokens. 9pt is gone: the floor is 10.
 
-    static let pageTitleFont = Font.system(size: 30, weight: .semibold)
+    static let pageTitleFont = Font.system(size: 25, weight: .semibold)
+    /// 页头上方那行小字（所属模块/一句话说明）。旧实现用 captionFont +
+    /// `.secondary`，与正文里的次要说明同字号同色，页头因此没有「抬头」感。
+    /// 半粗 + 字距打开一点，读起来才像标签而不是漏出来的正文。
+    static let eyebrowFont = Font.system(size: 11, weight: .semibold)
     static let titleFont = Font.system(size: 17, weight: .medium)
+    /// 详情页/侧栏详情头的标题（Skills 名称、MCP 服务器名）。比 `titleFont`
+    /// 重一档：它是这一栏里唯一的标题，需要自己站住。
+    static let detailTitleFont = Font.system(size: 17, weight: .semibold)
     static let emphasisFont = Font.system(size: 15, weight: .medium)
     /// Dashboard metric ladder — big rounded numerals. Keep the two sizes
     /// here so the cards cannot drift apart again (30 / 19 were inline).
@@ -245,6 +306,8 @@ enum Airi {
 
     /// Monospaced data face at the fine-print size (paths, chips, output).
     static let monoCaption2Font = Font.system(size: 10, design: .monospaced)
+    /// 命令 / 路径 / 端点这类「数据行」的正文字号。
+    static let monoCaptionFont = Font.system(size: 12, design: .monospaced)
 
     // Sidebar type: the group header sits below the row in both size and
     // weight (11 regular vs 13), so hierarchy comes from the ladder rather

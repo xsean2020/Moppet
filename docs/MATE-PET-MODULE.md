@@ -205,35 +205,61 @@ loader.load('./Zome.vrm', onLoad, onProgress, onError);
 
 ### §6.3 相机拟合算法
 
-`PetRig.measureGround()`：
+取景拆成三件事：**要装下多大**（`measureGround`）、**当前视口需要多远**（`safeFrame`）、
+**每帧只许更远**（`update` 的夹紧）。分开之后，「面板一放大头顶就被裁掉」
+这类问题不再取决于缓动与 resize 的先后顺序。
+
+`PetRig.measureGround()`（形态落定时跑一次，`precise=true` 逐顶点蒙皮）：
 
 ```js
 const savedY = root.position.y;
 root.position.y = 0;
 root.updateMatrixWorld(true);
 const box = new THREE.Box3().setFromObject(root);
-groundOffset = -box.min.y;
-measuredHeight = max(0.25, box.max.y - box.min.y);
-measuredWidth  = max(0.2,  box.max.x - box.min.x);
+// 普通 Box3 对蒙皮网格只取绑定姿态的 bbox：看不到头骨放大(chibi)、
+// 看不到姿态形变，于是「装进画布」的高度偏小，chibi 时脚会被裁在画布下缘。
+const precise = settled ? new THREE.Box3().setFromObject(root, true) : null;
+const bounds = precise && !precise.isEmpty() ? precise : box;
+groundOffset   = -floorOfBody(bounds);      // 只按非头发网格算地面
+measuredHeight = max(0.25, bounds.max.y - bounds.min.y);
+measuredWidth  = max(0.2,  bounds.max.x - bounds.min.x);
 root.position.y = savedY;
 ```
 
-`PetRig.fitCamera()` 使用**固定舞台**：
+`PetRig.fitCamera()` 只记录「要装下什么」，不再写死距离：
 
 ```js
-const height = 1.55;
-const width  = 1.35;
-const vFov = camera.fov * DEG;
-const hFov = 2 * Math.atan(Math.tan(vFov / 2) * camera.aspect);
-const distance = Math.max((height * 0.5) / Math.tan(vFov / 2),
-                          (width * 0.5) / Math.tan(hFov / 2)) * 1.22;
-cameraGoal.set(0, height * 0.52, distance);
-cameraLook.set(0, height * 0.50, 0);
+let height = analyticHeight(chibiMix);      // 首尾姿态解析式
+height = max(height, measuredHeight * 1.06) // 实测兜底
+             * fitPadForState(state, chibi); // 见下
+frameFit = { height, width, foot: height * 0.045, headroom: height * 0.045 };
+const safe = safeFrame();                    // 按当前 camera.aspect 现算
+cameraGoal.set(0, safe.lookY, safe.distance);
 ```
 
-固定舞台的原因：SkinnedMesh bbox、Chibi 头部缩放、烘焙动作都会让 bbox 大幅变化；动态 bbox 曾把相机推到极远，或反过来把大头裁掉。
+`safeFrame()` 就是「当前视口下的安全取景」：距离取 `max(竖向装下, 横向装下)`，
+注视高度反解成「视口上缘刚好等于 `height + headroom`」。每帧 `update()`：
 
-**为什么用实测 bbox**：Chibi 的头部骨骼缩放对轮廓的影响远大于整体 root 缩放；固定 1.62m 会把大头裁出画面。实测 bbox 是唯一稳健方案。
+```js
+camera.position.z = damp(camera.position.z, cameraGoal.z, 6, dt);
+const safe = safeFrame();
+if (camera.position.z < safe.distance) camera.position.z = safe.distance; // 只许更远
+camera.position.y = frameFit.height + frameFit.headroom - halfHeightAt(z);
+```
+
+缓动只允许「慢慢推近」。面板放大、气泡收起时目标距离瞬间变远，滞后的相机
+若比安全距离更近，那几十毫秒里模型比画布大、头顶就出画了——这就是
+「人物不完整」的来源。垂直位置由距离反解（而不是单独缓动），保证俯仰不会
+把头顶挤出画面。
+
+最后一道保险是 `noteSilhouette()`：hit mask 每 800ms 是真实渲染像素的下采样，
+轮廓一旦贴到画布上下边缘，就把**该姿态**的补偿系数 ×1.06（只增不减，收敛后
+稳定；若做成松弛回调，宠物会以分钟为周期慢慢呼吸）。相机还在缓动时的采样
+不算数，否则一次窗口动画就会把某一帧的过大画面永久记进补偿表。
+
+> 调试：`MOPPET_PET_GEOM=1 MOPPET_MATE_PET_DEV=1` 启动后，页面每 1.5s 打一行
+> `GEOM {inner, canvasCSS, buffer, cam, goal, modelY, topPct, bottomPct, fitPads}`。
+> 判断「头顶被裁」是相机、canvas 缓冲还是宿主造成的，看这一行比看截图快。
 
 ### §6.4 透明与窗口
 
@@ -244,6 +270,26 @@ cameraLook.set(0, height * 0.50, 0);
 | WKWebView | `underPageBackgroundColor = .clear`；`setValue(false, forKey:"drawsBackground")` |
 | NSPanel | `isOpaque=false`；`backgroundColor=.clear`；`hasShadow=false` |
 | 显示时机 | `alphaValue=0`，收到页面 `ready` 后 0.35s easeOut 到 1；3s 安全网 |
+
+### §6.5 气泡卡片（宿主侧）
+
+气泡 / 提问卡 / 审批卡共用 `PetCardSurface`（`App/PetView.swift`），底是
+`NSVisualEffectView` + `.behindWindow` + `.popover` 材质，上面叠一层 0.28（深色）
+/ 0.36（浅色）的染色与顶部高光。
+
+- 只用半透明色做不到：面板窗口本身透明，`Color` 的 alpha 只在窗口这一层里
+  混合，混出来的是一层纯色，贴在壁纸上读起来就是一块实心药丸。behind-window
+  混合才会真的把壁纸的颜色与明暗磨进卡片。
+- 圆角走 `maskImage`（`capInsets` + stretch）：`layer.cornerRadius` 裁不到
+  effect view 自己绘制的那层材质。
+- 阴影由一层 5% 黑的同形圆角矩形承担：SwiftUI 的 `.shadow` 施加不到
+  `NSViewRepresentable` 上。
+- `accessibilityReduceTransparency` 打开时整块换成不透明卡片色（可访问性优先）。
+- 冒烟测试 `pet: bubble sits on behind-window glass` 守住「别退回半透明色」。
+
+> 取证方法：抓自己 App 的窗口（`CGWindowListCreateImage` + `.optionIncludingWindow`）
+> 不需要屏幕录制权限；在面板背后垫一块纯色窗口抓两次，卡片颜色跟着变 = 玻璃真的
+> 在透光。
 
 ---
 

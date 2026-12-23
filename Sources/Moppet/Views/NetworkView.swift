@@ -105,7 +105,7 @@ struct NetworkView: View {
                         emptyState
                     }
                 }
-                .pageColumn(maxWidth: 860)
+                .pageColumn()
             }
         }
         .background(Airi.pageBackground.opacity(0.001))
@@ -121,54 +121,70 @@ struct NetworkView: View {
 
     private var controls: some View {
         GroupedCard {
-            HStack(spacing: 10) {
-                Image(systemName: "wifi")
-                    .font(Airi.bodyFont.weight(.medium))
-                    .foregroundStyle(Airi.primary)
-                    .frame(width: 28, height: 28)
-                    .background(Circle().fill(Airi.primary.opacity(0.12)))
-
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(model.report.map { lastRunLabel($0) }
-                         ?? L("Never measured on this Mac"))
-                        .font(Airi.cardTitleFont)
-                        .foregroundStyle(Airi.neutral950)
-                    Text(L("Read-only — no network setting is changed."))
-                        .font(Airi.captionFont)
-                        .foregroundStyle(Airi.neutral500)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 16) {
+                    reportSummary.fixedSize(horizontal: true, vertical: false)
+                    Spacer(minLength: 0)
+                    probeActions.fixedSize()
                 }
-                Spacer(minLength: 8)
-
-                // Throughput is opt-in: it moves real bytes. Say so next to
-                // the control instead of burying the cost in a tooltip.
-                Toggle(isOn: $includeThroughput) {
-                    Text(L("Throughput"))
-                        .font(Airi.captionFont)
+                VStack(alignment: .leading, spacing: 12) {
+                    reportSummary
+                    probeActions
                 }
-                .toggleStyle(.switch)
-                .controlSize(.small)
-                .disabled(model.isRunning)
-                .help(L("Downloads ~16 MB — off by default"))
-
-                Picker(L("samples"), selection: $sampleCount) {
-                    ForEach([3, 5, 9], id: \.self) { Text("\($0)").tag($0) }
-                }
-                .pickerStyle(.segmented)
-                .frame(width: 118)
-                .disabled(model.isRunning)
-
-                Button {
-                    Task { await runProbe() }
-                } label: {
-                    Label(model.isRunning ? L("Measuring…") : L("Run probe"),
-                          systemImage: model.isRunning ? "hourglass" : "play.fill")
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .disabled(model.isRunning || fixture != nil)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
+            .padding(16)
+        }
+    }
+
+    private var reportSummary: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "wifi")
+                .font(Airi.bodyFont.weight(.medium))
+                .foregroundStyle(Airi.primary)
+                .frame(width: 28, height: 28)
+                .background(Circle().fill(Airi.primary.opacity(0.12)))
+            VStack(alignment: .leading, spacing: 1) {
+                Text(model.report.map { lastRunLabel($0) }
+                     ?? L("Never measured on this Mac"))
+                    .font(Airi.cardTitleFont)
+                    .foregroundStyle(Airi.neutral950)
+                Text(L("Read-only — no network setting is changed."))
+                    .font(Airi.captionFont)
+                    .foregroundStyle(Airi.neutral500)
+            }
+        }
+    }
+
+    private var probeActions: some View {
+        HStack(spacing: 12) {
+            // Throughput is opt-in: it moves real bytes. Say so next to
+            // the control instead of burying the cost in a tooltip.
+            Toggle(isOn: $includeThroughput) {
+                Text(L("Throughput"))
+                    .font(Airi.captionFont)
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .disabled(model.isRunning)
+            .help(L("Downloads ~16 MB — off by default"))
+            Text(L("samples")).font(Airi.captionFont).fixedSize()
+            Picker(L("samples"), selection: $sampleCount) {
+                ForEach([3, 5, 9], id: \.self) { Text("\($0)").tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(width: 112)
+            .disabled(model.isRunning)
+            Button {
+                Task { await runProbe() }
+            } label: {
+                Label(model.isRunning ? L("Measuring…") : L("Run probe"),
+                      systemImage: model.isRunning ? "hourglass" : "play.fill")
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .disabled(model.isRunning || fixture != nil)
         }
     }
 

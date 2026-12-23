@@ -66,6 +66,10 @@ enum A2UIDSL {
         let surfaceID: String
         private var nextID = 0
 
+        init(surfaceID: String) {
+            self.surfaceID = surfaceID
+        }
+
         mutating func newID() -> String {
             nextID += 1
             return "c\(nextID)"

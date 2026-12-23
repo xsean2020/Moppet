@@ -29,7 +29,9 @@ struct SlimView: View {
             PageHeader(title: L("Slim"), subtitle: L("Remove Intel code from universal apps (mo slim)"), onBack: onClose)
             Divider().overlay(Airi.neutral200.opacity(0.5))
             ScrollView {
-                VStack(spacing: Airi.space3) {
+                // LazyVStack：候选应用列表长短取决于机器上装了多少通用
+                // 二进制应用，只实例化可见行。
+                LazyVStack(spacing: Airi.space3) {
                     introCard
                     if scanning {
                         HStack(spacing: 8) {
@@ -70,9 +72,7 @@ struct SlimView: View {
                         outcomeRow(outcome)
                     }
                 }
-                .padding(Airi.space4)
-                .frame(maxWidth: 680)
-                .frame(maxWidth: .infinity)
+                .pageColumn()
             }
         }
         .background(Airi.pageBackground.opacity(0.001))
@@ -80,6 +80,9 @@ struct SlimView: View {
             slimConfirm
         }
         .task {
+            #if DEBUG
+            if MoppetApp.isOffscreenRenderProbe { return }
+            #endif
             guard !scannedOnce else { return }
             await scan()
         }

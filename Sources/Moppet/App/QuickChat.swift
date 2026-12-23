@@ -303,7 +303,7 @@ struct QuickChatInputView: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            PetStickerAvatar(size: 26)
+            PetStickerAvatar(size: 38)
             // Single line on purpose: the host panel is a fixed 560×64 bar, so
             // a growing (axis: .vertical) field would wrap into clipped space
             // — long input scrolls horizontally, Spotlight-style.
@@ -313,34 +313,26 @@ struct QuickChatInputView: View {
                 .foregroundStyle(Airi.neutral900)
                 .focused($focused)
                 .onSubmit { send() }
-            CircleIconButton(icon: quick.active && draft.trimmingCharacters(
-                in: .whitespacesAndNewlines).isEmpty
-                ? "stop.fill" : "arrow.up.circle.fill",
-                label: quick.active && draft.trimmingCharacters(
-                    in: .whitespacesAndNewlines).isEmpty ? L("Stop") : L("Send")) {
-                if quick.active && draft.trimmingCharacters(
-                    in: .whitespacesAndNewlines).isEmpty {
-                    quick.stop()
-                } else {
-                    send()
-                }
+            let stopping = quick.active && draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            Button {
+                if stopping { quick.stop() } else { send() }
+            } label: {
+                Image(systemName: stopping ? "stop.fill" : "arrow.up")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 34, height: 34)
+                    .background(Circle().fill((stopping ? Airi.actionRed : MoppetGlass.button).gradient))
+                    .overlay(AiriLensEdge(radius: 17))
+                    .contentShape(Circle())
             }
+            .buttonStyle(.plain)
+            .help(stopping ? L("Stop") : L("Send"))
+            .accessibilityLabel(Text(stopping ? L("Stop") : L("Send")))
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 14)
-        .frame(width: 560)
-        // Same card recipe as SettingsCard — dynamic cardBackground adapts to
-        // the system appearance (light frosted / dark translucent) and the
-        // adaptive TextField text stays readable in both.
-        .background(
-            RoundedRectangle(cornerRadius: Airi.radiusCard, style: .continuous)
-                .fill(Airi.cardBackground)
-                .shadow(color: .black.opacity(0.14), radius: 14, y: 5)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: Airi.radiusCard, style: .continuous)
-                .strokeBorder(Airi.neutral200.opacity(0.6), lineWidth: 1)
-        )
+        .padding(.leading, 16)
+        .padding(.trailing, 12)
+        .frame(width: 556, height: 60)
+        .airiGlassPanel(cornerRadius: 26, tint: MoppetGlass.sky.opacity(0.12), interactive: true)
         .onExitCommand { quick.hideInput() }
         .onChange(of: quick.panelVisible) { _, visible in
             guard visible else { return }

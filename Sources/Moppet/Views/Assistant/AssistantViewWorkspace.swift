@@ -114,24 +114,23 @@ extension AssistantView {
     // MARK: Toolbar (原型 assistant-workspace-toolbar)
 
     private var workspaceToolbar: some View {
-        HStack(spacing: 10) {
+        // 与主窗口页头同一个形状：大标题 + 一行说明，右侧放动作。
+        HStack(alignment: .center, spacing: Airi.space4) {
             if !railVisible { railReopenButton }
-            PrototypeIcon(name: .folder, size: 15)
-                .foregroundStyle(PrototypeShell.muted)
             VStack(alignment: .leading, spacing: 4) {
-                Text(PrototypeShell.text("Work", "Work"))
-                    .font(Airi.bodyFont.weight(.semibold))
-                    .foregroundStyle(PrototypeShell.ink)
+                Text(PrototypeShell.text("Work", "工作区"))
+                    .font(Airi.pageTitleFont)
+                    .foregroundStyle(Airi.neutral950)
                 if let workspace = wsStore.activeWorkspace, let project = wsStore.activeProject {
                     Text("\(workspace.name) › \(project.name)")
-                        .font(Airi.footnoteFont)
-                        .foregroundStyle(PrototypeShell.muted)
+                        .font(Airi.captionFont)
+                        .foregroundStyle(Airi.neutral500)
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-        HStack(spacing: 2) {
+            HStack(spacing: 2) {
                 toolbarChip(PrototypeShell.text("Inspector", "检查器"),
                             active: inspectorSheetPresented || inspectorOpenFlag) {
                     toggleInspector()
@@ -144,7 +143,7 @@ extension AssistantView {
                 }
             }
             .padding(2)
-            .background(assistantControlFill,
+            .background(Airi.neutral500.opacity(0.10),
                         in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             HStack(spacing: 2) {
                 Button {
@@ -174,29 +173,32 @@ extension AssistantView {
                 .accessibilityLabel(PrototypeShell.text("Skills & MCP", "Skills 与 MCP"))
             }
             .padding(2)
-            .background(assistantControlFill,
+            .background(Airi.neutral500.opacity(0.10),
                         in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .background { assistantChrome }
-        .overlay(alignment: .bottom) { AiriLegacyHairline(color: assistantHairline) }
+        .padding(.horizontal, Airi.pageInset)
+        .padding(.top, Airi.space3)
+        .padding(.bottom, Airi.space2)
     }
 
+    /// 与 Skills 页 / Chat 侧栏同一套 chip：选中是「抬起的小卡片」，
+    /// 不是一块灰底加描边。
     private func toolbarChip(_ label: String, active: Bool = false,
                              action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(label)
-                .font(Airi.captionFont)
+                .font(Airi.captionFont.weight(active ? .semibold : .regular))
                 .padding(.horizontal, 10)
-                .frame(minHeight: 30)
-                .background(active ? PrototypeShell.surface : .clear,
-                            in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                .foregroundStyle(active ? PrototypeShell.ink : PrototypeShell.muted)
-                .overlay {
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .strokeBorder(active ? assistantHairline : .clear, lineWidth: 1)
-                        .allowsHitTesting(false)
+                .frame(minHeight: 28)
+                .foregroundStyle(active ? Airi.neutral950 : Airi.neutral500)
+                .background {
+                    if active {
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(Airi.surfaceCardTop)
+                            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .strokeBorder(Airi.surfaceBorder, lineWidth: 1))
+                            .shadow(color: .black.opacity(0.06), radius: 2, y: 1)
+                    }
                 }
                 .contentShape(Rectangle())
         }
@@ -691,7 +693,12 @@ extension AssistantView {
                 coordinateSpace: "work-transcript-scroll", bottomID: "work-bottom",
                 entries: history.entries, navigation: workTranscriptNavigation
             ) { height in
-                VStack(spacing: 18) {
+                // LazyVStack（与 Chat 转录一致）：Work 会话可以积累上百条
+                // 消息，每条又带工具活动卡 / 差异卡，非 lazy 的 VStack 会把
+                // 整段转录全部实例化并参与布局，滚动与每次 body 重绘都要为
+                // 看不见的行付钱。跳转到远端锚点仍靠 AssistantHistoryScrollView
+                // 的多拍重试补齐。
+                LazyVStack(spacing: 18) {
                     if let conversation = wsStore.activeConversation, let project = wsStore.activeProject {
                         let inspected = wsStore.inspectedTask(for: conversation, in: project.id)
                         if project.authorizedRoots.isEmpty && inspected == nil {
@@ -857,44 +864,18 @@ extension AssistantView {
             Text(PrototypeShell.text("Start a session in the project", "在项目中开始会话"))
                 .font(.system(size: 22, weight: .semibold))
                 .foregroundStyle(PrototypeShell.ink)
-            Text(PrototypeShell.text("Every session keeps its own transcript; the tasks inside it run one after another.",
-                                     "每个会话都有自己的对话记录，其中的任务按顺序执行。"))
+            Text(PrototypeShell.text("Tasks run in order. Each session keeps its own history.",
+                                     "任务会按顺序执行，每个会话单独保留记录。"))
                 .font(Airi.bodyFont)
                 .foregroundStyle(PrototypeShell.muted)
                 .multilineTextAlignment(.center)
-            Text(PrototypeShell.text(
-                "A workspace holds several projects, and each project can hold as many sessions as you need.",
-                "一个 Workspace 可以包含多个项目；每个项目都可以创建任意多个会话。"))
-                .font(Airi.captionFont)
-                .foregroundStyle(PrototypeShell.muted)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 420)
-            HStack(spacing: 8) {
-                ForEach([PrototypeShell.text("Implement project search", "实现项目搜索"),
-                         PrototypeShell.text("Fix a failing test", "修复一个测试失败"),
-                         PrototypeShell.text("Review the entry file", "检查项目入口文件")], id: \.self) { prompt in
-                    Button {
-                        setWorkDraft(prompt)
-                        focusChatComposer()
-                    } label: {
-                        HStack(spacing: 14) {
-                            Text(prompt)
-                                .font(Airi.footnoteFont)
-                                .foregroundStyle(PrototypeShell.ink)
-                            PrototypeIcon(name: .arrow, size: 13)
-                                .foregroundStyle(PrototypeShell.muted)
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background(PrototypeShell.surface,
-                                    in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .strokeBorder(PrototypeShell.separator(increasedContrast: false), lineWidth: 1)
-                        }
-                    }
-                    .buttonStyle(.plain)
-                }
+            AssistantSuggestions(prompts: [
+                PrototypeShell.text("Implement project search", "实现项目搜索"),
+                PrototypeShell.text("Fix a failing test", "修复失败的测试"),
+                PrototypeShell.text("Review the entry file", "检查项目入口文件")
+            ]) { prompt in
+                setWorkDraft(prompt)
+                focusChatComposer()
             }
             .padding(.top, 10)
         }

@@ -66,9 +66,7 @@ struct TaskRecordsView: View {
                         sessionSection(group.id, records: group.records)
                     }
                 }
-                .padding(Airi.space4)
-                .frame(maxWidth: 780)
-                .frame(maxWidth: .infinity)
+                .pageColumn()
             }
         }
     }

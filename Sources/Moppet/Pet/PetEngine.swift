@@ -1,5 +1,14 @@
 import AppKit
 import WebKit
+import Observation
+
+/// Only the silhouette's top matters for speech placement. Do not invalidate
+/// the view hierarchy whenever a different part of the hit mask changes.
+@MainActor @Observable
+public final class MatePetHeadroom {
+    public fileprivate(set) var fraction: CGFloat = 0
+}
+
 
 /// The MatePet renderer: owns the WKWebView, the loopback asset server and the
 /// JS command queue. It has no knowledge of Moppet's `PetBus`, Brain or window
@@ -26,9 +35,10 @@ public final class MatePetEngine: NSObject, MatePetRendering {
     /// 在途 hitTest 回调（mouseUp 门控用）：页面 Raycaster 结果回传后触达。
     private var pendingHitTests: [Int: (Bool, MatePetHitRegion?) -> Void] = [:]
     private var hitTestId = 0
-    /// 模型轮廓命中网格（页面 800ms 回传一份）：交互层 hitTest 用它把头像
+    /// 模型轮廓命中网格（页面定期回传一份）：交互层 hitTest 用它把头像
     /// 矩形里的透明像素穿透给下层 App。
     private(set) var hitMask: MatePetHitMask?
+    public let headroom = MatePetHeadroom()
     private static let maxPendingCommands = 120
 
     public override init() {
@@ -120,6 +130,10 @@ public final class MatePetEngine: NSObject, MatePetRendering {
             if probeReseed { query.append("reseed=1") }
             if let probeYaw { query.append("yaw=\(probeYaw)") }
             if MatePetSettings.muted { query.append("muted=1") }
+            // 取景自检：MOPPET_PET_GEOM=1 时页面把视口/相机/包围盒打印出来。
+            if ProcessInfo.processInfo.environment["MOPPET_PET_GEOM"] != nil {
+                query.append("geom=1")
+            }
             let suffix = query.isEmpty ? "" : "?" + query.joined(separator: "&")
             guard let url = URL(string: "http://127.0.0.1:\(port)/mate-pet.html\(suffix)") else {
                 self.emit(.loadError("could not build the pet page URL"))
@@ -331,6 +345,14 @@ public final class MatePetEngine: NSObject, MatePetRendering {
                   let mask = MatePetHitMask(cols: cols, rows: rows,
                                             bits: bitString.map { $0 == "1" }) else { return }
             hitMask = mask
+            // A scaled or crouching avatar can have much more than 13% clear
+            // space. Use the rendered silhouette, ignoring blank loading frames.
+            guard let first = mask.bits.firstIndex(of: true) else { return }
+            let top = dict["headTop"] as? Double ?? Double(first / cols) / Double(rows)
+            if top.isFinite, (0...1).contains(top) {
+                let inset = CGFloat(top)
+                if abs(headroom.fraction - inset) >= 0.004 { headroom.fraction = inset }
+            }
         default:
             break
         }

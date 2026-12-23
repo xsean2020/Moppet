@@ -307,6 +307,19 @@ final class PetPanelController {
             restored.size = size
             restored.origin.x = frame.maxX - size.width
             restored.origin.y = frame.minY
+            // 保存的底边可能离屏幕顶太近（宠物被拖到上方，或退出时气泡正
+            // 撑着面板），按当前尺寸恢复后窗口会顶出屏幕——气泡正好坐在
+            // 窗口最上缘，于是被切掉一截。把整块面板往下压回可见范围。
+            if let screen = NSScreen.screens.first(where: { $0.visibleFrame.intersects(restored) })
+                ?? Self.bestScreen(for: restored) {
+                let visible = screen.visibleFrame
+                restored.origin.y = min(restored.origin.y,
+                                        visible.maxY - size.height)
+                restored.origin.y = max(restored.origin.y, visible.minY)
+                restored.origin.x = min(restored.origin.x,
+                                        visible.maxX - size.width)
+                restored.origin.x = max(restored.origin.x, visible.minX)
+            }
             panel.setFrame(restored, display: false)
         } else if let screen = anchorScreen() {
             Self.placeAtBottomRight(panel: panel, of: screen)
@@ -620,12 +633,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private var activateMonitor: Any?
 
+    override init() {
+        super.init()
+        // 比所有 SwiftUI Window scene 都早：窗口必须带着用户选的外观创建，
+        // 否则深色偏好下会出现「内容深色 / 标题栏白色」的拼贴。
+        AppAppearance.applyBeforeWindows()
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         guard !MoppetApp.isOffscreenRenderProbe else { return }
+
+        // 主题偏好必须在建窗口之前落地：所有窗口（含桌宠面板与它的玻璃）
+        // 都从 NSApp 继承外观，晚设会让先建好的窗口闪一下默认外观。
+        AppAppearance.apply(AppAppearance.current)
 
         // Character render probe: WKWebView only gets a compositor once the
         // application has launched, so this must run here, not in App.init.
         let launchArgs = CommandLine.arguments
+        #if DEBUG
+        if launchArgs.contains("--probe-pet-bubble"), launchArgs.contains("live") {
+            Task { await PetBubbleProbe.checkLive() }
+            return
+        }
+        #endif
         if let index = launchArgs.firstIndex(of: "--probe-pet-matrix") {
             let output = launchArgs.count > index + 1 ? launchArgs[index + 1] : "/tmp/moppet-pet-matrix"
             let quick = launchArgs.contains("--quick") && !launchArgs.contains("--full")

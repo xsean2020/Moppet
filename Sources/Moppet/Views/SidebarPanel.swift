@@ -38,20 +38,29 @@ struct SidebarPanel: View {
     var body: some View {
         VStack(spacing: 0) {
             brandHeader
-            ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    assistantRow
-                        .padding(.bottom, Airi.sidebarRowGap)
-                    section(RouteGroup.top, bandGap: 0)
-                    section(RouteGroup.cleaning, bandGap: Airi.sidebarBandGap)
-                    section(RouteGroup.system, bandGap: Airi.sidebarBandGap)
-                    section(RouteGroup.insights, bandGap: Airi.sidebarBandGap)
-                    // Keep the final routes in the scrollable flow at 980 × 640.
-                    section(RouteGroup.bottom, bandGap: Airi.sidebarBandGap)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        assistantRow
+                            .padding(.bottom, Airi.sidebarRowGap)
+                        section(RouteGroup.top, bandGap: 0)
+                        section(RouteGroup.cleaning, bandGap: Airi.sidebarBandGap)
+                        section(RouteGroup.system, bandGap: Airi.sidebarBandGap)
+                        section(RouteGroup.insights, bandGap: Airi.sidebarBandGap)
+                    }
+                    .padding(.horizontal, Airi.sidebarListInset)
+                    .padding(.bottom, Airi.space2)
                 }
-                .padding(.horizontal, Airi.sidebarListInset)
-                .padding(.bottom, Airi.space2)
+                .scrollIndicators(.never, axes: .vertical)
+                .onChange(of: route, initial: true) { _, selection in
+                    guard selection != .settings && selection != .skillsMcp else { return }
+                    proxy.scrollTo(selection)
+                }
             }
+            Divider().padding(.horizontal, Airi.sidebarEdgeInset)
+            section(RouteGroup.bottom, bandGap: 5)
+                .padding(.horizontal, Airi.sidebarListInset)
+                .padding(.bottom, 5)
             footer
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -59,8 +68,10 @@ struct SidebarPanel: View {
         .background {
             if reduceTransparency {
                 PrototypeShell.chrome
-            } else if !OSCompat.usesLiquidGlass {
-                PrototypeShell.chrome.opacity(0.56)
+            } else {
+                LinearGradient(colors: [MoppetGlass.pearl.opacity(0.42), MoppetGlass.silver.opacity(0.34)],
+                               startPoint: .topLeading, endPoint: .bottomTrailing)
+                    .background(PrototypeShell.chrome.opacity(OSCompat.usesLiquidGlass ? 0 : 0.56))
             }
         }
         .environment(\.sidebarKeyboardNavigating, keyboardNavigating)
@@ -100,7 +111,7 @@ struct SidebarPanel: View {
         .padding(.horizontal, Airi.sidebarEdgeInset)
         // Leave the system traffic lights and sidebar toggle in the title bar.
         .padding(.top, Airi.sidebarBrandTopInset)
-        .padding(.bottom, 12)
+        .padding(.bottom, 9)
         .background(WindowDragArea())
     }
 
@@ -111,7 +122,7 @@ struct SidebarPanel: View {
             VStack(alignment: .leading, spacing: 0) {
                 if !row.label.isEmpty {
                     Text(row.label)
-                        .font(Airi.footnoteFont.weight(.semibold))
+                        .font(Airi.sidebarSectionFont.weight(.medium))
                         .foregroundStyle(contrast == .increased ? PrototypeShell.ink : PrototypeShell.muted)
                         .padding(.leading, Airi.sidebarRowPadding)
                         .padding(.bottom, Airi.space1)
@@ -119,7 +130,7 @@ struct SidebarPanel: View {
                 }
                 VStack(spacing: Airi.sidebarRowGap) {
                     ForEach(row.routes) { item in
-                        rowView(item)
+                        rowView(item).id(item)
                     }
                 }
             }
@@ -272,29 +283,35 @@ private struct SidebarRowButton: View {
             HStack(spacing: Airi.space2) {
                 Group {
                     if let prototypeIcon {
-                        PrototypeIcon(name: prototypeIcon, size: 15)
-                            .foregroundStyle(isActive ? Color.accentColor : PrototypeShell.muted)
+                        PrototypeIcon(name: prototypeIcon, size: 16)
+                            .foregroundStyle(isActive ? MoppetGlass.ink : PrototypeShell.muted)
                     } else {
                         Image(systemName: icon)
                             .font(Airi.bodyFont.weight(.medium))
                             .symbolRenderingMode(.monochrome)
-                            .foregroundStyle(isActive ? Color.accentColor : PrototypeShell.muted)
+                            .foregroundStyle(isActive ? MoppetGlass.ink : PrototypeShell.muted)
                     }
                 }
                 .frame(width: 18, height: 18)
                 .accessibilityHidden(true)
                 Text(title)
                     .font(isActive ? Airi.sidebarRowActiveFont : Airi.sidebarRowFont)
-                    .foregroundStyle(isActive || hovering || contrast == .increased
-                                     ? PrototypeShell.ink : PrototypeShell.muted)
+                    .foregroundStyle(contrast == .increased || hovering ? PrototypeShell.ink
+                                     : (isActive ? MoppetGlass.ink : PrototypeShell.muted))
                     .lineLimit(1)
             }
             .padding(.horizontal, Airi.sidebarRowPadding)
             .frame(maxWidth: .infinity, minHeight: Airi.sidebarRowHeight, alignment: .leading)
-            .background(fill, in: shape)
+            .background {
+                if isActive {
+                    shape.fill(contrast == .increased ? fill : Airi.primary.opacity(0.115))
+                } else {
+                    shape.fill(fill)
+                }
+            }
             .overlay {
-                shape.strokeBorder(isActive
-                                   ? Color.accentColor.opacity(contrast == .increased ? 0.65 : 0.22)
+                shape.strokeBorder(isActive && contrast == .increased
+                                   ? Color.primary.opacity(0.65)
                                    : .clear, lineWidth: 1)
                     .allowsHitTesting(false)
             }

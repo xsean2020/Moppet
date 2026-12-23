@@ -21,6 +21,15 @@ import Observation
 final class TranscriptProjectionStore {
     /// 唯一被观察的字段：投影后的可渲染行。
     private(set) var rows: [AssistantTranscriptRow] = []
+    /// Chat 时间轴投影（时间轴刻度 + 行→刻度映射）。
+    ///
+    /// PERF：`AssistantHistoryProjection.chat` 会对每个用户轮次跑一遍
+    /// split/prefix、对最后一条回答跑一遍去反引号/折行的预览管线。
+    /// 它此前写在 body 里、且同一趟 body 里被算了两遍（transcript 一次、
+    /// brainTranscript 一次）——打字、改窗口尺寸这类与消息无关的重绘
+    /// 也要重付这份成本。投影只依赖 rows，rows 由本 store 缓存，
+    /// 所以在这里一并重算：输入没变时读取即命中。
+    private(set) var chatHistory = AssistantHistoryProjection(entries: [], rowEntries: [:])
 
     @ObservationIgnored private var cachedItems: [BrainResponseItem] = []
     @ObservationIgnored private var cachedResultsOnly = false
@@ -37,7 +46,15 @@ final class TranscriptProjectionStore {
             rows = resultsOnly
                 ? AssistantChatTranscriptProjector.rows(from: projected, items: items, isWorking: isWorking)
                 : projected
+            if resultsOnly { chatHistory = AssistantHistoryProjection.chat(rows: rows) }
         }
         return rows
+    }
+
+    /// Chat 时间轴投影的读取入口：先按最新 items 推进 `rows`（命中缓存时
+    /// 只是一次数组比较），再返回同一次重算产出的时间轴投影。
+    func chatHistory(for items: [BrainResponseItem], isWorking: Bool) -> AssistantHistoryProjection {
+        _ = rows(for: items, resultsOnly: true, isWorking: isWorking)
+        return chatHistory
     }
 }

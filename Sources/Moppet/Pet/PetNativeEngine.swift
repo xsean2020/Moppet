@@ -140,7 +140,7 @@ public final class MatePetNativeEngine: NSObject, MatePetRendering {
     private var cameraGoalPosition = SIMD3<Float>(0, 0.8, -3.2)
     private var cameraGoalLook = SIMD3<Float>(0, 0.8, 0)
     private var cameraInitialized = false
-    /// The active clip can exceed the rest-pose silhouette (sleep lies down,
+    /// The active clip can exceed the rest-pose silhouette (for example,
     /// shy/happy lower the feet, dance throws arms/hair wide). Refit when this
     /// key changes, using the clip's extra margins.
     private var lastCameraProfileKey = ""
@@ -306,6 +306,8 @@ public final class MatePetNativeEngine: NSObject, MatePetRendering {
             chibiTarget = MatePetSettings.chibi ? 1 : 0
             audio.muted = MatePetSettings.muted
 
+            // The bus may have entered thinking or sleep during model loading.
+            playStateClip()
             startTicker()
             if verbose {
                 let b = entity.visualBounds(relativeTo: renderRoot)
@@ -353,6 +355,7 @@ public final class MatePetNativeEngine: NSObject, MatePetRendering {
 
     public func setState(_ state: MatePetState) {
         self.state = state
+        if state == .thinking || state == .sleeping { walkDir = 0 }
         if state == .sleeping { nextGesture = time + 60 }
         if !dragActive, walkDir == 0, mode == nil {
             playStateClip()
@@ -491,11 +494,9 @@ public final class MatePetNativeEngine: NSObject, MatePetRendering {
         if next == 0 {
             playStateClip()
         } else {
-            // 不播 walk_left/right VRMA——它们的 hips 旋转烘焙了 ±76-104°
-            // 的「转向行走方向」（Unity 转换器产物），定点行走的面板宠物会
-            // 被转成 3/4 背面。停掉当前剪辑走程序化 applyWalk：面向恒定，
-            // 腿臂摆动 + 脚步由帧驱动（页面侧则压平 hips 旋转轨道）。
-            stopClip()
+            // Both clips use the idle rest skeleton and sole-calibrated root motion.
+            // If loading fails, frame(_:) falls back to the procedural walk.
+            _ = playClip(next < 0 ? "walk_left" : "walk_right", loops: true)
         }
     }
 
@@ -662,7 +663,7 @@ public final class MatePetNativeEngine: NSObject, MatePetRendering {
         model.transform.translation.y = groundOffset + jump + modeY
 
         // A clip change can ask for more width/bottom room. Snap rather than
-        // ease so the first frame of sleep/shy/dance cannot be cropped while
+        // ease so the first frame of shy/dance cannot be cropped while
         // the camera is still travelling from the previous framing.
         let profile = cameraProfile()
         if profile.key != lastCameraProfileKey {
@@ -763,7 +764,7 @@ public final class MatePetNativeEngine: NSObject, MatePetRendering {
     private func clipForState(_ state: MatePetState) -> String {
         switch state {
         case .idle: return currentIdleClip
-        case .thinking: return "pose_01"
+        case .thinking: return "thinking"
         case .talking: return currentIdleClip
         case .scanning: return "pose_01"
         case .cleaning: return currentIdleClip
@@ -1051,7 +1052,6 @@ public final class MatePetNativeEngine: NSObject, MatePetRendering {
         add(.rightLowerLeg, 0.12 + max(0, -swing) * 0.35, 0, 0)
         add(.leftUpperArm, 0, 0, -swing * 0.28)
         add(.rightUpperArm, 0, 0, swing * 0.28)
-        jump = abs(Float(sin(phase))) * 0.012
         target(.happy, 0.18)
     }
 
@@ -1077,7 +1077,12 @@ public final class MatePetNativeEngine: NSObject, MatePetRendering {
         for key in keys where expressionTarget[key] == nil {
             expressionCurrent[key] = (expressionCurrent[key] ?? 0) * 0.9
         }
-        let weights = expressionCurrent.filter { $0.value > 0.001 }
+        var weights = expressionCurrent.filter { $0.value > 0.001 }
+        // The baked drag clip starts and stops with the animation controller.
+        // Keep the cloth correction out of the facial-expression decay.
+        if currentClip == "drag", let drape = expression("seatedDrape") {
+            weights[drape] = 1
+        }
         // Send even an empty dictionary so a finished expression really
         // returns to zero instead of freezing at its last weight.
         model.setExpressions(weights)
@@ -1253,7 +1258,7 @@ public final class MatePetNativeEngine: NSObject, MatePetRendering {
 
     /// Extra framing for clips whose posed silhouette escapes the rest bounds
     /// that `visualBounds()` reports. Values come from the full matrix probe
-    /// (see docs/MATE-PET-NATIVE.md §12.4.1): sleep needs much more width,
+    /// (see docs/MATE-PET-NATIVE.md §12.4.1):
     /// shy/happy/dance mostly need bottom room and a little width.
     private struct CameraProfile: Equatable {
         let key: String
@@ -1264,10 +1269,6 @@ public final class MatePetNativeEngine: NSObject, MatePetRendering {
 
     private func cameraProfile() -> CameraProfile {
         let clip = currentClip ?? ""
-        if clip == "sleep" {
-            return CameraProfile(key: "sleep", widthFactor: 1.45,
-                                 heightFactor: 1.04, bottomMargin: 0.12)
-        }
         if clip == "shy" {
             return CameraProfile(key: "shy", widthFactor: 1.00,
                                  heightFactor: 1.04, bottomMargin: 0.12)

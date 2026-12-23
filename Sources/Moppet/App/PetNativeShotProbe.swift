@@ -437,7 +437,7 @@ enum PetNativeShotProbe {
     private static func stateClip(_ state: MatePetState) -> String {
         switch state {
         case .idle: return "idle_01"
-        case .thinking: return "pose_01"
+        case .thinking: return "thinking"
         case .talking: return "idle_01"
         case .scanning: return "pose_01"
         case .cleaning: return "idle_01"
@@ -456,9 +456,8 @@ enum PetNativeShotProbe {
                 full = [0.2, 0.6]
                 fast = [0.3]
             case .sleeping:
-                // The sleep clip rolls the body over; sample enough of the
-                // roll to catch the widest hair pose.
-                full = [0.3, 0.5, 0.7, 0.9, 1.2, 1.5, 2.0]
+                // Sample both ends of the breathing cycle and the loop seam.
+                full = [0.3, 1.5, 3.0, 4.5, 5.95, 6.05]
                 fast = [0.6, 1.2]
             case .sad:
                 full = [0.5, 1.0, 1.5, 2.0]
@@ -724,7 +723,7 @@ enum PetNativeShotProbe {
                 RunLoop.main.run(until: Date().addingTimeInterval(0.02))
             }
             // Clip-driven scenarios are seeked to the exact phase so a dance
-            // clip (and the sleeping roll) is reproducible; procedural modes
+            // clip (including sleep) is reproducible; procedural modes
             // (wave/hide/…) stay on their own wall-clock timeline.
             switch scenario.kind {
             case .state:

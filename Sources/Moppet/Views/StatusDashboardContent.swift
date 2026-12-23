@@ -108,25 +108,29 @@ struct StatusDashboardContent: View {
 
     private var toolbarActions: some View {
         HStack(spacing: 8) {
-            Button(StatusDashboardCopy.text("Metric guide", "指标说明")) { showingExplanation = true }
-            Button {
+            // 工具栏动作统一走 AiriButton 的 ghost 档：系统 `.bordered` 在这
+            // 一版 macOS 上是一枚 14pt 高的灰胶囊，和页面里其它自绘按钮
+            // 的字号、圆角、悬停反馈都对不上。
+            AiriButton(title: StatusDashboardCopy.text("Metric guide", "指标说明"),
+                       variant: .ghost) {
+                showingExplanation = true
+            }
+            AiriButton(title: awaitingMetricRefresh || awaitingProcessRefresh
+                       ? StatusDashboardCopy.text("Refreshing…", "等待更新…")
+                       : StatusDashboardCopy.text("Refresh", "刷新"),
+                       icon: "arrow.clockwise",
+                       variant: .ghost,
+                       disabled: engine.paused || isProbe
+                                 || awaitingMetricRefresh || awaitingProcessRefresh) {
                 // The engine's automatic task is the only sampling lane.
                 // A refresh joins its next publications instead of invoking
                 // sampleNow(), which races the provider's delta state.
                 awaitingMetricRefresh = true
                 awaitingProcessRefresh = !engine.processes.isEmpty
                 engine.start() // Idempotent; also recovers a stopped sampler.
-            } label: {
-                Label(awaitingMetricRefresh || awaitingProcessRefresh
-                      ? StatusDashboardCopy.text("Refreshing…", "等待更新…")
-                      : StatusDashboardCopy.text("Refresh", "刷新"), systemImage: "arrow.clockwise")
             }
-            .disabled(engine.paused || isProbe || awaitingMetricRefresh || awaitingProcessRefresh)
             .help(StatusDashboardCopy.text("Wait for the next automatic metric and process samples without starting a second sampler", "等待下一轮自动指标与进程采样，不启动额外采样任务"))
         }
-        .buttonStyle(.bordered)
-        .controlSize(.small)
-        .font(Airi.captionFont)
     }
 
     private func available(_ metric: StatusQuadrant) -> Bool {
@@ -666,10 +670,9 @@ private struct StatusDashboardTrace: View {
 
 private struct StatusDashboardSurface: View {
     var body: some View {
-        RoundedRectangle(cornerRadius: 9, style: .continuous)
-            .fill(Airi.cardBackground)
-            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .strokeBorder(Airi.neutral200, lineWidth: 1))
+        // 走统一的表面系统，状态页的小卡片才会和仪表盘/列表页拥有同一套
+        // 渐变、内高光和投影，而不是一块纯色 + 硬描边。
+        Color.clear.airiSurface(.card, cornerRadius: 9)
     }
 }
 
@@ -681,9 +684,15 @@ private struct StatusDashboardCardStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         let active = selected || emphasized || configuration.isPressed
         configuration.label
-            .background(RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .fill(active ? tint.opacity(0.075) : Airi.cardBackground))
+            .background {
+                if active {
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(tint.opacity(0.075))
+                } else {
+                    Color.clear.airiSurface(.card, cornerRadius: 9)
+                }
+            }
             .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .strokeBorder(active ? tint.opacity(0.75) : Airi.neutral200, lineWidth: 1))
+                .strokeBorder(active ? tint.opacity(0.75) : .clear, lineWidth: 1))
     }
 }

@@ -171,11 +171,7 @@ struct LaunchItemsView: View {
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: Airi.radiusCard, style: .continuous)
-            .fill(Airi.cardBackground))
-        .overlay(RoundedRectangle(cornerRadius: Airi.radiusCard, style: .continuous)
-            .strokeBorder(Airi.neutral200.opacity(0.6), lineWidth: 1)
-            .allowsHitTesting(false))
+        .airiSurface(.card)
     }
 
     private var emptyCard: some View {

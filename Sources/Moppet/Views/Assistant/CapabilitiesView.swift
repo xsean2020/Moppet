@@ -69,50 +69,28 @@ struct CapabilitiesView: View {
 
     private var capabilitiesPage: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if !embedded { header }
-            VStack(alignment: .leading, spacing: 13) {
-                if let onBack {
-                    CapabilityNavigationButton(id: "capabilities.back", probe: navigationProbe,
-                                               action: onBack) {
-                        HStack(spacing: 5) {
-                            PrototypeIcon(name: .arrow, size: 13)
-                                .rotationEffect(.degrees(180))
-                            Text(PrototypeShell.text("Back to assistant", "返回助手"))
-                        }
-                        .font(Airi.captionFont.weight(.medium))
-                        .foregroundStyle(Airi.primary)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(Text(PrototypeShell.text("Back to assistant", "返回助手")))
-                }
+            if embedded { embeddedHeader } else { header }
+            VStack(alignment: .leading, spacing: Airi.space3) {
                 topline
-                Text(tab == "skills"
-                     ? PrototypeShell.text("Skills are reusable instructions; they never widen permissions. Every enabled chat skill is advertised to the assistant and loadable by name; project skills only work in an authorized Workspace.",
-                                           "Skills 是可复用指令，不会扩大权限。已启用的聊天技能会出现在助手的技能清单里、可按名字加载；项目技能仅限已授权 Workspace。")
-                     : PrototypeShell.text("MCP is a tool connection. stdio and HTTP connect/test perform real handshakes; connected tools are callable in normal chat and in Work tasks under the approval policy.",
-                                           "MCP 是工具连接。stdio 与 HTTP 连接/测试均为真实握手；已连接工具在普通聊天与 Work 任务中都可按审批策略真实调用。"))
-                    .font(Airi.captionFont)
-                    .foregroundStyle(PrototypeShell.muted)
-                    .padding(.horizontal, 13)
-                    .padding(.vertical, 10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(PrototypeShell.surface, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                    .airiHairline(cornerRadius: 9)
+                infoBar
                 layout
                 if !feedback.isEmpty {
                     Text(feedback)
                         .font(Airi.captionFont)
                         .foregroundStyle(Airi.primary)
+                        .padding(.horizontal, Airi.space1)
                         .accessibilityLabel(Text(feedback))
                 }
             }
-            .padding(.horizontal, 24)
-            .padding(.top, embedded ? 16 : 12)
-            .padding(.bottom, 24)
+            .padding(.horizontal, Airi.pageInset)
+            .padding(.top, embedded ? Airi.space2 : 0)
+            .padding(.bottom, Airi.space4)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .background(PrototypeShell.canvas)
+        .background {
+            if embedded { AiriGlowBackdrop() }
+        }
         .onAppear {
             if Self.debugForceMCPTab { tab = "mcp" }
             if Self.debugSeedServers { Self.seedDemoServers() }
@@ -129,55 +107,102 @@ struct CapabilitiesView: View {
     }
 
     private var header: some View {
-        HStack(alignment: .top) {
-            VStack(alignment: .leading, spacing: 7) {
-                Text(PrototypeShell.text("Assistant capabilities · local demo", "助手能力 · 本地演示"))
-                    .font(Airi.caption2Font)
-                    .foregroundStyle(PrototypeShell.muted)
+        PageHeader(title: PrototypeShell.text("Skills & MCP", "Skills 与 MCP"),
+                   subtitle: PrototypeShell.text("Manage reusable skills and external tool connections.",
+                                                 "管理可复用的技能与外部工具连接。"), maxWidth: .infinity)
+    }
+
+    private var embeddedHeader: some View {
+        HStack(alignment: .center, spacing: Airi.space3) {
+            // 探针要能按到「返回」：直接在圆形按钮上注册/注销动作，
+            // 不再套一层 Button（Button 里再放 Button，点击归属会含糊）。
+            CircleIconButton(icon: "arrow.left",
+                             label: PrototypeShell.text("Back to assistant", "返回助手"),
+                             action: { onBack?() })
+                .accessibilityIdentifier("capabilities.back")
+                .onAppear { navigationProbe?.actions["capabilities.back"] = { onBack?() } }
+                .onDisappear { navigationProbe?.actions.removeValue(forKey: "capabilities.back") }
+            VStack(alignment: .leading, spacing: 4) {
                 Text(PrototypeShell.text("Skills & MCP", "Skills 与 MCP"))
-                    .font(.system(size: 25, weight: .semibold))
-                    .foregroundStyle(PrototypeShell.ink)
-                Text(PrototypeShell.text("Manage reusable skills and external tool connections.", "管理可复用的技能与外部工具连接。"))
+                    .font(Airi.pageTitleFont)
+                    .foregroundStyle(Airi.neutral950)
+                    .accessibilityAddTraits(.isHeader)
+                Text(PrototypeShell.text("Manage skills and tool connections.", "管理技能与工具连接。"))
                     .font(Airi.captionFont)
                     .foregroundStyle(PrototypeShell.muted)
             }
-            Spacer(minLength: 16)
+            Spacer(minLength: 0)
         }
-        .padding(.horizontal, 20)
-        .padding(.top, 12)
+        .padding(.horizontal, Airi.pageInset)
+        .padding(.top, Airi.space3)
+        .padding(.bottom, Airi.space2)
+    }
+
+    /// 说明条：一张凹陷卡，而不是横贯整页的白色长条。
+    private var infoBar: some View {
+        HStack(alignment: .top, spacing: Airi.space2) {
+            Image(systemName: "info.circle")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Airi.neutral500)
+                .padding(.top, 1)
+            Text(tab == "skills"
+                 ? PrototypeShell.text("Skills are reusable instructions; they never widen permissions. Every enabled chat skill is advertised to the assistant and loadable by name; project skills only work in an authorized Workspace.",
+                                       "Skills 是可复用指令，不会扩大权限。已启用的聊天技能会出现在助手的技能清单里、可按名字加载；项目技能仅限已授权 Workspace。")
+                 : PrototypeShell.text("MCP is a tool connection. stdio and HTTP connect/test perform real handshakes; connected tools are callable in normal chat and in Work tasks under the approval policy.",
+                                       "MCP 是工具连接。stdio 与 HTTP 连接/测试均为真实握手；已连接工具在普通聊天与 Work 任务中都可按审批策略真实调用。"))
+                .font(Airi.captionFont)
+                .foregroundStyle(Airi.neutral700)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, Airi.space3)
+        .padding(.vertical, 10)
+        .airiSurface(.inset, cornerRadius: Airi.radiusControl)
+        .accessibilityElement(children: .combine)
     }
 
     private var topline: some View {
-        HStack(spacing: 12) {
-            HStack(spacing: 4) {
+        HStack(spacing: Airi.space3) {
+            HStack(spacing: 3) {
                 tabButton("skills", "Skills")
                 tabButton("mcp", PrototypeShell.text("MCP Servers", "MCP 服务器"))
             }
             .padding(3)
-            .background(PrototypeShell.surface.opacity(0.6), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-            Spacer(minLength: 12)
-            Text(PrototypeShell.text("Changes apply to the current tab only", "仅当前标签页内容"))
-                .font(Airi.caption2Font)
-                .foregroundStyle(PrototypeShell.muted)
+            .background(Airi.neutral500.opacity(0.10),
+                        in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            Spacer(minLength: Airi.space2)
+            Text(PrototypeShell.text("Changes apply to this tab only", "仅作用于当前标签页"))
+                .font(Airi.footnoteFont)
+                .foregroundStyle(Airi.neutral500)
         }
     }
 
     private func tabButton(_ id: String, _ label: String) -> some View {
-        Button {
+        let selected = tab == id
+        return Button {
             tab = id
             query = ""
             ensureSelection()
         } label: {
             Text(label)
-                .font(Airi.footnoteFont.weight(tab == id ? .semibold : .regular))
+                .font(Airi.captionFont.weight(selected ? .semibold : .regular))
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
-                .background(tab == id ? PrototypeShell.surface : .clear,
-                            in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                .foregroundStyle(tab == id ? PrototypeShell.ink : PrototypeShell.muted)
+                .foregroundStyle(selected ? Airi.neutral950 : Airi.neutral700)
+                .background {
+                    if selected {
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(Airi.surfaceCardTop)
+                            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .strokeBorder(Airi.surfaceBorder, lineWidth: 1))
+                            .shadow(color: .black.opacity(0.06), radius: 2, y: 1)
+                    }
+                }
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier("capabilities.tab.\(id)")
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     // MARK: - Two panes
@@ -188,16 +213,20 @@ struct CapabilitiesView: View {
             HStack(alignment: .top, spacing: 0) {
                 listPane
                     .frame(width: min(300, max(248, geometry.size.width * 0.22)))
-                    .background(PrototypeShell.canvas.opacity(0.45))
-                Divider().overlay(PrototypeShell.separator(increasedContrast: false))
+                    // 列表侧用分组卡的音调：比右侧内容卡低半档，眼睛一眼分得清
+                    // 「导航」和「内容」。
+                    .airiSurface(.grouped, cornerRadius: 0)
+                Rectangle()
+                    .fill(Airi.surfaceBorder)
+                    .frame(width: 1)
+                    .allowsHitTesting(false)
                 detailPane
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
         }
         .frame(maxHeight: .infinity)
-        .background(PrototypeShell.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .airiHairline(cornerRadius: 10)
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .airiSurface(.card)
+        .clipShape(RoundedRectangle(cornerRadius: Airi.radiusCard, style: .continuous))
     }
 
     private var filteredSkills: [AssistantSkill] {
@@ -215,24 +244,14 @@ struct CapabilitiesView: View {
 
     private var listPane: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 6) {
-                PrototypeIcon(name: .search, size: 15)
-                    .foregroundStyle(PrototypeShell.muted)
-                TextField(tab == "skills"
-                          ? PrototypeShell.text("Search Skills", "搜索 Skills")
-                          : PrototypeShell.text("Search servers", "搜索服务器"),
-                          text: $query)
-                    .textFieldStyle(.plain)
-                    .font(Airi.captionFont)
-                    .accessibilityLabel(Text(tab == "skills"
-                                             ? PrototypeShell.text("Search Skills", "搜索 Skills")
-                                             : PrototypeShell.text("Search MCP servers", "搜索 MCP 服务器")))
-            }
-            .padding(.horizontal, 9)
-            .frame(height: 31)
-            .background(PrototypeShell.canvas, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .airiHairline(cornerRadius: 8)
-            .padding(12)
+            AiriSearchField(placeholder: tab == "skills"
+                            ? PrototypeShell.text("Search Skills", "搜索 Skills")
+                            : PrototypeShell.text("Search servers", "搜索服务器"),
+                            text: $query,
+                            accessibilityLabel: tab == "skills"
+                            ? PrototypeShell.text("Search Skills", "搜索 Skills")
+                            : PrototypeShell.text("Search MCP servers", "搜索 MCP 服务器"))
+                .padding(Airi.space3)
 
             ScrollView {
                 VStack(spacing: 2) {
@@ -260,87 +279,78 @@ struct CapabilitiesView: View {
             }
 
             // 底部：Skills 说明 + 添加自定义；MCP 添加服务器（原型同位）。
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: Airi.space2) {
+                AiriButton(title: tab == "skills"
+                           ? PrototypeShell.text("Add Skill", "添加 Skill")
+                           : PrototypeShell.text("Add server", "添加服务器"),
+                           icon: "plus", variant: .secondary) {
+                    if tab == "skills" { skillEditor = SkillDraft() }
+                    else { serverEditor = ServerDraft() }
+                }
+                .frame(maxWidth: .infinity)
                 if tab == "skills" {
-                    Button {
-                        skillEditor = SkillDraft()
-                    } label: {
-                        HStack(spacing: 6) {
-                            PrototypeIcon(name: .plus, size: 13)
-                            Text(PrototypeShell.text("Add Skill", "添加 Skill"))
-                        }
-                        .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.plain)
-                    .padding(.vertical, 7)
-                    .background(PrototypeShell.canvas, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .airiHairline(cornerRadius: 8)
-                    Text(PrototypeShell.text("Built-in skills need no install; add custom ones for your own workflows.", "内置技能无需安装；可添加自定义技能。"))
+                    Text(PrototypeShell.text("Built-in skills need no install; add custom ones for your own workflows.",
+                                             "内置技能无需安装；可添加自定义技能。"))
                         .font(Airi.caption2Font)
-                        .foregroundStyle(PrototypeShell.muted)
-                } else {
-                    Button {
-                        serverEditor = ServerDraft()
-                    } label: {
-                        HStack(spacing: 6) {
-                            PrototypeIcon(name: .plus, size: 13)
-                            Text(PrototypeShell.text("Add server", "添加服务器"))
-                        }
-                        .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.plain)
-                    .padding(.vertical, 7)
-                    .background(PrototypeShell.canvas, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .airiHairline(cornerRadius: 8)
+                        .foregroundStyle(Airi.neutral500)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            .padding(12)
+            .padding(Airi.space3)
         }
     }
 
     private var emptyList: some View {
-        Text(PrototypeShell.text("No matches", "没有匹配结果"))
-            .font(Airi.captionFont)
-            .foregroundStyle(PrototypeShell.muted)
-            .padding(.vertical, 12)
-            .frame(maxWidth: .infinity)
+        VStack(spacing: 4) {
+            Image(systemName: "line.3.horizontal.decrease.circle")
+                .font(.system(size: 18, weight: .light))
+                .foregroundStyle(Airi.neutral400)
+            Text(PrototypeShell.text("No matches", "没有匹配结果"))
+                .font(Airi.captionFont)
+                .foregroundStyle(Airi.neutral500)
+        }
+        .padding(.vertical, Airi.space4)
+        .frame(maxWidth: .infinity)
     }
 
     private func listRow(icon: PrototypeIconName, title: String,
                          subtitle: String, selected: Bool,
                          action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            HStack(spacing: 10) {
-                PrototypeIcon(name: icon, size: 17)
-                    .foregroundStyle(selected ? Airi.primary : PrototypeShell.muted)
+            HStack(spacing: Airi.space2) {
+                PrototypeIcon(name: icon, size: 16)
+                    .foregroundStyle(selected ? Airi.primary : Airi.neutral500)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title)
-                        .font(Airi.footnoteFont.weight(.medium))
-                        .foregroundStyle(PrototypeShell.ink)
+                        .font(Airi.bodyFont.weight(selected ? .semibold : .medium))
+                        .foregroundStyle(Airi.neutral950)
                         .lineLimit(1)
                     Text(subtitle)
-                        .font(Airi.caption2Font)
-                        .foregroundStyle(PrototypeShell.muted)
+                        .font(Airi.footnoteFont)
+                        .foregroundStyle(Airi.neutral500)
                         .lineLimit(1)
                 }
                 Spacer(minLength: 0)
-                PrototypeIcon(name: .chevron, size: 12)
-                    .foregroundStyle(PrototypeShell.muted)
+                PrototypeIcon(name: .chevron, size: 11)
+                    .foregroundStyle(Airi.neutral400)
             }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 11)
-            .background(
-                selected ? Color.accentColor.opacity(0.11) : .clear,
-                in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay {
-                if selected {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(Color.accentColor.opacity(0.17), lineWidth: 1)
-                }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 9)
+            .background {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(selected ? Airi.primary.opacity(0.12) : .clear)
+                    .overlay {
+                        if selected {
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(Airi.primary.opacity(0.28), lineWidth: 1)
+                        }
+                    }
             }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .airiHoverRow(cornerRadius: 8)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     // MARK: - Detail pane
@@ -355,9 +365,10 @@ struct CapabilitiesView: View {
                     } else if let draft = skillEditor {
                         skillEditorForm(draft)
                     } else {
-                        Text(PrototypeShell.text("Select a Skill to view its reusable instructions.", "选择一个 Skill 查看可复用指令。"))
-                            .font(Airi.captionFont)
-                            .foregroundStyle(PrototypeShell.muted)
+                        EmptyStateCard(icon: "square.stack.3d.up",
+                                       title: PrototypeShell.text("Select a Skill", "选择一个 Skill"),
+                                       hint: PrototypeShell.text("Its reusable instructions appear here.",
+                                                                 "这里会显示它的可复用指令。"))
                             .padding(20)
                     }
                 } else {
@@ -366,19 +377,21 @@ struct CapabilitiesView: View {
                     } else if let server = mcp.servers.first(where: { $0.id == selectedServerID }) {
                         serverDetail(server)
                     } else {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text(PrototypeShell.text("No MCP servers yet", "还没有 MCP 服务器"))
-                                .font(.system(size: 17, weight: .semibold))
-                                .foregroundStyle(PrototypeShell.ink)
-                            Text(PrototypeShell.text("Add a server to try a real stdio or HTTP handshake.", "添加一个服务器以使用真实的 stdio 或 HTTP 握手。"))
-                                .font(Airi.captionFont)
-                                .foregroundStyle(PrototypeShell.muted)
+                        EmptyStateCard(icon: "server.rack",
+                                       title: PrototypeShell.text("No MCP servers yet", "还没有 MCP 服务器"),
+                                       hint: PrototypeShell.text("Add a server to try a real stdio or HTTP handshake.",
+                                                                 "添加一个服务器以使用真实的 stdio 或 HTTP 握手。"),
+                                       actionTitle: PrototypeShell.text("Add server", "添加服务器")) {
+                            serverEditor = ServerDraft()
                         }
                         .padding(20)
                     }
                 }
             }
             .padding(28)
+            // 阅读宽度上限：详情列在大窗口里能拉到 1000pt 宽，一行 60+ 个
+            // 汉字就读不动了；其它页面同样把正文收在 ~840pt 以内。
+            .frame(maxWidth: 760, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
@@ -387,48 +400,54 @@ struct CapabilitiesView: View {
 
     private func skillDetail(_ skill: AssistantSkill) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 12) {
+            HStack(spacing: Airi.space3) {
                 glyph(.code)
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 3) {
                     Text(skill.name)
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(PrototypeShell.ink)
+                        .font(Airi.detailTitleFont)
+                        .foregroundStyle(Airi.neutral950)
                     Text("/skill \(skill.command)")
-                        .font(.system(size: 12, design: .monospaced))
-                        .foregroundStyle(PrototypeShell.muted)
+                        .font(Airi.monoCaptionFont)
+                        .foregroundStyle(Airi.neutral500)
+                        .textSelection(.enabled)
                 }
             }
             Text(skill.skillDescription)
                 .font(Airi.bodyFont)
-                .foregroundStyle(PrototypeShell.ink)
-                .padding(.top, 12)
-            HStack(spacing: 8) {
+                .foregroundStyle(Airi.neutral700)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.top, Airi.space3)
+            HStack(spacing: Airi.space2) {
                 factChip(skill.isWorkspaceOnly
                          ? PrototypeShell.text("Workspace · within authorized project", "Workspace · 项目授权范围内")
                          : PrototypeShell.text("Normal chat & Workspace", "普通聊天与 Workspace"))
-                factChip(skill.enabled ? "已启用" : "已停用")
+                factChip(skill.enabled ? "已启用" : "已停用",
+                         tone: skill.enabled ? Airi.success : Airi.neutral500)
             }
-            .padding(.top, 10)
+            .padding(.top, Airi.space2)
 
             sectionTitle(PrototypeShell.text("Reusable instructions", "可复用指令"))
             Text(skill.instructions)
                 .font(Airi.bodyFont)
-                .foregroundStyle(PrototypeShell.ink)
-                .padding(.horizontal, 13)
-                .padding(.vertical, 11)
+                .foregroundStyle(Airi.neutral900)
+                .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(PrototypeShell.canvas.opacity(0.7))
+                .padding(.horizontal, Airi.space3)
+                .padding(.vertical, Airi.space2)
+                .airiSurface(.inset, cornerRadius: Airi.radiusControl)
                 .overlay(alignment: .leading) {
-                    Rectangle()
+                    // 引文条：3pt 圆角色条，不再是紧贴文字的硬矩形。
+                    RoundedRectangle(cornerRadius: 1.5, style: .continuous)
                         .fill(Airi.primary)
                         .frame(width: 3)
+                        .padding(.vertical, 6)
                 }
-                .padding(.leading, 0)
 
             sectionTitle(PrototypeShell.text("Source", "来源"))
             Text(skill.source)
                 .font(Airi.captionFont)
-                .foregroundStyle(PrototypeShell.muted)
+                .foregroundStyle(Airi.neutral500)
+                .textSelection(.enabled)
 
             Text(PrototypeShell.text("Enabling only lists the skill in the picker. Every task must select it explicitly; it never grants file or command permissions.",
                                      "启用只让技能出现在选择器中。每次任务需明确选择；不会授予文件或命令权限。"))
@@ -436,61 +455,45 @@ struct CapabilitiesView: View {
                 .foregroundStyle(PrototypeShell.muted)
                 .padding(.top, 14)
 
-            HStack(spacing: 8) {
-                Button {
+            HStack(spacing: Airi.space2) {
+                AiriButton(title: skill.enabled ? "停用 Skill" : "启用 Skill",
+                           variant: .secondary) {
                     if let updated = skills.setEnabled(skill.id, !skill.enabled) {
                         setFeedback("\(updated.name)\(updated.enabled ? "已启用，可在助手中明确选择" : "已停用，之后的新任务不再使用")。现有任务快照保持不变。")
                     }
-                } label: {
-                    Text(skill.enabled ? "停用 Skill" : "启用 Skill")
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
                 }
-                .buttonStyle(.plain)
-                .padding(.horizontal, -12)  // bump hover ring like prototype buttons
-                .background(PrototypeShell.canvas, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
 
+                // 探针要注册这个按钮的动作，所以点击由外层提供；标签画成
+                // 与 AiriButton 主按钮一致的样式（内层不接收点击）。
                 CapabilityNavigationButton(id: "capabilities.use", probe: navigationProbe, action: {
                     skills.queuePendingSkill(skill.id)
                     setFeedback(PrototypeShell.text("Returned to the assistant; the skill is selected when the session scope matches.",
                                                     "已返回助手；符合当前会话范围时会选中此 Skill。"))
                     onBack?()
                 }) {
-                    Text(PrototypeShell.text("Use in assistant", "在助手中选择使用"))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .foregroundStyle(.white)
+                    primaryButtonLabel(PrototypeShell.text("Use in assistant", "在助手中选择使用"),
+                                       enabled: skill.enabled)
                 }
                 .buttonStyle(.plain)
-                .background(Airi.primary, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .disabled(!skill.enabled)
 
                 if !skills.isBuiltin(skill.id) {
-                    Button {
+                    AiriButton(title: PrototypeShell.text("Edit", "编辑"), variant: .secondary) {
                         skillEditor = SkillDraft(
                             id: skill.id, name: skill.name, command: skill.command,
                             scope: skill.scope, skillDescription: skill.skillDescription,
                             instructions: skill.instructions)
-                    } label: {
-                        Text(PrototypeShell.text("Edit", "编辑"))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
                     }
-                    .buttonStyle(.plain)
-                    Button {
+                    AiriButton(title: PrototypeShell.text("Remove", "移除"),
+                               variant: .destructive) {
                         skills.remove(skill.id)
                         selectedSkillID = SkillsStore.shared.skills.first?.id ?? ""
                         setFeedback(PrototypeShell.text("Custom skill removed.", "已移除自定义技能。"))
-                    } label: {
-                        Text(PrototypeShell.text("Remove", "移除"))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .foregroundStyle(PrototypeShell.danger)
                     }
-                    .buttonStyle(.plain)
                 }
+                Spacer(minLength: 0)
             }
-            .padding(.top, 14)
+            .padding(.top, Airi.space4)
         }
     }
 
@@ -498,19 +501,19 @@ struct CapabilitiesView: View {
 
     private func serverDetail(_ server: MCPServerEntry) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 12) {
+            HStack(spacing: Airi.space3) {
                 glyph(.box)
-                VStack(alignment: .leading, spacing: 5) {
+                VStack(alignment: .leading, spacing: 4) {
                     Text(server.name)
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(PrototypeShell.ink)
+                        .font(Airi.detailTitleFont)
+                        .foregroundStyle(Airi.neutral950)
                     HStack(spacing: 6) {
                         Circle()
                             .fill(statusColor(server.state))
-                            .frame(width: 7, height: 7)
+                            .frame(width: 6, height: 6)
                         Text(server.state.label)
                             .font(Airi.captionFont)
-                            .foregroundStyle(PrototypeShell.muted)
+                            .foregroundStyle(Airi.neutral500)
                     }
                 }
             }
@@ -545,32 +548,33 @@ struct CapabilitiesView: View {
             .controlSize(.small)
             .padding(.top, 10)
 
-            HStack(spacing: 8) {
-                prototypeButton(server.state == .connected || server.state == .connecting
-                                ? PrototypeShell.text("Disconnect", "断开")
-                                : PrototypeShell.text("Connect", "连接"),
-                                kind: server.state == .connected ? .neutral : .primary) {
-                    server.state == .connected || server.state == .connecting
-                        ? mcp.disconnect(server.id)
-                        : mcp.connect(server.id)
+            HStack(spacing: Airi.space2) {
+                let connected = server.state == .connected || server.state == .connecting
+                AiriButton(title: connected
+                           ? PrototypeShell.text("Disconnect", "断开")
+                           : PrototypeShell.text("Connect", "连接"),
+                           variant: connected ? .secondary : .primary) {
+                    connected ? mcp.disconnect(server.id) : mcp.connect(server.id)
                     setFeedback(mcp.servers.first(where: { $0.id == server.id })?.result ?? "")
                 }
-                prototypeButton(server.testing ? "测试中…" : PrototypeShell.text("Test config", "测试配置"),
-                                kind: .neutral, disabled: server.testing || server.state == .connecting) {
+                AiriButton(title: server.testing ? "测试中…" : PrototypeShell.text("Test config", "测试配置"),
+                           variant: .secondary,
+                           disabled: server.testing || server.state == .connecting) {
                     mcp.test(server.id)
                     setFeedback(mcp.servers.first(where: { $0.id == server.id })?.result ?? "")
                 }
-                prototypeButton(PrototypeShell.text("Edit", "编辑"), kind: .neutral) {
+                AiriButton(title: PrototypeShell.text("Edit", "编辑"), variant: .secondary) {
                     serverEditor = ServerDraft(
                         id: server.id, name: server.name, transport: server.transport,
                         command: server.command, args: server.args.joined(separator: " "),
                         endpoint: server.endpoint)
                 }
-                prototypeButton(PrototypeShell.text("Remove", "移除"), kind: .subtle) {
+                AiriButton(title: PrototypeShell.text("Remove", "移除"), variant: .destructive) {
                     removeTarget = server
                 }
+                Spacer(minLength: 0)
             }
-            .padding(.top, 12)
+            .padding(.top, Airi.space4)
 
             Text(server.result.isEmpty
                  ? PrototypeShell.text("Saving a config does not connect. Connect first to pick tools for new Workspace tasks.",
@@ -614,10 +618,9 @@ struct CapabilitiesView: View {
                             }
                         }
                         .font(Airi.captionFont)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background(PrototypeShell.canvas.opacity(0.6),
-                                    in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .padding(.horizontal, Airi.space3)
+                        .padding(.vertical, 9)
+                        .airiSurface(.inset, cornerRadius: Airi.radiusControl)
                     }
                 }
             }
@@ -964,44 +967,66 @@ struct CapabilitiesView: View {
         }
     }
 
-    private func glyph(_ icon: PrototypeIconName) -> some View {
-        PrototypeIcon(name: icon, size: 22)
-            .foregroundStyle(Airi.primary)
-            .frame(width: 42, height: 42)
-            .background(Color.accentColor.opacity(0.12),
-                        in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    /// 视觉上与 `AiriButton` 主按钮一致，但点击由外层的探针按钮提供。
+    private func primaryButtonLabel(_ title: String, enabled: Bool) -> some View {
+        Text(title)
+            .font(Airi.bodyFont.weight(.medium))
+            .foregroundStyle(enabled ? Color.white : Airi.neutral400)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .background(
+                RoundedRectangle(cornerRadius: Airi.radiusControl, style: .continuous)
+                    .fill(enabled ? Airi.actionBlue : Airi.neutral200.opacity(0.55))
+            )
+            .contentShape(Rectangle())
+            .allowsHitTesting(false)
     }
 
-    private func factChip(_ text: String) -> some View {
-        Text(text)
-            .font(Airi.caption2Font)
-            .foregroundStyle(PrototypeShell.muted)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(PrototypeShell.canvas.opacity(0.8),
-                        in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+    private func glyph(_ icon: PrototypeIconName) -> some View {
+        PrototypeIcon(name: icon, size: 21)
+            .foregroundStyle(Airi.primary)
+            .frame(width: 44, height: 44)
+            .background(Airi.primary.opacity(0.12),
+                        in: RoundedRectangle(cornerRadius: Airi.radiusControl, style: .continuous))
+    }
+
+    private func factChip(_ text: String, tone: Color = Airi.neutral500) -> some View {
+        HStack(spacing: 5) {
+            Circle()
+                .fill(tone)
+                .frame(width: 5, height: 5)
+            Text(text)
+                .font(Airi.footnoteFont)
+                .foregroundStyle(Airi.neutral700)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 4)
+        .airiSurface(.inset, cornerRadius: 999)
     }
 
     private func sectionTitle(_ text: String) -> some View {
         Text(text)
             .font(Airi.footnoteFont.weight(.semibold))
-            .foregroundStyle(PrototypeShell.ink)
-            .padding(.top, 24)
-            .padding(.bottom, 8)
+            .foregroundStyle(Airi.neutral500)
+            .padding(.top, Airi.space4)
+            .padding(.bottom, Airi.space1)
+            .accessibilityAddTraits(.isHeader)
     }
 
     private func factRow(_ label: String, _ value: String, mono: Bool = false) -> some View {
-        HStack(alignment: .top, spacing: 0) {
+        HStack(alignment: .firstTextBaseline, spacing: Airi.space2) {
             Text(label)
                 .font(Airi.captionFont)
-                .foregroundStyle(PrototypeShell.muted)
-                .frame(width: 110, alignment: .leading)
+                .foregroundStyle(Airi.neutral500)
+                .frame(width: 104, alignment: .leading)
             Text(value)
-                .font(mono ? .system(size: 12, design: .monospaced) : Airi.captionFont)
-                .foregroundStyle(PrototypeShell.ink)
+                .font(mono ? Airi.monoCaptionFont : Airi.bodyFont)
+                .foregroundStyle(Airi.neutral900)
                 .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
         }
+        .padding(.vertical, 3)
     }
 
     private func statusColor(_ state: MCPServerEntry.ConnState) -> Color {
@@ -1012,26 +1037,4 @@ struct CapabilitiesView: View {
         }
     }
 
-    private enum ButtonKind { case primary, neutral, subtle }
-
-    private func prototypeButton(_ label: String, kind: ButtonKind,
-                                 disabled: Bool = false,
-                                 action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(label)
-                .font(Airi.footnoteFont)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .foregroundStyle(kind == .primary ? .white
-                                 : kind == .subtle ? PrototypeShell.danger : PrototypeShell.ink)
-                .background(
-                    kind == .primary ? AnyShapeStyle(Airi.primary)
-                    : AnyShapeStyle(PrototypeShell.canvas),
-                    in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .airiHairline(cornerRadius: 8, isActive: kind != .primary)
-        }
-        .buttonStyle(.plain)
-        .disabled(disabled)
-        .opacity(disabled ? 0.5 : 1)
-    }
 }

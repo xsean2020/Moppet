@@ -48,22 +48,28 @@ struct HomeView: View {
 
     var body: some View {
         ScrollView {
-            VStack(spacing: Airi.space4) {
+            VStack(alignment: .leading, spacing: 18) {
                 header
-                // Disk pressure and lifetime savings answer the two questions
-                // the dashboard exists for, so they share one row. Stacked
-                // vertically they each wasted half their width on a Spacer.
-                HStack(alignment: .top, spacing: Airi.space3) {
+                HStack(alignment: .center, spacing: 0) {
                     diskCard
+                    Divider().padding(.vertical, 24)
                     cleanStatsCard
                 }
-                quickActions
+                .airiSurface(.card, cornerRadius: 22)
+                VStack(alignment: .leading, spacing: 12) {
+                    Text(PrototypeShell.text("Quick actions", "常用操作"))
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(PrototypeShell.ink)
+                    quickActions
+                }
                 statusRow
             }
-            .padding(24)
-            .frame(maxWidth: 800)
+            .padding(.horizontal, Airi.pageInset)
+            .padding(.vertical, 14)
+            .frame(maxWidth: Airi.pageColumnWidth)
             .frame(maxWidth: .infinity)
         }
+        .environment(\.airiRefractiveCards, true)
         .background(Airi.pageBackground.opacity(0.001))
         .onAppear {
             disk = DiskInfo.snapshot()
@@ -75,6 +81,9 @@ struct HomeView: View {
         // Rollout enumeration reads every session file — keep it off the
         // main thread so the dashboard appears instantly.
         .task {
+            #if DEBUG
+            guard !Self.debugSeed else { return }
+            #endif
             let count = await Task.detached {
                 BrainRollout.listSessions(limit: 50).total
             }.value
@@ -103,16 +112,17 @@ struct HomeView: View {
     }
 
     private var header: some View {
-        HStack(alignment: .center, spacing: Airi.space4) {
-            VStack(alignment: .leading, spacing: Airi.space2) {
+        HStack(alignment: .center, spacing: 14) {
+            PetStickerAvatar(size: 64)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 5) {
                 Text(greeting)
                     .font(Airi.pageTitleFont)
                     .foregroundStyle(Airi.neutral950)
                     .fixedSize(horizontal: false, vertical: true)
-                Text(String(format: L("%@ is on the desktop. Everything below is previewed before anything is deleted."),
-                            PetIdentity.name))
+                Text(PrototypeShell.text("Preview files before you remove them.", "清理前可预览文件，确认后再删除。"))
                     .font(Airi.captionFont)
-                    .foregroundStyle(Airi.neutral500)
+                    .foregroundStyle(PrototypeShell.muted)
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: Airi.space2)
@@ -127,7 +137,7 @@ struct HomeView: View {
             .help(L("Open the clean page and pick a scope to scan"))
             .accessibilityLabel(Text(L("Scan for cleanable items")))
         }
-        .padding(.bottom, Airi.space1)
+        .padding(.vertical, 4)
     }
 
     /// Time-of-day greeting over the user's macOS account name — the old
@@ -143,7 +153,7 @@ struct HomeView: View {
         case 12..<18: timeKey = L("Good afternoon")
         default: timeKey = L("Good evening")
         }
-        return "\(timeKey), \(userName) 👋"
+        return timeKey + PrototypeShell.text(", ", "，") + userName
     }
 
     // MARK: - Disk
@@ -176,59 +186,60 @@ struct HomeView: View {
     }
 
     private var diskCard: some View {
-        SettingsCard(padding: Airi.space4) {
-            HStack(alignment: .center, spacing: Airi.space3) {
-                ProgressRing(progress: disk.usedFraction,
-                             lineWidth: 9,
-                             tint: diskTint,
-                             showValue: true,
-                             valueText: disk.usedFraction.percentFormatted,
-                             valueFontSize: 15)
-                    .frame(width: 82, height: 82)
+        HStack(alignment: .center, spacing: Airi.space3) {
+            ViewThatFits(in: .horizontal) {
+                DiskGlassGauge(fraction: disk.usedFraction, tint: diskTint)
+                ProgressRing(progress: disk.usedFraction, tint: diskTint, showValue: true,
+                             valueText: disk.usedFraction.percentFormatted)
+                    .frame(width: 68, height: 68)
+            }
+            .layoutPriority(-1)
 
-                VStack(alignment: .leading, spacing: Airi.space1) {
-                    HStack(spacing: 6) {
-                        Text(disk.volumeName)
-                            .font(Airi.emphasisFont)
-                            .foregroundStyle(Airi.neutral950)
-                            .lineLimit(1)
-                        if let pressure = diskPressureLabel {
-                            Text(pressure)
-                                .font(Airi.footnoteFont.weight(.medium))
-                                .foregroundStyle(Airi.warningStrong)
-                                .fixedSize()
-                                .padding(.horizontal, Airi.space2)
-                                .padding(.vertical, 2)
-                                .background(Capsule().fill(Airi.warningStrong.opacity(0.12)))
-                        }
+            VStack(alignment: .leading, spacing: Airi.space1) {
+                HStack(spacing: 6) {
+                    Text(disk.volumeName)
+                        .font(Airi.emphasisFont)
+                        .foregroundStyle(Airi.neutral950)
+                        .lineLimit(1)
+                    if let pressure = diskPressureLabel {
+                        Text(pressure)
+                            .font(Airi.footnoteFont.weight(.medium))
+                            .foregroundStyle(Airi.warningStrong)
+                            .fixedSize()
+                            .padding(.horizontal, Airi.space2)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(Airi.warningStrong.opacity(0.12)))
                     }
-                    Text(String(format: L("%@ used of %@"),
-                                diskDisplay.used,
-                                diskDisplay.total))
-                        .font(Airi.captionFont)
-                        .foregroundStyle(Airi.neutral500)
+                }
+                Text(String(format: L("%@ used of %@"),
+                            diskDisplay.used,
+                            diskDisplay.total))
+                    .font(Airi.captionFont)
+                    .foregroundStyle(PrototypeShell.muted)
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(diskDisplay.free)
+                        .font(Airi.metricFont)
+                        .foregroundStyle(Airi.neutral900)
                         .monospacedDigit()
+                        // 扫描期间可用空间会连续变化：数字滚动比整段
+                        // 交叉淡入更像「读数在变」，等宽数字保证不抖。
+                        .contentTransition(.numericText())
                         .lineLimit(1)
                         .minimumScaleFactor(0.85)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(diskDisplay.free)
-                            .font(Airi.metricFont)
-                            .foregroundStyle(Airi.neutral900)
-                            .monospacedDigit()
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.85)
-                        Text(L("Available"))
-                            .font(Airi.captionFont)
-                            .foregroundStyle(Airi.neutral500)
-                    }
-                    .padding(.top, Airi.space1)
+                    Text(L("Available"))
+                        .font(Airi.captionFont)
+                        .foregroundStyle(PrototypeShell.muted)
                 }
-                Spacer(minLength: 0)
+                .padding(.top, Airi.space1)
             }
-            .frame(maxWidth: .infinity, minHeight: 124, maxHeight: .infinity,
-                   alignment: .leading)
+            Spacer(minLength: 0)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(20)
+        .frame(maxWidth: .infinity, minHeight: 178, maxHeight: .infinity,
+               alignment: .leading)
         .animation(reduceMotion ? nil : Airi.controlAnimation, value: disk.usedFraction)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(String(format: L("%@ used of %@"),
@@ -245,37 +256,46 @@ struct HomeView: View {
         Button {
             navigate(.history)
         } label: {
-            SettingsCard(padding: Airi.space4) {
-                VStack(alignment: .leading, spacing: 0) {
-                    HStack(spacing: 6) {
-                        Text(L("Cleaned so far"))
-                            .font(Airi.emphasisFont)
-                            .foregroundStyle(Airi.neutral950)
-                        Image(systemName: "chevron.right")
-                            .font(Airi.caption2Font.weight(.semibold))
-                            .foregroundStyle(Airi.neutral400)
-                    }
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 6) {
+                    Text(L("Cleaned so far"))
+                        .font(Airi.emphasisFont)
+                        .foregroundStyle(Airi.neutral950)
+                    Image(systemName: "chevron.right")
+                        .font(Airi.caption2Font.weight(.semibold))
+                        .foregroundStyle(Airi.neutral400)
+                }
+                HStack(alignment: .center, spacing: 8) {
                     Text(totals.map { $0.totalBytes.bytesFormatted1 } ?? "—")
                         .font(Airi.metricFont)
-                        // The loading placeholder should read as absence, not
-                        // as a tiny blue metric line.
-                        .foregroundStyle(totals == nil ? Airi.neutral400 : Airi.primary600)
+                        .foregroundStyle(totals == nil ? Airi.neutral400 : PrototypeShell.ink)
                         .monospacedDigit()
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                         .contentTransition(.numericText())
-                        .padding(.top, Airi.space1)
-                    Text(statsDetail)
-                        .font(Airi.captionFont)
-                        .foregroundStyle(Airi.neutral500)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.top, 2)
-                    Spacer(minLength: Airi.space2)
-                    splitBar
-                    legend
-                        .padding(.top, Airi.space2)
+                        .layoutPriority(1)
+                    Spacer(minLength: 0)
+                    if let runs = totals?.recentRuns, runs.count > 1 {
+                        ViewThatFits(in: .horizontal) {
+                            CleanupTrace(values: runs.map(\.bytes))
+                            Color.clear.frame(width: 0, height: 0)
+                        }
+                    }
                 }
-                .frame(maxWidth: .infinity, minHeight: 124, maxHeight: .infinity,
-                       alignment: .topLeading)
+                .padding(.top, Airi.space1)
+                Text(statsDetail)
+                    .font(Airi.captionFont)
+                    .foregroundStyle(PrototypeShell.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 2)
+                Spacer(minLength: Airi.space2)
+                splitBar
+                legend
+                    .padding(.top, Airi.space2)
             }
+            .padding(20)
+            .frame(maxWidth: .infinity, minHeight: 178, maxHeight: .infinity,
+                   alignment: .topLeading)
         }
         .buttonStyle(.plain)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -315,24 +335,23 @@ struct HomeView: View {
                 // track — the old expanding HStack painted a full green bar.
                 if sum > 0 {
                     HStack(spacing: 2) {
-                        Capsule().fill(Airi.danger.opacity(0.75))
+                        Capsule().fill(MoppetGlass.ink)
                             .frame(width: max(0, geo.size.width * (permanent / sum) - 1))
-                        Capsule().fill(Airi.successStrong.opacity(0.75))
+                        Capsule().fill(Airi.successStrong.gradient)
                             .frame(width: max(0, geo.size.width * (trash / sum) - 1))
                     }
                 }
             }
         }
-        .frame(height: 8)
+        .frame(height: 6)
         .animation(reduceMotion ? nil : Airi.controlAnimation, value: totals?.totalBytes ?? 0)
     }
 
     private var legend: some View {
         HStack(spacing: Airi.space2) {
-            legendRow(color: Airi.danger, label: L("Permanent"),
+            legendRow(color: MoppetGlass.ink, label: L("Permanent"),
                       bytes: totals?.permanentBytes ?? 0)
-            // Green = recoverable. Blue was the brand/interaction colour, so
-            // "Trash" read as "normal/good" next to red "Permanent".
+            // Recoverable items retain the green indicator.
             legendRow(color: Airi.successStrong, label: L("Trash"),
                       bytes: totals?.trashBytes ?? 0)
             Spacer(minLength: 0)
@@ -344,7 +363,7 @@ struct HomeView: View {
             Circle().fill(color.opacity(0.8)).frame(width: 6, height: 6)
             Text(label)
                 .font(Airi.footnoteFont)
-                .foregroundStyle(Airi.neutral500)
+                .foregroundStyle(PrototypeShell.muted)
             Text(bytes.bytesFormatted1)
                 .font(Airi.footnoteFont)
                 .foregroundStyle(Airi.neutral700)
@@ -356,57 +375,63 @@ struct HomeView: View {
     // MARK: - Quick actions
 
     private var quickActions: some View {
-        LazyVGrid(columns: [GridItem(.flexible(), spacing: Airi.space3),
-                            GridItem(.flexible(), spacing: Airi.space3)],
-                  spacing: Airi.space3) {
-            // No mono eyebrow tags ("mo uninstall" etc.) — titles + subtitles
-            // only; the tags duplicated mole command names users never type.
-            // Glyphs are the prototype's own icon set (runtime.js), so the
-            // native page reads like the approved HTML reference.
-            IconItemCard(icon: "paintbrush",
-                         prototypeIcon: .brush,
-                         title: L("Quick Clean"),
-                         subtitle: L("Scan caches, logs, dev artifacts & installers, then review"),
-                         entranceIndex: 0) { navigate(.clean) }
-            IconItemCard(icon: "bubble.left.and.bubble.right.fill",
-                         prototypeIcon: .chat,
-                         title: L("Ask the Brain"),
-                         subtitle: ai.isConfigured
-                            ? L("Codex-style agent with shell, patches & cleaning tools")
-                            : L("Add an API key in Settings to enable the agent"),
-                         entranceIndex: 1) { openChat() }
-            IconItemCard(icon: "square.and.arrow.down.on.square",
-                         prototypeIcon: .trash,
-                         title: L("Uninstall Apps"),
-                         subtitle: L("Trash apps and sweep their leftovers"),
-                         entranceIndex: 2) { navigate(.uninstall) }
-            IconItemCard(icon: "shippingbox",
-                         prototypeIcon: .code,
-                         title: L("Purge Projects"),
-                         subtitle: L("node_modules & friends across your code folders"),
-                         entranceIndex: 3) { navigate(.purge) }
+        Grid(horizontalSpacing: 0, verticalSpacing: 0) {
+            GridRow {
+                IconItemCard(icon: "paintbrush",
+                             prototypeIcon: .brush,
+                             title: L("Quick Clean"),
+                             subtitle: PrototypeShell.text("Caches, logs, builds and installers", "扫描缓存、日志、构建产物和安装包"),
+                             tint: MoppetGlass.ink, entranceIndex: 0) { navigate(.clean) }
+                IconItemCard(icon: "bubble.left.and.bubble.right.fill",
+                             prototypeIcon: .chat,
+                             title: PrototypeShell.text("Ask " + PetIdentity.name, "问问 " + PetIdentity.name),
+                             subtitle: ai.isConfigured
+                                ? PrototypeShell.text("Ask questions, edit code or run commands", "答疑、修改代码或执行命令")
+                                : L("Add an API key in Settings to enable the agent"),
+                             tint: Airi.primary600, entranceIndex: 1) { openChat() }
+            }
+            Divider().padding(.horizontal, 12).gridCellUnsizedAxes(.horizontal)
+            GridRow {
+                IconItemCard(icon: "square.and.arrow.down.on.square",
+                             prototypeIcon: .trash,
+                             title: L("Uninstall Apps"),
+                             subtitle: L("Trash apps and sweep their leftovers"),
+                             tint: MoppetGlass.ink, entranceIndex: 2) { navigate(.uninstall) }
+                IconItemCard(icon: "shippingbox",
+                             prototypeIcon: .code,
+                             title: L("Purge Projects"),
+                             subtitle: PrototypeShell.text("Find dependencies and build outputs", "查找项目依赖和构建产物"),
+                             tint: Airi.primary600, entranceIndex: 3) { navigate(.purge) }
+            }
         }
+        .padding(6)
+        .airiSurface(.grouped, cornerRadius: 18)
     }
 
     // MARK: - Status row
 
     private var statusRow: some View {
-        HStack(spacing: Airi.space3) {
+        HStack(spacing: 0) {
             statusChip(icon: "brain.head.profile",
                        title: ai.isConfigured ? ai.model : L("AI not configured"),
                        detail: ai.isConfigured ? vendorLabel : L("Settings → AI Provider"),
                        tint: ai.isConfigured ? Airi.success : Airi.warning) {
                 navigate(.settings)
             }
+            Divider().frame(height: 26)
             statusChip(icon: "bubble.left.and.bubble.right",
                        title: "\(recentSessions) \(L("chat sessions"))",
                        detail: L("Chat history"),
-                       tint: Airi.primary) { openChat() }
+                       tint: MoppetGlass.ink) { openChat() }
+            Divider().frame(height: 26)
             statusChip(icon: "server.rack",
                        title: L("MCP server"),
                        detail: String(format: L("%lld tools available"), ToolRegistry.tools.count),
-                       tint: Airi.primary) { navigate(.settings) }
+                       tint: MoppetGlass.ink) { navigate(.settings) }
         }
+        .padding(.vertical, 6)
+        .padding(.horizontal, 4)
+        .overlay(alignment: .top) { Divider() }
     }
 
     /// "Custom OpenAI-compatible" is implementation language; outside the
@@ -426,7 +451,7 @@ struct HomeView: View {
                 Image(systemName: icon)
                     .font(Airi.bodyFont)
                     .foregroundStyle(tint)
-                    .frame(width: 16)
+                    .frame(width: 22)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title)
@@ -435,29 +460,103 @@ struct HomeView: View {
                         .lineLimit(1)
                     Text(detail)
                         .font(Airi.footnoteFont)
-                        .foregroundStyle(Airi.neutral500)
+                        .foregroundStyle(PrototypeShell.muted)
                         .lineLimit(1)
                 }
             }
             .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
             .padding(.horizontal, 12)
             .padding(.vertical, Airi.space2)
-            .background(
-                RoundedRectangle(cornerRadius: Airi.radiusControl, style: .continuous)
-                    .fill(Airi.neutral100)
-            )
-            .overlay {
-                RoundedRectangle(cornerRadius: Airi.radiusControl, style: .continuous)
-                    .strokeBorder(contrast == .increased
-                                  ? Color.primary.opacity(0.55)
-                                  : Airi.neutral200.opacity(0.7), lineWidth: 1)
-                    .allowsHitTesting(false)
-            }
             .contentShape(RoundedRectangle(cornerRadius: Airi.radiusControl, style: .continuous))
         }
         .buttonStyle(.plain)
         .frame(maxWidth: .infinity)
         .help("\(title). \(detail)")
         .accessibilityLabel(Text("\(title). \(detail)"))
+    }
+}
+
+/// A recessed scale behind a polished arc. The colour still reports actual
+/// disk pressure, while the ticks and central reading work without colour.
+private struct DiskGlassGauge: View {
+    let fraction: Double
+    let tint: Color
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceTransparency) private var opaque
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    var body: some View {
+        let dark = scheme == .dark
+        let arc = Circle().trim(from: 0, to: min(1, max(0, fraction)))
+        let width: CGFloat = 11
+        ZStack {
+            Circle().fill(.primary.opacity(dark ? 0.035 : 0.045))
+                .overlay(Circle().strokeBorder(.white.opacity(dark ? 0.20 : 0.85)))
+            Circle().strokeBorder(.primary.opacity(0.085), lineWidth: width).padding(5)
+            ZStack {
+                arc.stroke(tint, style: StrokeStyle(lineWidth: width, lineCap: .round))
+                    .shadow(color: tint.opacity(0.32), radius: 2, y: 1)
+                if !opaque && contrast != .increased {
+                    arc.stroke(AngularGradient(colors: [.white.opacity(0.48), .clear,
+                        .black.opacity(0.16), .clear, .white.opacity(0.48)], center: .center),
+                        style: StrokeStyle(lineWidth: width, lineCap: .round))
+                    arc.stroke(.white.opacity(0.36), style: StrokeStyle(lineWidth: 1.6, lineCap: .round))
+                        .padding(-3)
+                }
+            }
+            .padding(10.5)
+            .rotationEffect(.degrees(-90))
+            Canvas { context, size in
+                let radius = min(size.width, size.height) / 2
+                context.translateBy(x: size.width / 2, y: size.height / 2)
+                for index in 0..<40 {
+                    let major = index.isMultiple(of: 5)
+                    let tick = CGRect(x: -0.55, y: -radius, width: 1.1, height: major ? 4.5 : 2.5)
+                    context.fill(Path(tick), with: .color(PrototypeShell.muted.opacity(major ? 0.65 : 0.29)))
+                    context.rotate(by: .degrees(9))
+                }
+            }
+            .padding(19)
+            Text(fraction.percentFormatted)
+                .font(.system(size: 16, weight: .semibold, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(PrototypeShell.ink)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+                .padding(22)
+        }
+        .frame(width: 106, height: 106)
+    }
+}
+
+/// Recent cleanup sizes, left to right, drawn only when there is history.
+private struct CleanupTrace: View {
+    let values: [Int64]
+    var body: some View {
+        Canvas { context, size in
+            guard let peak = values.max(), peak > 0, values.count > 1 else { return }
+            let spacing = size.width / CGFloat(values.count - 1)
+            var trace = Path()
+            for (index, bytes) in values.enumerated() {
+                let point = CGPoint(x: CGFloat(index) * spacing,
+                    y: 3 + (1 - CGFloat(bytes) / CGFloat(peak)) * (size.height - 6))
+                if index == 0 {
+                    trace.move(to: point)
+                } else if let last = trace.currentPoint {
+                    let mid = (last.x + point.x) / 2
+                    trace.addCurve(to: point, control1: CGPoint(x: mid, y: last.y),
+                                   control2: CGPoint(x: mid, y: point.y))
+                }
+            }
+            var area = trace
+            area.addLine(to: CGPoint(x: size.width, y: size.height))
+            area.addLine(to: CGPoint(x: 0, y: size.height))
+            area.closeSubpath()
+            context.fill(area, with: .linearGradient(Gradient(colors: [Airi.primary.opacity(0.16), .clear]),
+                                                      startPoint: .zero, endPoint: CGPoint(x: 0, y: size.height)))
+            context.stroke(trace, with: .color(Airi.primary), style: StrokeStyle(lineWidth: 2, lineCap: .round))
+        }
+        .frame(width: 84, height: 36)
+        .accessibilityHidden(true)
     }
 }

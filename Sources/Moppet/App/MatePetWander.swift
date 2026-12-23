@@ -105,17 +105,14 @@ final class MatePetWander {
             return
         }
         let visible = screen.visibleFrame
-        var frame = panel.frame
+        let frame = panel.frame
         // Prefer a direction with room; reverse at the edge instead of
         // pressing into it.
         direction = Bool.random() ? 1 : -1
         if direction < 0 && frame.minX < visible.minX + 70 { direction = 1 }
         if direction > 0 && frame.maxX > visible.maxX - 70 { direction = -1 }
 
-        frame.origin.y = min(max(frame.origin.y, visible.minY + 6),
-                             visible.maxY - frame.height - 6)
-        panel.setFrameOrigin(frame.origin)
-
+        // Wander only owns x. Keep the user’s chosen height, even below the Dock.
         walking = true
         walkEndsAt = Date().addingTimeInterval(TimeInterval.random(in: 2.6...5.2))
         lastTick = Date()
@@ -143,7 +140,7 @@ final class MatePetWander {
         }
 
         let now = Date()
-        if now >= walkEndsAt {
+        if now >= walkEndsAt || PetBus.shared.state != .idle || QuickChat.shared.panelVisible {
             stopWalking()
             scheduleNext()
             return

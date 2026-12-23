@@ -16,6 +16,7 @@ struct SettingsView: View {
     @State private var contextMetadataRevision = 0
     @State private var mcpService = MCPAppService.shared
     @State private var language = L10n.current
+    @State private var appearance = AppAppearance.current
     @State private var codexLoginState: String?
     @State private var codexLoginBusy = false
     @State private var codexLoginTask: Task<Void, Never>?
@@ -54,6 +55,17 @@ struct SettingsView: View {
     }
     @State private var section: Section = .general
 
+    #if DEBUG
+    static func previewSection(_ tab: String) -> Self {
+        var view = Self()
+        view._section = State(initialValue: Section(rawValue: tab) ?? .general)
+        view._petName = State(initialValue: "Zome")
+        view._personaText = State(initialValue: "")
+        view._ai = State(initialValue: AISettings())
+        return view
+    }
+    #endif
+
     var body: some View {
         VStack(spacing: 0) {
             PageHeader(title: L("Settings"), subtitle: L("Preferences & safety configuration"), onBack: onClose)
@@ -65,14 +77,18 @@ struct SettingsView: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .padding(.horizontal, Airi.space4)
-            .padding(.vertical, Airi.space1)
+            .frame(maxWidth: 490)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, Airi.pageInset)
+            .padding(.top, 14)
+            .frame(maxWidth: Airi.pageColumnWidth)
             ScrollView {
                 // Lazy: ten stacked cards cost ~0.9s to build eagerly in
                 // debug; only the visible ones need to exist at first paint.
                 LazyVStack(spacing: Airi.space3) {
                     if section == .general {
                         identityCard
+                        appearanceCard
                         languageCard
                         scheduledCleanCard
                         petCard
@@ -98,16 +114,20 @@ struct SettingsView: View {
                         aboutCard
                     }
                 }
-                .padding(Airi.space4)
-                .frame(maxWidth: 680)
-                .frame(maxWidth: .infinity)
+                .pageColumn()
             }
         }
         .background(Airi.pageBackground.opacity(0.001))
         .onAppear {
+            #if DEBUG
+            if MoppetApp.isOffscreenRenderProbe { return }
+            #endif
             whitelistText = SafetyGuard.loadWhitelistPatterns().joined(separator: "\n")
         }
         .task {
+            #if DEBUG
+            if MoppetApp.isOffscreenRenderProbe { return }
+            #endif
             await refreshAdminStatus()
         }
     }
@@ -136,13 +156,15 @@ struct SettingsView: View {
                         .frame(minHeight: 130)
                         .padding(6)
                         .scrollContentBackground(.hidden)
-                        .background(
-                            RoundedRectangle(cornerRadius: Airi.radiusControl)
-                                .fill(Airi.neutral50)
-                        )
+                        // 凹陷槽位 + 聚焦环，和搜索框同一套语言。原来是 neutral50 填充 +
+                        // 2px 灰描边：浅色模式像一张灰纸，深色模式直接变成一块纯黑板。
+                        .airiSurface(.inset, cornerRadius: Airi.radiusControl)
                         .overlay(
                             RoundedRectangle(cornerRadius: Airi.radiusControl)
-                                .strokeBorder(Airi.neutral200, lineWidth: 2)
+                                .strokeBorder(focusedField == .persona
+                                              ? Airi.primary.opacity(0.55) : .clear,
+                                              lineWidth: 1.5)
+                                .allowsHitTesting(false)
                         )
                     Text(String(format: L("Written to %@. Prepend-style: it becomes the first section of the agent's system prompt on every turn. Markdown supported."),
                                 PetIdentity.personaFile.path.replacingOccurrences(of: NSHomeDirectory(), with: "~")))
@@ -170,6 +192,36 @@ struct SettingsView: View {
         }
     }
 
+    /// 主题：跟随系统 / 浅色 / 深色。改了立刻全局生效（NSApp.appearance），
+    /// 不用重启，也不需要任何「保存」按钮。
+    private var appearanceCard: some View {
+        SettingsCard {
+            VStack(alignment: .leading, spacing: Airi.space2) {
+                Label(L("Appearance"), systemImage: "paintpalette")
+                    .font(Airi.cardTitleFont)
+                    .foregroundStyle(Airi.neutral950)
+                Picker(L("Appearance"), selection: $appearance) {
+                    ForEach(AppAppearance.allCases) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                // 卡片标题已经写了「外观」，分段控件再把标题当第一段画出来
+                // 就成了「外观 | 跟随系统 | 浅色 | 深色」——控件在重复自己的名字。
+                .labelsHidden()
+                .frame(width: 300)
+                .onChange(of: appearance) { _, newValue in
+                    // 写入偏好并立刻应用；其它窗口跟着 effective appearance
+                    // 重新解析动态色与材质，不需要手动刷新。
+                    AppAppearance.current = newValue
+                }
+                Text(L("Applies immediately across the app."))
+                    .font(Airi.caption2Font)
+                    .foregroundStyle(Airi.neutral500)
+            }
+        }
+    }
+
     private var languageCard: some View {
         SettingsCard {
             VStack(alignment: .leading, spacing: Airi.space2) {
@@ -182,6 +234,8 @@ struct SettingsView: View {
                     }
                 }
                 .pickerStyle(.segmented)
+                // 同上：分段控件不该重复卡片标题（原来的「语言」段是多余的）。
+                .labelsHidden()
                 .frame(width: 300)
                 .onChange(of: language) { _, newValue in
                     L10n.current = newValue
@@ -1116,8 +1170,14 @@ struct SettingsView: View {
                 .focused($focusedField, equals: field)
                 .onTapGesture { focusedField = field }
                 .padding(6)
-                .background(RoundedRectangle(cornerRadius: 6).fill(Airi.neutral50))
-                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Airi.neutral200, lineWidth: 2))
+                // 同样的凹陷槽位语言：neutral50 + 2px 灰边在深色模式下是
+                // 一块纯黑板，浅色模式下又像贴了张灰纸。改用共享的 inset
+                // 表面，聚焦时给一条蓝色描边。
+                .airiSurface(.inset, cornerRadius: 6)
+                .overlay(RoundedRectangle(cornerRadius: 6)
+                    .strokeBorder(focusedField == field ? Airi.primary.opacity(0.55) : .clear,
+                                  lineWidth: 1.5)
+                    .allowsHitTesting(false))
         }
     }
 
@@ -1311,13 +1371,15 @@ struct SettingsView: View {
                     .frame(minHeight: 120)
                     .padding(6)
                     .scrollContentBackground(.hidden)
-                    .background(
-                        RoundedRectangle(cornerRadius: Airi.radiusControl)
-                            .fill(Airi.neutral50)
-                    )
+                    // 凹陷槽位 + 聚焦环，和搜索框同一套语言。原来是 neutral50 填充 +
+                    // 2px 灰描边：浅色模式像一张灰纸，深色模式直接变成一块纯黑板。
+                    .airiSurface(.inset, cornerRadius: Airi.radiusControl)
                     .overlay(
                         RoundedRectangle(cornerRadius: Airi.radiusControl)
-                            .strokeBorder(Airi.neutral200, lineWidth: 2)
+                            .strokeBorder(focusedField == .whitelist
+                                          ? Airi.primary.opacity(0.55) : .clear,
+                                          lineWidth: 1.5)
+                            .allowsHitTesting(false)
                     )
                 // Save lives IN the card — a page-wide bottom bar made it
                 // look like it belonged to whatever card was on screen.

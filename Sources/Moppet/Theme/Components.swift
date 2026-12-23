@@ -105,51 +105,58 @@ struct AiriTitleBar: View {
     }
 }
 
-// MARK: - Page header (sticky, back arrow + 3xl title + small gray subtitle)
+// MARK: - Page header
 
 struct PageHeader: View {
     let title: String
     let subtitle: String
     var onBack: (() -> Void)?
+    var maxWidth: CGFloat = Airi.pageColumnWidth
 
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
-    @State private var appeared = false
-
     var body: some View {
-        HStack(alignment: .top, spacing: Airi.space3) {
+        HStack(alignment: .center, spacing: Airi.space3) {
             if let onBack {
                 CircleIconButton(icon: "arrow.left", label: L("Back"), action: onBack)
             }
-            VStack(alignment: .leading, spacing: 2) {
-                Text(subtitle)
-                    .font(Airi.captionFont)
-                    .foregroundStyle(colorSchemeContrast == .increased ? .primary : .secondary)
+            VStack(alignment: .leading, spacing: 4) {
                 Text(title)
                     .font(Airi.pageTitleFont)
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(Airi.neutral950)
+                    .accessibilityAddTraits(.isHeader)
+                if !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(Airi.captionFont)
+                        .foregroundStyle(colorSchemeContrast == .increased
+                                         ? Color.primary : PrototypeShell.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
-            Spacer()
+            Spacer(minLength: 0)
         }
-        .padding(.horizontal, Airi.space4)
-        .padding(.top, Airi.space2)
-        .opacity(appeared ? 1 : 0)
-        .offset(x: appeared ? 0 : 10)
-        .onAppear {
-            withAnimation(Airi.entranceCurve) { appeared = true }
-        }
+        .padding(.horizontal, Airi.pageInset)
+        .padding(.top, 16)
+        .padding(.bottom, 12)
+        .frame(maxWidth: maxWidth)
+        .frame(maxWidth: .infinity)
     }
 }
 
 private struct AiriPressFeedbackStyle: ButtonStyle {
-    var pressedOpacity: Double = 0.82
+    var pressedOpacity: Double = 0.86
+    /// 按下时缩到 0.97：只压暗的按钮读起来像「变灰了」，缩小才像「被按下去」。
+    /// 鼠标指点比手指精确得多，所以取 0.97 而不是 iOS 的 0.96。
+    var pressedScale: CGFloat = 0.97
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
+        let pressed = configuration.isPressed && isEnabled
         configuration.label
-            .opacity(configuration.isPressed && isEnabled ? pressedOpacity : 1)
-            .animation(Airi.motion(Airi.hoverAnimation, reduceMotion: reduceMotion),
+            .scaleEffect(pressed ? pressedScale : 1)
+            .opacity(pressed ? pressedOpacity : 1)
+            .animation(Airi.motion(Airi.pressAnimation, reduceMotion: reduceMotion),
                        value: configuration.isPressed)
     }
 }
@@ -189,7 +196,7 @@ struct CircleIconButton: View {
 
 // MARK: - Buttons (borderless, soft surface, native press feedback)
 
-enum AiriButtonVariant { case primary, secondary, destructive }
+enum AiriButtonVariant { case primary, secondary, destructive, ghost }
 
 struct AiriButton: View {
     let title: String
@@ -213,19 +220,28 @@ struct AiriButton: View {
 
     private var surface: Color {
         guard inheritedIsEnabled && (!disabled || showsBusyState) else {
-            return Airi.neutral200.opacity(0.55)
+            return variant == .ghost ? .clear : Airi.neutral200.opacity(0.55)
         }
         switch variant {
         case .primary: return Airi.actionBlue
         case .secondary: return Airi.secondaryControlFill
         case .destructive: return Airi.actionRed
+        case .ghost: return hovering ? Airi.neutral100.opacity(0.85) : .clear
         }
     }
 
     private var foreground: Color {
-        guard inheritedIsEnabled && (!disabled || showsBusyState) else { return Airi.neutral400 }
-        return variant == .secondary ? Airi.neutral900 : Color.white
+        guard inheritedIsEnabled && (!disabled || showsBusyState) else {
+            return variant == .ghost ? Airi.neutral400 : Airi.neutral400
+        }
+        switch variant {
+        case .primary, .destructive: return .white
+        case .secondary: return Airi.neutral900
+        case .ghost: return hovering ? Airi.primary : Airi.neutral700
+        }
     }
+
+    private var isGhost: Bool { variant == .ghost }
 
     var body: some View {
         Button {
@@ -239,18 +255,31 @@ struct AiriButton: View {
                         .tint(foreground)
                 } else if let icon {
                     Image(systemName: icon)
-                        .font(Airi.captionFont.weight(.semibold))
+                        .font((isGhost ? Airi.caption2Font : Airi.captionFont).weight(.semibold))
                 }
-                Text(title).font(Airi.bodyFont.weight(.medium))
+                Text(title)
+                    .font((isGhost ? Airi.captionFont : Airi.bodyFont)
+                        .weight(isGhost ? .medium : .medium))
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
+            .padding(.horizontal, isGhost ? 8 : 16)
+            .padding(.vertical, isGhost ? 4 : 8)
             .foregroundStyle(foreground)
-            .background(
-                RoundedRectangle(cornerRadius: Airi.radiusControl, style: .continuous)
+            .background {
+                let shape = RoundedRectangle(cornerRadius: isGhost ? 6 : 11,
+                                             style: .continuous)
+                shape
                     .fill(surface)
-                    .brightness(hovering && isEffectivelyEnabled ? 0.04 : 0)
-            )
+                    .brightness(hovering && isEffectivelyEnabled && !isGhost ? 0.04 : 0)
+                    .shadow(color: isGhost || !isEffectivelyEnabled ? .clear : Color.black.opacity(0.12),
+                            radius: 6, y: 3)
+                    .overlay {
+                        if !isGhost && isEffectivelyEnabled {
+                            shape.fill(LinearGradient(colors: [.white.opacity(0.11), .clear, .black.opacity(0.055)],
+                                                      startPoint: .top, endPoint: .bottom))
+                            AiriLensEdge(radius: 11, strength: variant == .secondary ? 0.55 : 0.74)
+                        }
+                    }
+            }
             .contentShape(Rectangle())
         }
         .buttonStyle(AiriPressFeedbackStyle(pressedOpacity: 0.86))
@@ -269,39 +298,15 @@ struct SettingsCard<Content: View>: View {
     var padding: CGFloat = Airi.space3
     @ViewBuilder let content: Content
 
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
-
-    private var cardFill: Color {
-        reduceTransparency || colorSchemeContrast == .increased
-            ? Airi.prototypeOpaqueCardBackground
-            : Airi.prototypeCardBackground
-    }
-
-    private var cardBorder: Color {
-        colorSchemeContrast == .increased ? Color.primary.opacity(0.55) : Airi.prototypeSeparator
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: Airi.space3) {
             content
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(padding)
-        .background(
-            RoundedRectangle(cornerRadius: Airi.radiusCard, style: .continuous)
-                .fill(cardFill)
-                .shadow(color: .black.opacity(0.03), radius: 4, y: 1)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: Airi.radiusCard, style: .continuous)
-                .strokeBorder(cardBorder, lineWidth: 1)
-                // Decorative border must not swallow clicks meant for the
-                // controls inside the card — on macOS 26 the stroke shape is
-                // hit-tested across its whole bounds, so buttons under it went
-                // dead / "insensitive" (Intel/older macOS was fine).
-                .allowsHitTesting(false)
-        )
+        // 表面（填充渐变 + 内高光 + 描边 + 阴影）统一由 airiSurface 提供，
+        // 这里只负责内边距和内容布局。
+        .airiSurface(.card)
     }
 }
 
@@ -317,19 +322,6 @@ struct SettingsCard<Content: View>: View {
 struct GroupedCard<Content: View>: View {
     @ViewBuilder let content: Content
 
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
-
-    private var cardFill: Color {
-        reduceTransparency || colorSchemeContrast == .increased
-            ? Airi.prototypeOpaqueCardBackground
-            : Airi.prototypeGroupedBackground
-    }
-
-    private var cardBorder: Color {
-        colorSchemeContrast == .increased ? Color.primary.opacity(0.55) : Airi.prototypeSeparator
-    }
-
     var body: some View {
         VStack(spacing: 0) { content }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -340,35 +332,26 @@ struct GroupedCard<Content: View>: View {
             // edge for a beat ("the inner box pops out before the card grows").
             // Clipping makes the reveal follow the card's animated bounds.
             .clipShape(RoundedRectangle(cornerRadius: Airi.radiusCard, style: .continuous))
-            .background(
-                RoundedRectangle(cornerRadius: Airi.radiusCard, style: .continuous)
-                    .fill(cardFill)
-                    .shadow(color: .black.opacity(0.03), radius: 4, y: 1)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: Airi.radiusCard, style: .continuous)
-                    .strokeBorder(cardBorder, lineWidth: 1)
-                    .allowsHitTesting(false)
-            )
+            .airiSurface(.grouped)
     }
 }
 
 /// Centered, width-capped content column used by every full page.
 struct PageColumn: ViewModifier {
-    var maxWidth: CGFloat = 720
+    var maxWidth: CGFloat = Airi.pageColumnWidth
 
     func body(content: Content) -> some View {
         content
-            .padding(.horizontal, Airi.space4)
-            .padding(.top, Airi.space3)
-            .padding(.bottom, Airi.space4)
+            .padding(.horizontal, Airi.pageInset)
+            .padding(.top, Airi.space4)
+            .padding(.bottom, Airi.space4 + Airi.space2)
             .frame(maxWidth: maxWidth)
             .frame(maxWidth: .infinity)
     }
 }
 
 extension View {
-    func pageColumn(maxWidth: CGFloat = 720) -> some View {
+    func pageColumn(maxWidth: CGFloat = Airi.pageColumnWidth) -> some View {
         modifier(PageColumn(maxWidth: maxWidth))
     }
 
@@ -491,16 +474,6 @@ struct IconItemCard: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
-    private var cardFill: Color {
-        reduceTransparency || colorSchemeContrast == .increased
-            ? Airi.prototypeOpaqueCardBackground
-            : Airi.prototypeCardBackground
-    }
-
-    private var cardBorder: Color {
-        colorSchemeContrast == .increased ? Color.primary.opacity(0.55) : Airi.prototypeSeparator
-    }
-
     @State private var hovering = false
     @State private var appeared = false
     private let entranceIndex: Double
@@ -547,36 +520,29 @@ struct IconItemCard: View {
             .accessibilityAddTraits(.isButton)
     }
 
-    /// Leading colour chip + title/subtitle stack. The old version pinned the
-    /// card to 132pt and parked a 64pt watermark glyph top-right, which left
-    /// ~90pt of dead space under the copy and let long subtitles run into the
-    /// illustration. Height is content-driven now; no watermark at all.
-    /// The tinted 26pt leading chip: prototype artwork when provided, the SF
-    /// Symbol otherwise.
     private var chipGlyph: some View {
-        Group {
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        return Group {
             if let prototypeIcon {
-                PrototypeIcon(name: prototypeIcon, size: 16)
-                    .foregroundStyle(tint)
+                PrototypeIcon(name: prototypeIcon, size: 20)
             } else {
-                Image(systemName: icon)
-                    .font(Airi.cardTitleFont)
-                    .symbolRenderingMode(.monochrome)
-                    .foregroundStyle(tint)
+                Image(systemName: icon).font(.system(size: 18, weight: .medium))
             }
         }
-        .frame(width: 26, height: 26)
-        .background(
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .fill(tint.opacity(0.12))
-        )
+        .foregroundStyle(tint)
+        .frame(width: 40, height: 40)
+        .background {
+            shape.fill(LinearGradient(colors: [tint.opacity(0.08), tint.opacity(0.16)],
+                                      startPoint: .top, endPoint: .bottom))
+                .overlay(AiriLensEdge(radius: 12, strength: 0.54))
+        }
     }
 
     private var cardContent: some View {
-        HStack(alignment: .top, spacing: Airi.space3) {
+        HStack(alignment: .center, spacing: Airi.space3) {
             chipGlyph
 
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 4) {
                 if let metadata {
                     Text(metadata)
                         .font(Airi.footnoteFont)
@@ -588,37 +554,31 @@ struct IconItemCard: View {
                     .lineLimit(1)
                 Text(subtitle)
                     .font(Airi.captionFont)
-                    .foregroundStyle(Airi.neutral500)
-                    // Reserve the second line so one- and two-line cards in
-                    // the same grid row keep identical heights.
-                    .lineLimit(2, reservesSpace: true)
+                    .foregroundStyle(PrototypeShell.muted)
+                    .lineLimit(2)
             }
+            // Keep one-line descriptions centred beside their icon.
+            .frame(minHeight: 52, alignment: .leading)
 
             Spacer(minLength: 0)
 
             Image(systemName: "chevron.right")
                 .font(Airi.caption2Font.weight(.semibold))
-                .foregroundStyle(Airi.neutral400)
-                .padding(.top, 5)
+                .foregroundStyle(PrototypeShell.muted)
         }
-        .padding(Airi.space3)
+        .padding(.horizontal, Airi.space3)
+        .padding(.vertical, 12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            ZStack {
-                RoundedRectangle(cornerRadius: Airi.radiusCard, style: .continuous)
-                    .fill(cardFill)
-            }
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: Airi.radiusCard, style: .continuous)
-                .strokeBorder(borderColor, lineWidth: colorSchemeContrast == .increased ? 1.5 : 1)
-                .allowsHitTesting(false)
-        )
-        .overlay {
-            if hovering && isEnabled && !reduceMotion && colorSchemeContrast != .increased {
-                RoundedRectangle(cornerRadius: Airi.radiusCard, style: .continuous)
-                    .fill(tint.opacity(0.025))
-                    .allowsHitTesting(false)
+        .contentShape(Rectangle())
+        .background {
+            if hovering && isEnabled {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(tint.opacity(reduceTransparency ? 0.14 : 0.08))
+                    .overlay {
+                        if colorSchemeContrast == .increased {
+                            RoundedRectangle(cornerRadius: 12).strokeBorder(borderColor)
+                        }
+                    }
             }
         }
     }
@@ -694,26 +654,16 @@ struct EmptyStateCard: View {
     var actionTitle: String? = nil
     var action: (() -> Void)? = nil
 
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
-    private var cardFill: Color {
-        reduceTransparency || colorSchemeContrast == .increased
-            ? Airi.prototypeOpaqueCardBackground
-            : Airi.prototypeCardBackground
-    }
-
-    private var cardBorder: Color {
-        colorSchemeContrast == .increased ? Color.primary.opacity(0.65) : Airi.prototypeSeparator
-    }
-
     var body: some View {
-        VStack(spacing: Airi.space2) {
+        VStack(spacing: 9) {
             Image(systemName: icon)
-                .font(.system(size: 40, weight: .light))
+                .font(.system(size: 28, weight: .regular))
                 .symbolRenderingMode(.hierarchical)
-                .foregroundStyle(colorSchemeContrast == .increased ? Color.primary : Airi.neutral500)
-                .padding(.bottom, 2)
+                .foregroundStyle(colorSchemeContrast == .increased ? Color.primary : MoppetGlass.ink)
+                .accessibilityHidden(true)
+                .padding(.bottom, 3)
             Text(title)
                 .font(Airi.emphasisFont)
                 .foregroundStyle(Color.primary)
@@ -725,22 +675,16 @@ struct EmptyStateCard: View {
                     .multilineTextAlignment(.center)
             }
             if let actionTitle, let action {
-                AiriButton(title: actionTitle, variant: .secondary, action: action)
+                // 空态里的按钮就是这个屏幕上唯一的动作，给它主按钮的层级
+                // （「一屏只染一个」的反面：这里本来就只有一个）。
+                AiriButton(title: actionTitle, variant: .primary, action: action)
                     .padding(.top, Airi.space1)
             }
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, Airi.space4)
+        .padding(.vertical, 32)
         .padding(.horizontal, Airi.space3)
-        .background(
-            RoundedRectangle(cornerRadius: Airi.radiusCard, style: .continuous)
-                .fill(cardFill)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: Airi.radiusCard, style: .continuous)
-                .strokeBorder(cardBorder, lineWidth: colorSchemeContrast == .increased ? 1.5 : 1)
-                .allowsHitTesting(false)
-        )
+        .airiSurface(.grouped, cornerRadius: Airi.radiusCard)
     }
 }
 
@@ -781,5 +725,57 @@ private struct AiriAnimationModifier<Value: Equatable>: ViewModifier {
 extension View {
     func airiAnimation<Value: Equatable>(_ animation: Animation, value: Value) -> some View {
         modifier(AiriAnimationModifier(animation: animation, value: value))
+    }
+}
+
+// MARK: - File row context menu
+
+/// 文件行的右键菜单（macos-app-design §8）。
+///
+/// 「右键什么都不会发生」是 Mac 应用最容易被察觉的「这不是原生应用」信号——
+/// Finder、Mail、照片里每一行都能右键。这两件事对一个清理工具又恰好是最常
+/// 做的：在访达里看一眼这个文件到底有多大、或者把路径贴给别人。
+struct FileRowMenu: View {
+    let url: URL
+
+    var body: some View {
+        Button(L("Show in Finder")) {
+            Task { @MainActor in
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+            }
+        }
+        Button(L("Copy Path")) {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(url.path, forType: .string)
+        }
+    }
+}
+
+// MARK: - Row hover
+
+/// 行级悬停反馈（macos-app-design §7：Hover is information）。
+///
+/// Mac 用户靠移动鼠标来「发现」可交互的东西。列表里的行本身没有按钮边框，
+/// 没有悬停就完全看不出它可以操作。透明度取 4%——列表行的悬停要比侧栏行
+/// 更轻，否则整页会跟着鼠标闪。
+private struct HoverRowModifier: ViewModifier {
+    var cornerRadius: CGFloat = Airi.radiusCard
+    @State private var hovering = false
+
+    func body(content: Content) -> some View {
+        content
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(Color.primary.opacity(hovering ? 0.04 : 0))
+                    .allowsHitTesting(false)
+            )
+            .onHover { hovering = $0 }
+            .animation(Airi.hoverAnimation, value: hovering)
+    }
+}
+
+extension View {
+    func airiHoverRow(cornerRadius: CGFloat = Airi.radiusCard) -> some View {
+        modifier(HoverRowModifier(cornerRadius: cornerRadius))
     }
 }

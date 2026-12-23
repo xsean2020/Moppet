@@ -109,7 +109,11 @@ private struct PetBubblePresentation {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         // A bare "✗" still has to say something: an empty row with a badge
         // is the broken-card look this bubble must never show.
-        body = stripped.isEmpty ? trimmed : stripped
+        if stripped.hasPrefix("Required context exceeds the input budget") {
+            body = L("This conversation is too long. Shorten the message or choose a model with more context.")
+        } else {
+            body = stripped.isEmpty ? trimmed : stripped
+        }
     }
 }
 
@@ -141,8 +145,8 @@ struct PetBubbleContent: View {
                     }
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 13)
         .frame(width: width, alignment: .leading)
         .fixedSize(horizontal: false, vertical: true)
     }
@@ -151,11 +155,10 @@ struct PetBubbleContent: View {
     /// as a status, not as another paragraph of the answer.
     private func errorBody(_ text: String) -> some View {
         HStack(alignment: .top, spacing: 8) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 10, weight: .semibold))
+            Image(systemName: "exclamationmark.circle.fill")
+                .font(.system(size: 15, weight: .medium))
                 .foregroundStyle(Airi.danger)
                 .frame(width: 20, height: 20)
-                .background(Circle().fill(Airi.danger.opacity(0.16)))
                 // The icon carries the failed-turn state for VoiceOver; the
                 // detail text alone may read like an ordinary paragraph.
                 .accessibilityLabel(Text(L("Failed")))
@@ -252,32 +255,95 @@ struct SlimScrollView<Content: View>: View {
     }
 }
 
-/// The speech-bubble card exactly as the pet renders it: hug short answers,
-/// scroll long ones, never taller than `maxHeight`.
+/// The reading area stays calm. Only the film around it catches the light.
+private struct SoapFilm: View {
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceTransparency) private var opaque
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    private var shimmer: AngularGradient {
+        AngularGradient(colors: [.white, .cyan, .white, .pink.opacity(0.66),
+                                 .white, .mint, .cyan, .white, .purple.opacity(0.48), .white],
+                        center: .center, angle: .degrees(26))
+    }
+
+    var body: some View {
+        GeometryReader { proxy in
+            let r = min(34, proxy.size.height / 2)
+            let rim = RoundedRectangle(cornerRadius: r, style: .circular)
+            let dark = scheme == .dark
+            ZStack {
+                if opaque || contrast == .increased {
+                    rim.fill(MoppetGlass.pearl)
+                } else {
+                    if #available(macOS 26, *) {
+                        rim.fill(.clear).glassEffect(.clear, in: rim)
+                    } else {
+                        PetGlassBackdrop(cornerRadius: r, material: .underWindowBackground)
+                            .opacity(0.40)
+                    }
+                    rim.fill(MoppetGlass.pearl.opacity(dark ? 0.51 : 0.34))
+                    rim.strokeBorder(shimmer, lineWidth: 4)
+                        .blur(radius: 3).opacity(0.25).clipShape(rim)
+                    rim.fill(LinearGradient(colors: [.white.opacity(dark ? 0.14 : 0.28), .clear,
+                                                    .clear, .cyan.opacity(0.09)],
+                                            startPoint: .top, endPoint: .bottom))
+                }
+                rim.strokeBorder(shimmer, lineWidth: 1.0).opacity(0.74)
+                rim.inset(by: 1.5).stroke(.white.opacity(dark ? 0.15 : 0.38), lineWidth: 0.5)
+                if contrast == .increased { rim.strokeBorder(Color.primary, lineWidth: 1.6) }
+                // Curved reflections stay outside the type, even on a one-line reply.
+                Path { p in
+                    p.addArc(center: CGPoint(x: r, y: r), radius: r - 5,
+                             startAngle: .degrees(210), endAngle: .degrees(264), clockwise: false)
+                }
+                .stroke(.white.opacity(0.91), style: StrokeStyle(lineWidth: 2.6, lineCap: .round))
+                Capsule().fill(.white.opacity(0.76)).frame(width: 6, height: 2.5)
+                    .position(x: r + 6, y: 5)
+            }
+        }
+        .allowsHitTesting(false)
+    }
+
+    func bead(_ size: CGFloat) -> some View {
+        Circle()
+            .fill(RadialGradient(colors: [.white.opacity(0.24), .cyan.opacity(0.30), .white.opacity(0.72)],
+                                 center: .center, startRadius: 0, endRadius: size * 0.5))
+            .overlay(Circle().strokeBorder(shimmer, lineWidth: 0.95))
+            .overlay(Circle().fill(.white).frame(width: size * 0.23, height: size * 0.23)
+                .offset(x: -size * 0.18, y: -size * 0.19))
+            .frame(width: size, height: size)
+            .shadow(color: .black.opacity(0.14), radius: 1.5, y: 1)
+    }
+}
+
+/// A fitted speech bubble with two separate droplets pointing toward the head.
 struct PetBubbleCard: View {
     let message: String
     let width: CGFloat
     let maxHeight: CGFloat
+    static let trail: CGFloat = 18
 
     var body: some View {
-        let tone = PetBubbleTone(message: message)
+        let viewport = max(1, maxHeight - Self.trail)
         ViewThatFits(in: .vertical) {
             content
-            // Concrete height: a greedy ScrollView would make the whole
-            // ViewThatFits flexible and the parent VStack would stretch the
-            // bubble to fill the panel for even two lines of text.
-            SlimScrollView { content }
-                .frame(height: maxHeight)
+            SlimScrollView { content }.frame(height: viewport)
         }
         .frame(width: width)
-        // Marks the card as clickable content for PetPanelHostingView's
-        // pass-through hit-testing (the panel is wider than the mole).
-        .petCardSurface(
-            border: tone == .error
-                ? Airi.danger.opacity(0.32)
-                : Airi.neutral200.opacity(0.55),
-            radius: Airi.radiusPetBubble,
-            fill: Airi.petBubbleBackground)
+        .frame(maxHeight: viewport, alignment: .bottom)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(HitRegion())
+        .background(SoapFilm())
+        .padding(.bottom, Self.trail)
+        .overlay(alignment: .bottom) {
+            ZStack(alignment: .bottom) {
+                SoapFilm().bead(12).offset(x: -11, y: -5)
+                SoapFilm().bead(6)
+            }
+            .allowsHitTesting(false).accessibilityHidden(true)
+        }
+        .help(PetBubbleTone(message: message) == .error ? message : "")
     }
 
     private var content: some View {
@@ -349,7 +415,7 @@ enum PetBubbleProbe {
                 naturalHost.layoutSubtreeIfNeeded()
                 RunLoop.main.run(until: Date().addingTimeInterval(0.1))
                 let natural = store.natural[key] ?? 60
-                let cardH = min(max(natural + 2, 48), max(80, panelH - moleH - 10))
+                let cardH = min(max(natural + PetBubbleCard.trail + 2, 48), max(80, panelH - moleH - 10))
                 let targetH = max(panelH, cardH + 4 + moleH + 6)
                 let fullHost = NSHostingView(rootView:
                     VStack(spacing: 4) {
@@ -398,7 +464,75 @@ enum PetBubbleProbe {
             let moleX = store.moleCenterX[key] ?? cardX - 10
             if abs(cardX - moleX) >= 0.5 { allSymmetric = false }
         }
-        exit(allHeights && moleKept && allSymmetric ? 0 : 2)
+        // Exercise the real renderer container and message stack. The placeholder
+        // above cannot detect a detached short bubble in a scaled panel.
+        let bus = PetBus()
+        bus.state = .sad
+        bus.message = "✗ Required context exceeds the input budget (13468 > 5735)"
+        let renderer = MatePetEngine()
+        let view = PetView(panel: nil, engine: renderer, bus: bus, bubbleVisible: true)
+        let host = PetPanelHostingView(rootView: view)
+        host.frame = CGRect(origin: .zero, size: host.fittingSize)
+        host.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.22))
+        let attached = checkGap(host, renderer: renderer)
+        exit(attached && allHeights && moleKept && allSymmetric ? 0 : 2)
+    }
+
+    private static func checkGap(_ host: NSView, renderer: MatePetEngine) -> Bool {
+        var card: CGRect?
+        var scene: CGRect?
+        func locate(_ child: NSView) {
+            if child is HitRegionView { card = child.convert(child.bounds, to: host) }
+            if child is MatePetInteractionNSView { scene = child.convert(child.bounds, to: host) }
+            child.subviews.forEach(locate)
+        }
+        locate(host)
+        var attached = false
+        if let card, let scene {
+            let gap = (host.isFlipped ? scene.minY - card.maxY : card.minY - scene.maxY) - PetBubbleCard.trail
+            let inset = scene.height * renderer.headroom.fraction
+            print("probe live: card=\(card) scene=\(scene) headGap=\(gap + inset)")
+            attached = (-1...14).contains(gap + inset) && card.width <= 249 && abs(card.midX - scene.midX) < 1
+        }
+        return attached
+    }
+
+    /// Run after launch on the normal AppKit event loop. Wait for painted
+    /// pixels, not just the model-loading event or a pre-load transparent mask.
+    static func checkLive() async -> Never {
+        let bus = PetBus()
+        bus.state = .sad
+        bus.message = "✗ Required context exceeds the input budget (13468 > 5735)"
+        let renderer = MatePetEngine()
+        let panel = NSPanel(contentRect: CGRect(origin: .zero, size: PetSettings.currentSize),
+                            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.level = .floating
+        panel.ignoresMouseEvents = true
+        let view = PetView(panel: panel, engine: renderer, bus: bus, bubbleVisible: true)
+        let host = PetPanelHostingView(rootView: view)
+        panel.contentView = host
+        panel.center()
+        panel.orderFrontRegardless()
+        let deadline = Date().addingTimeInterval(45)
+        while !(renderer.isModelReady && renderer.headroom.fraction > 0) && Date() < deadline {
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        guard renderer.isModelReady, renderer.headroom.fraction > 0 else {
+            print("probe missing painted silhouette", renderer.isModelReady, renderer.hasPixelHitMask)
+            exit(3)
+        }
+        // Let the entry animation and camera framing settle before measuring.
+        try? await Task.sleep(for: .seconds(4))
+        let attached = checkGap(host, renderer: renderer)
+        print("probe window=\(panel.windowNumber) inset=\(renderer.headroom.fraction)")
+        fflush(stdout)
+        try? await Task.sleep(for: .seconds(2))
+        panel.orderOut(nil)
+        exit(attached ? 0 : 2)
     }
 }
 
@@ -467,6 +601,9 @@ struct PetView: View {
             userInputCard
             approvalCard
             bubble
+                .offset(y: speechInset)
+                .airiAnimation(.easeOut(duration: 0.12), value: speechInset)
+                .zIndex(1)
             ZStack {
                 MatePetSceneView(engine: engine)
                 // AppKit interaction layer on top of the WebGL scene; it owns
@@ -507,25 +644,23 @@ struct PetView: View {
                     onInteraction: {
                         MatePetWander.shared.noteInteraction()
                     },
+                    onAffection: { action in
+                        guard bus.state == .idle || bus.state == .talking else { return }
+                        respondToTouch(action)
+                    },
                     buildMenu: petMenu
                 )
             }
-            // Keep the avatar's canonical 230×270 viewport: when a tall answer
-            // squishes the vertical space the scene shrinks UNIFORMLY, so the
-            // camera keeps the full body in frame instead of switching to a
-            // landscape frustum that clips the feet.
-            .aspectRatio(230.0 / 270.0, contentMode: .fit)
-            .frame(maxWidth: max(120, PetSettings.currentSize.width - 20),
-                   maxHeight: max(120, PetSettings.currentSize.height - 130))
+            // Match the actual camera rectangle. At large scales the panel's
+            // extra height belongs above the conversation, never between it and the head.
+            .frame(width: avatarHeight * 230 / 270, height: avatarHeight)
             // The bubble card is centered in the panel, so the avatar rides the
             // panel's center too (symmetric 10pt side margins). The panel still
             // widens LEFTWARD (right edge pinned), so a wide answer glides
             // the pet left to stay centered instead of pushing it off-screen.
             .frame(maxWidth: .infinity, alignment: .center)
             .padding(.horizontal, 10)
-            // The bubble/approval card win the vertical budget first; the
-            // avatar flexes shorter while a long answer is up.
-            .layoutPriority(-1)
+
         }
         // Content pins to the panel's BOTTOM edge. syncPanelSize keeps the
         // panel's bottom edge fixed and grows it upward, so the pet must ride
@@ -556,11 +691,12 @@ struct PetView: View {
                 bus.noteBubbleHidden()   // 摘要气泡到时隐藏：失去显示面
             }
         }
-        .onChange(of: bus.state) { _, newState in
+        .onChange(of: bus.state, initial: true) { _, newState in
             engine.setState(newState.matePetState)
             engine.setTalking(newState == .talking)
         }
         .onAppear {
+            guard bus.state == .idle else { return }
             if Self.debugLongAnswerOnAppear {
                 let long = String(
                     repeating: "这是一段很长的回答内容，用来验证气泡变宽变高时宠物依然完整显示。",
@@ -568,49 +704,72 @@ struct PetView: View {
                 bus.say(long, state: .talking, hideAfter: 0)
                 return
             }
-            bus.say(String(format: L("Hi! I'm %@ ✨  Click to chat · double-click for the full window"),
+            bus.say(String(format: L("Hi, I’m %@. Right-click to play!"),
                            PetIdentity.name),
                     state: .talking)
         }
     }
 
-    /// Right-click menu (was SwiftUI .contextMenu — also activation-sensitive).
-    private func petMenu() -> NSMenu {
-        let menu = NSMenu()
-        menu.addItem(ClosureMenuItem(title: L("Quick Scan")) { QuickScan.run() })
-        menu.addItem(.separator())
-        menu.addItem(ClosureMenuItem(title: L("Chat")) { WindowRouter.shared.showChat() })
-        menu.addItem(ClosureMenuItem(title: L("Main Window")) { WindowRouter.shared.showMain() })
-        menu.addItem(.separator())
-        menu.addItem(ClosureMenuItem(title: L("Dance")) { engine.play(.dance) })
-        menu.addItem(ClosureMenuItem(title: L("Wave")) { engine.play(.wave) })
-        menu.addItem(ClosureMenuItem(title: L("Stretch")) { engine.play(.stretch) })
-        menu.addItem(.separator())
-        menu.addItem(ClosureMenuItem(title: MatePetSettings.chibi ? L("Chibi Mode: On") : L("Chibi Mode: Off")) {
-            engine.setChibi(!MatePetSettings.chibi)
-        })
-        menu.addItem(ClosureMenuItem(title: MatePetSettings.wander ? L("Wander: On") : L("Wander: Off")) {
-            MatePetSettings.wander = !MatePetSettings.wander
-            MatePetWander.shared.refresh()
-        })
-        menu.addItem(ClosureMenuItem(title: MatePetSettings.muted ? L("Sound: Off") : L("Sound: On")) {
-            engine.setMuted(!MatePetSettings.muted)
-        })
-        menu.addItem(.separator())
-        // Sleep is a toggle: the old menu only ever put the pet to sleep,
-        // with no way back (settle() ignores .sleeping).
-        if bus.state == .sleeping {
-            menu.addItem(ClosureMenuItem(title: L("Wake")) {
-                PetBus.shared.say(L("Awake! ✨"), state: .talking)
-            })
-        } else {
-            menu.addItem(ClosureMenuItem(title: L("Sleep")) {
-                PetBus.shared.say("Zzz…", state: .sleeping)
-            })
+    private func respondToTouch(_ action: MatePetAction) {
+        // Never replace a streamed answer, approval, task result or persistent error.
+        if bus.state == .idle && !bubbleVisible && !bus.streamingTurnActive
+            && !bus.showingTaskAnswer && pendingCardsHeight == 0 {
+            let line: String
+            switch action {
+            case .pet: line = L("That feels nice!")
+            case .wave: line = L("Hi! Over here!")
+            case .dance: line = L("Dance with me!")
+            default: return
+            }
+            bus.say(line, hideAfter: 2.6)
         }
-        menu.addItem(ClosureMenuItem(title: L("Hide Pet")) {
-            PetPanelController.shared.hideWithAnimation()
-        })
+        engine.play(action)
+    }
+
+    /// The first ring contains social actions. The second keeps desktop controls together.
+    private func petMenu() -> NSMenu {
+        let menu = NSMenu(title: L("Close"))
+        let more = NSMenu(title: L("Back"))
+        func item(_ title: String, _ symbol: String, in page: NSMenu? = nil,
+                  checked: Bool = false, detail: String? = nil, action: @escaping () -> Void) {
+            let entry = ClosureMenuItem(title: title, handler: action)
+            entry.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+            entry.state = checked ? .on : .off
+            entry.toolTip = detail
+            (page ?? menu).addItem(entry)
+        }
+        item(L("Chat"), "bubble.left.and.bubble.right") { WindowRouter.shared.showChat() }
+        item(L("Head pat"), "hand.raised") { respondToTouch(.pet) }
+        item(L("Wave"), "hand.wave") { respondToTouch(.wave) }
+        item(L("Dance"), "music.note") { respondToTouch(.dance) }
+        if bus.state == .sleeping {
+            item(L("Wake"), "sun.max") { bus.say(L("Awake! ✨"), state: .talking) }
+        } else {
+            item(L("Sleep"), "moon.zzz") { bus.say("Zzz…", state: .sleeping) }
+        }
+        let next = NSMenuItem(title: L("More"), action: nil, keyEquivalent: "")
+        next.image = NSImage(systemSymbolName: "ellipsis", accessibilityDescription: nil)
+        next.submenu = more
+        menu.addItem(next)
+
+        item(L("Main Window"), "macwindow", in: more) { WindowRouter.shared.showMain() }
+        item(L("Quick Scan"), "magnifyingglass", in: more) { QuickScan.run() }
+        item(L("Stretch"), "figure.flexibility", in: more) { engine.play(.stretch) }
+        item(L("Chibi"), "face.smiling", in: more, checked: MatePetSettings.chibi,
+             detail: MatePetSettings.chibi ? L("Chibi Mode: On") : L("Chibi Mode: Off")) {
+            engine.setChibi(!MatePetSettings.chibi)
+        }
+        item(L("Wander"), "figure.walk", in: more, checked: MatePetSettings.wander,
+             detail: MatePetSettings.wander ? L("Wander: On") : L("Wander: Off")) {
+            MatePetSettings.wander.toggle()
+            MatePetWander.shared.refresh()
+        }
+        item(L("Sound"), MatePetSettings.muted ? "speaker.slash" : "speaker.wave.2",
+             in: more, checked: !MatePetSettings.muted,
+             detail: MatePetSettings.muted ? L("Sound: Off") : L("Sound: On")) {
+            engine.setMuted(!MatePetSettings.muted)
+        }
+        item(L("Hide Pet"), "eye.slash", in: more) { PetPanelController.shared.hideWithAnimation() }
         return menu
     }
 
@@ -622,7 +781,7 @@ struct PetView: View {
     /// so the width is estimated per character (CJK/emoji/fullwidth ≈ 13pt
     /// at font 12, ASCII ≈ 7.2pt) over the longest line.
     ///
-    /// The +26 is the card's 12pt horizontal padding × 2 plus 2pt of slack;
+    /// The +38 reserves the 18pt horizontal insets and 2pt of slack;
     /// error rows also reserve the badge + gap (28pt), and their minimum
     /// keeps that gutter from squeezing a two-word message into a column.
     ///
@@ -636,28 +795,22 @@ struct PetView: View {
                 acc + (ch.unicodeScalars.first.map { $0.value > 0x2E80 ? 13 : 7.2 } ?? 7.2)
             }
         }
-        let longest = message
+        let longest = PetBubblePresentation(message).body
             .split(separator: "\n", omittingEmptySubsequences: false)
             .map(lineWidth)
             .max() ?? 0
         let gutter: CGFloat = PetBubbleTone(message: message) == .error ? 28 : 0
         let cap = max(96, maxWidth)
-        return min(cap, max(80 + gutter, longest + 26 + gutter))
+        return min(cap, max(80 + gutter, longest + 38 + gutter))
     }
 
-    /// Widest the bubble TEXT may get: the room from the panel's right edge
-    /// to 16pt from the screen's left edge — mirroring the pet's own 16pt
-    /// right margin, so both sides stay consistent — with a readability
-    /// ceiling of 460pt (≈ 35 CJK / 60 Latin characters per line at font 12).
-    /// The old 560pt ceiling turned a two-sentence error into a full-width
-    /// banner; narrower cards read as a bubble instead of a notification bar.
-    /// Falls back to the base panel width when no screen can be resolved.
+    /// Large avatars still speak in short lines. Limit error messages separately.
     private var maxBubbleTextWidth: CGFloat {
         let base = PetSettings.currentSize.width - 24
-        guard let panel else { return base }
+        let ceiling: CGFloat = PetBubbleTone(message: bubbleMessage) == .error ? 248 : 332
+        guard let panel else { return min(ceiling, base) }
         let visible = panel.screen?.visibleFrame ?? panel.frame
-        let room = panel.frame.maxX - visible.minX - 16 - 24
-        return max(base, min(460, room))
+        return min(ceiling, max(base, panel.frame.maxX - visible.minX - 40))
     }
 
     /// Never lay out a blank card: `PetBus` already substitutes a hint for an
@@ -691,6 +844,17 @@ struct PetView: View {
     // disappeared" report). Instead the panel GROWS UPWARD — bottom edge
     // pinned so the pet stays put — and only when the screen runs out does the
     // card start scrolling.
+
+    /// Move only the card into the camera's transparent headroom. Leave a
+    /// little space for the hair between mask samples and keep the feet fixed.
+    private var speechInset: CGFloat {
+        guard bubbleVisible, let web = engine as? MatePetEngine else { return 0 }
+        return max(0, avatarHeight * web.headroom.fraction - 2)
+    }
+
+    private var avatarHeight: CGFloat {
+        min(moleHeight, max(120, PetSettings.currentSize.width - 20) * 270 / 230)
+    }
 
     /// Height kept for the mole (its canonical 270pt at the default scale).
     private var moleHeight: CGFloat {
@@ -770,7 +934,7 @@ struct PetView: View {
     /// bubbleHardCap must spend that room too — with the identical
     /// `pendingCardsHeight` term (mirroring the nav reserve's fix).
     private var bubbleHardCap: CGFloat {
-        let designCeiling = max(300, PetSettings.currentSize.height * 1.3)
+        let designCeiling: CGFloat = 316
         guard let panel else { return designCeiling }
         let nav: CGFloat = bus.showingTaskAnswer && bus.taskAnswerCount > 1 ? 30 : 0
         let cards = pendingCardsHeight
@@ -793,7 +957,7 @@ struct PetView: View {
     /// Estimated laid-out height of `message` in the bubble (font 12
     /// MarkdownUI basic theme): wraps every line at the card's text width,
     /// charges 17.5pt per wrapped line, 3pt between blocks and the card's
-    /// 20pt vertical padding, then a 6% safety margin. Error rows lose a
+    /// 26pt vertical padding and droplet trail, then a 6% safety margin. Error rows lose a
     /// further 28pt to the status badge + gap, and must be measured that way
     /// or the estimate under-reports and the panel clips the last line.
     ///
@@ -803,11 +967,11 @@ struct PetView: View {
     /// `--probe-pet-panel`), which left the card eating the mole's height.
     static func bubbleHeight(for message: String, width: CGFloat) -> CGFloat {
         let errorGutter: CGFloat = PetBubbleTone(message: message) == .error ? 28 : 0
-        let textWidth = max(40, width - 24 - errorGutter)
+        let textWidth = max(40, width - 36 - errorGutter)
         let lineHeight: CGFloat = 17.5
-        var height: CGFloat = 20          // card vertical padding (10 × 2)
+        var height: CGFloat = 26 + PetBubbleCard.trail
         var blocks = 0
-        for line in message.split(separator: "\n", omittingEmptySubsequences: false) {
+        for line in PetBubblePresentation(message).body.split(separator: "\n", omittingEmptySubsequences: false) {
             let trimmed = line.drop(while: { $0 == " " || $0 == "\t" })
             // List items are indented by the marker gutter (~16pt) and get
             // their own block spacing.
@@ -946,8 +1110,7 @@ struct PetView: View {
         // otherwise the pet panel's pass-through hitTest treats it as empty
         // desktop and the next/prev buttons never receive the click.
         .background(HitRegion())
-        .background(Capsule().fill(Airi.cardBackground))
-        .overlay(Capsule().strokeBorder(Airi.neutral200.opacity(0.7), lineWidth: 1))
+        .airiGlassPanel(cornerRadius: 16)
     }
 
     private var bubble: some View {
@@ -969,6 +1132,7 @@ struct PetView: View {
                     PetBubbleCard(message: bubbleMessage,
                                   width: bubbleWidth,
                                   maxHeight: bubbleCardHeight)
+                        .frame(maxHeight: bubbleCardHeight, alignment: .bottom)
                 }
                 // Double-click the bubble → full chat window (which has a
                 // real close button in its header). contentShape keeps the
@@ -1119,36 +1283,105 @@ struct PetView: View {
 
 // MARK: - Pet card surface
 
+/// 真·半透明底：`NSVisualEffectView` 用 `.behindWindow` 混合，直接采样窗口
+/// 背后的桌面做高斯模糊。
+///
+/// 为什么不能只靠 SwiftUI 的半透明色：面板窗口本身是透明的，`Color` 的
+/// alpha 只在「窗口这一层」里混色，混出来的是一层纯色再整体贴到壁纸上，
+/// 读起来就是一块实心深色药丸（用户反馈「气泡不是半透明」）。behind-window
+/// 混合才会真的把壁纸的颜色与明暗磨进卡片里。
+private final class PetGlassView: NSVisualEffectView {
+    /// 玻璃只是装饰：点击要落到下面那层 HitRegionView，交给宿主判断
+    /// 是否穿透给下层 App。
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+private struct PetGlassBackdrop: NSViewRepresentable {
+    var cornerRadius: CGFloat
+    var material: NSVisualEffectView.Material = .popover
+
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = PetGlassView()
+        view.material = material
+        view.blendingMode = .behindWindow
+        view.state = .active
+        view.isEmphasized = false
+        view.maskImage = Self.mask(cornerRadius: cornerRadius)
+        return view
+    }
+
+    func updateNSView(_ view: NSVisualEffectView, context: Context) {
+        view.maskImage = Self.mask(cornerRadius: cornerRadius)
+    }
+
+    /// 圆角蒙版：`layer.cornerRadius` 裁不到 effect view 自己绘制的那层
+    /// 材质，`maskImage` 才是官方路径（capInsets 保证四角不被拉伸）。
+    private static func mask(cornerRadius radius: CGFloat) -> NSImage {
+        let r = max(0, radius)
+        let edge = r * 2 + 1
+        let image = NSImage(size: NSSize(width: edge, height: edge), flipped: false) { rect in
+            NSColor.black.setFill()
+            NSBezierPath(roundedRect: rect, xRadius: r, yRadius: r).fill()
+            return true
+        }
+        image.capInsets = NSEdgeInsets(top: r, left: r, bottom: r, right: r)
+        image.resizingMode = .stretch
+        return image
+    }
+}
+
 /// Shared chrome for the floating pet cards: click-through hit region,
-/// rounded fill + shadow, and a one-pixel tinted border.
+/// wallpaper blur, a colour-coded border and a directional edge highlight.
 private struct PetCardSurface: ViewModifier {
     let border: Color
     var radius: CGFloat = Airi.radiusCard
     var fill: Color = Airi.cardBackground
 
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorScheme) private var colorScheme
+
+    @Environment(\.colorSchemeContrast) private var contrast
+
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
         content
             .background(HitRegion())
-            .background(
-                shape
-                    .fill(fill)
-                    // A whisper of top light sells the glass edge without
-                    // turning the card into a gradient poster.
-                    .overlay(
-                        shape.fill(
-                            LinearGradient(colors: [Color.white.opacity(0.14), .clear],
-                                           startPoint: .top, endPoint: .center))
-                    )
-                    // Two shadows: a wide ambient one to lift the card off
-                    // the wallpaper and a tight one to keep the edge crisp.
-                    // Radius 10 stays inside the panel's 12pt side margin —
-                    // the transparent panel clips anything beyond its frame,
-                    // so a 14pt blur would end in a hard cut at the edges.
-                    .shadow(color: .black.opacity(0.16), radius: 10, y: 4)
-                    .shadow(color: .black.opacity(0.06), radius: 2, y: 1)
-            )
-            .overlay(shape.strokeBorder(border, lineWidth: 1))
+            .background {
+                glass(shape)
+                    .clipShape(shape)
+                    .allowsHitTesting(false)
+            }
+            .overlay {
+                shape.strokeBorder(contrast == .increased ? Color.primary : border,
+                                   lineWidth: contrast == .increased ? 1.5 : 0.75)
+                    .allowsHitTesting(false)
+                AiriLensEdge(radius: radius)
+            }
+    }
+
+    @ViewBuilder
+    private func glass(_ shape: RoundedRectangle) -> some View {
+        if reduceTransparency || contrast == .increased {
+            shape.fill(Airi.prototypeOpaqueCardBackground)
+                .overlay(shape.fill(fill))
+        } else {
+            // Behind-window sampling is necessary on a transparent, borderless
+            // pet panel. Keep the central reading area clear of highlights.
+            let night = colorScheme == .dark
+            ZStack {
+                PetGlassBackdrop(cornerRadius: radius)
+                shape.fill(LinearGradient(colors: [
+                    MoppetGlass.pearl.opacity(0.90), MoppetGlass.silver.opacity(0.80),
+                    MoppetGlass.sky.opacity(0.73)],
+                    startPoint: .topLeading, endPoint: .bottomTrailing))
+                shape.fill(LinearGradient(stops: [
+                    .init(color: .white.opacity(night ? 0.15 : 0.46), location: 0),
+                    .init(color: .clear, location: 0.17),
+                    .init(color: .clear, location: 0.88),
+                    .init(color: MoppetGlass.ink.opacity(0.045), location: 1)
+                ], startPoint: .top, endPoint: .bottom))
+            }
+        }
     }
 }
 

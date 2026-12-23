@@ -77,8 +77,10 @@ enum LiveWindowProbe {
         host.layoutSubtreeIfNeeded()
         RunLoop.main.run(until: Date().addingTimeInterval(0.4))
 
-        if let image = capture(window: window, scale: window.backingScaleFactor) {
-            write(image, to: outputPath, width: size.width, height: size.height)
+        // An attached sheet is a separate surface. Its parent only contains the dimming layer.
+        let target = window.attachedSheet ?? window
+        if let image = capture(window: target, scale: target.backingScaleFactor) {
+            write(image, to: outputPath, width: target.frame.width, height: target.frame.height)
         } else {
             // Last resort: the view's own layer tree. Layout is still honest,
             // the material is not — say so rather than pretending.

@@ -85,7 +85,9 @@ struct LargeFilesView: View {
                        onBack: onClose)
             Divider().overlay(Airi.neutral200.opacity(0.5))
             ScrollView {
-                VStack(spacing: Airi.space3) {
+                // LazyVStack：一次扫描回来的是几百到几千个文件行，非 lazy 的
+                // VStack 会把每一行都实例化并参与布局（打开页面即卡、滚动掉帧）。
+                LazyVStack(spacing: Airi.space3) {
                     filterCard
                     if files.contains(where: { !(rowMeta[$0.url]?.deletable ?? Self.deletable($0.url)) }) {
                         protectionNote
@@ -118,9 +120,7 @@ struct LargeFilesView: View {
                         row(file)
                     }
                 }
-                .padding(Airi.space4)
-                .frame(maxWidth: 680)
-                .frame(maxWidth: .infinity)
+                .pageColumn()
             }
             // Files scroll under the bar so the glass refracts real rows;
             // `safeAreaInset` keeps the last row clear of it.
@@ -527,6 +527,8 @@ struct LargeFilesView: View {
                 .foregroundStyle(Airi.primary)
             }
         }
+        .contextMenu { FileRowMenu(url: file.url) }
+        .airiHoverRow()
     }
 
     private func trashSelected() async {

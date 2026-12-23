@@ -102,9 +102,16 @@ enum AssistantSidebarProbe {
         window.appearance = NSAppearance(named: .aqua)
         window.backgroundColor = .white
         window.isOpaque = true
+        let domain = "Moppet.SidebarProbe." + UUID().uuidString
+        guard let preferences = UserDefaults(suiteName: domain) else {
+            throw Failure(description: "could not isolate sidebar preferences")
+        }
+        defer { preferences.removePersistentDomain(forName: domain) }
+        let collapsedKey = AssistantPaneMetrics.railCollapsedKey
+        preferences.set(false, forKey: collapsedKey)
         let host = NSHostingView(rootView: AssistantView(
             preview: AssistantPreviewSnapshot(items: []), navigationProbe: probe, isolatedStore: store,
-            isolatedWorkspaceStore: workspace))
+            isolatedWorkspaceStore: workspace).defaultAppStorage(preferences))
         host.frame = NSRect(x: 0, y: 0, width: 1240, height: 860)
         host.appearance = window.appearance
         host.wantsLayer = true
@@ -152,9 +159,12 @@ enum AssistantSidebarProbe {
                     "tab round trip preserves draft, agent, workspace, and mounted lifecycle", report: &report)
 
         try await press("assistant.rail.collapse", probe: probe)
-        try require(!probe.railVisible, "collapse button hides sidebar", report: &report)
-        try await press("assistant.rail.show", probe: probe)
-        try require(probe.railVisible, "show button restores sidebar", report: &report)
+        try require(probe.railVisible && preferences.bool(forKey: collapsedKey),
+                    "collapse keeps the compact sidebar mounted", report: &report)
+        try await press("assistant.rail.expand", probe: probe)
+        try require(probe.railVisible && !preferences.bool(forKey: collapsedKey)
+                    && probe.draft == "Keep this unsent fixture draft" && ObjectIdentifier(store.brain) == brainID,
+                    "expand restores the full sidebar and keeps the draft and agent", report: &report)
 
         try await press("assistant.history.manage", probe: probe)
         try require(probe.managingHistory && probe.selectedSessionIDs.isEmpty,
